@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use crate::conn::{BodyLeft, CLIENT_BODY_TIMEOUT, Conn, Fail, KeepAlive, Sink, upstream_fail};
+use crate::conn::{BodyLeft, Conn, Fail, KeepAlive, Sink, upstream_fail};
 use crate::io::write_timeout;
 use crate::proxy::{HEAD_BUF, idempotent, read};
 use crate::upstream::{Choice, Picked, tcp_connect};
@@ -270,7 +270,7 @@ impl Conn {
             if write_timeout(
                 &mut self.client,
                 b"HTTP/1.1 100 Continue\r\n\r\n",
-                CLIENT_BODY_TIMEOUT,
+                self.x.http.body_timeout,
             )
             .await
             .is_err()
@@ -746,7 +746,7 @@ impl Conn {
         let mut out = std::mem::take(&mut self.gw_body);
         out.clear();
         out.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: ");
-        out.extend_from_slice(reply::mime(&self.x.path));
+        out.extend_from_slice(reply::mime_for(&self.x.http, &self.x.path));
         out.extend_from_slice(b"\r\nContent-Length: ");
         push_u64(&mut out, len as u64);
         out.extend_from_slice(b"\r\n\r\n");

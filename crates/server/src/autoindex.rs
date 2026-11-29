@@ -395,17 +395,17 @@ impl Conn {
         let status = self.x.status(200);
         let head = self.x.req.method == Method::Head;
         let chunked = crate::compress::chunked_for(&self.x);
-        let keep = self.x.req.keep_alive && keeps_alive(status) && (chunked || head);
+        let keep = self.x.keeps_alive() && keeps_alive(status) && (chunked || head);
         let out = &mut self.out;
         out.clear();
-        reply::start(out, status, b"");
+        reply::start(out, self.x.http.server_tokens, status, b"");
         out.extend_from_slice(b"Content-Type: ");
         out.extend_from_slice(ctype);
         out.extend_from_slice(b"\r\n");
         if chunked && !head {
             out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
         }
-        reply::connection(out, keep, &self.x.resp_extra);
+        reply::connection(out, keep, &self.x.resp_extra, self.x.http.keepalive_header);
         out.extend_from_slice(b"\r\n");
         let start = out.len();
         if !head {

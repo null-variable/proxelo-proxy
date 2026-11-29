@@ -25,7 +25,7 @@ use wasmtime::{
     StoreLimitsBuilder, TypedFunc,
 };
 
-use crate::conn::{BodyLeft, Conn, Fail, SEND_TIMEOUT, Sink};
+use crate::conn::{BodyLeft, Conn, Fail, Sink};
 use crate::exchange::Exchange;
 use crate::io::write_timeout;
 
@@ -1410,7 +1410,7 @@ impl Conn {
             if write_timeout(
                 &mut self.client,
                 b"HTTP/1.1 100 Continue\r\n\r\n",
-                SEND_TIMEOUT,
+                self.x.http.send_timeout,
             )
             .await
             .is_err()

@@ -8,7 +8,7 @@ use proxelo_snapshot::{Cache, Facts, Proxy, Route};
 
 use crate::Active;
 use crate::cache::{Hash, Locked, Pending, Zone, now, storable};
-use crate::conn::{Conn, KeepAlive, SEND_TIMEOUT};
+use crate::conn::{Conn, KeepAlive};
 use crate::exchange::Sent;
 use crate::io::write_timeout;
 use crate::range::{self, Answer, Span};
@@ -385,13 +385,11 @@ impl Conn {
         let not_modified = status == 200
             && match self.x.main_header(b"if-none-match") {
                 Some(v) => v == b"*" || etag.is_some_and(|t| t == v),
-                None => {
-                    modified.is_some_and(|m| self.x.main_header(b"if-modified-since") == Some(m))
-                }
+                None => modified.is_some_and(|m| self.x.unmodified_since(m)),
             };
         let ranges = match self.x.main_header(b"range") {
             Some(v) if status == 200 && !not_modified && self.cached_if_range(etag, modified) => {
-                range::parse(v, len)
+                range::parse(v, len, self.x.http.max_ranges)
             }
             _ => range::Ranges::WHOLE,
         };
@@ -417,7 +415,7 @@ impl Conn {
         let parts: &[Span] = if status == 206 { ranges.parts() } else { &[] };
         let chunked = plan.reframe && crate::compress::chunked_for(&self.x);
         let head_only = self.x.req.method == Method::Head;
-        let keep = self.x.req.keep_alive && (!plan.reframe || chunked || head_only);
+        let keep = self.x.keeps_alive() && (!plan.reframe || chunked || head_only);
         let etag_mode = plan.etag(false);
         let ctype = plan.ctype.take();
         self.extra(ops, status);
@@ -426,7 +424,14 @@ impl Conn {
         out.clear();
         // A stored Server or Date was passed on (nginx proxy_pass_header)
         // and replaces the proxy's own.
-        reply::start_with(out, status, b"", e.header(b"server"), e.header(b"date"));
+        reply::start_with(
+            out,
+            self.x.http.server_tokens,
+            status,
+            b"",
+            e.header(b"server"),
+            e.header(b"date"),
+        );
         for line in e.head.split_inclusive(|&c| c == b'\n') {
             let name = line.split(|&c| c == b':').next().unwrap_or_default();
             if (!ops.is_empty() && ops.drops(name))
@@ -505,7 +510,7 @@ impl Conn {
         } else if status == 200 && !plan.reframe && e.header(b"accept-ranges").is_none() {
             out.extend_from_slice(b"Accept-Ranges: bytes\r\n");
         }
-        reply::connection(out, keep, &ops_extra);
+        reply::connection(out, keep, &ops_extra, self.x.http.keepalive_header);
         out.extend_from_slice(b"\r\n");
         self.x.resp_extra = ops_extra;
         self.x.sent.status = status;
@@ -544,7 +549,7 @@ impl Conn {
         }
         if !self.out.is_empty() {
             return Some(
-                write_timeout(&mut self.client, &self.out, SEND_TIMEOUT)
+                write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
                     .await
                     .is_ok()
                     && keep,
@@ -604,7 +609,7 @@ impl Conn {
         let etag: Option<Box<[u8]>> = e.header(b"etag").map(Box::from);
         let ranges = match self.x.main_header(b"range") {
             Some(v) if self.cached_if_range(etag.as_deref(), e.header(b"last-modified")) => {
-                range::parse(v, total)
+                range::parse(v, total, self.x.http.max_ranges)
             }
             _ => range::Ranges::WHOLE,
         };
@@ -624,12 +629,12 @@ impl Conn {
             ),
         };
         let ops = &route.response_headers;
-        let keep = self.x.req.keep_alive;
+        let keep = self.x.keeps_alive();
         self.extra(ops, status);
         let ops_extra = std::mem::take(&mut self.x.resp_extra);
         let out = &mut self.out;
         out.clear();
-        reply::start(out, status, b"");
+        reply::start(out, self.x.http.server_tokens, status, b"");
         for line in e.head.split_inclusive(|&c| c == b'\n') {
             let name = line.split(|&c| c == b':').next().unwrap_or_default();
             if name.eq_ignore_ascii_case(b"content-range") || (!ops.is_empty() && ops.drops(name)) {
@@ -659,7 +664,7 @@ impl Conn {
         if status == 200 && e.header(b"accept-ranges").is_none() {
             out.extend_from_slice(b"Accept-Ranges: bytes\r\n");
         }
-        reply::connection(out, keep, &ops_extra);
+        reply::connection(out, keep, &ops_extra, self.x.http.keepalive_header);
         out.extend_from_slice(b"\r\n");
         self.x.resp_extra = ops_extra;
         self.x.sent.status = status;
@@ -707,7 +712,7 @@ impl Conn {
             n += 1;
         }
         if !self.out.is_empty()
-            && write_timeout(&mut self.client, &self.out, SEND_TIMEOUT)
+            && write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
                 .await
                 .is_err()
         {

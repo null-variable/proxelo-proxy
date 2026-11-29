@@ -14,12 +14,56 @@ mod path;
 
 pub use chunked::ChunkedDecoder;
 pub use date::{DATE_LEN, http_date};
-pub use path::normalize_path;
+pub use path::{normalize_path, normalize_path_with};
 
 use memchr::memchr;
 
 /// Maximum number of header lines in one message.
 pub const MAX_HEADERS: usize = 100;
+
+/// What a request head may contain: nginx's `max_headers`,
+/// `underscores_in_headers` and `ignore_invalid_headers`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadRules {
+    /// Header lines at most, up to [`MAX_HEADERS`]; one more is a 400.
+    pub max_headers: usize,
+    /// Header names may contain `_`. nginx accepts letters, digits and `-`
+    /// in names; anything else makes the header invalid.
+    pub underscores: bool,
+    /// An invalid header name is a 400 instead of the line being dropped.
+    pub strict_names: bool,
+}
+
+impl HeadRules {
+    /// nginx's defaults.
+    pub const DEFAULT: HeadRules = HeadRules {
+        max_headers: MAX_HEADERS,
+        underscores: false,
+        strict_names: false,
+    };
+
+    /// Any token is a valid name, as for upstream responses.
+    const LENIENT: HeadRules = HeadRules {
+        max_headers: MAX_HEADERS,
+        underscores: true,
+        strict_names: true,
+    };
+
+    /// Whether nginx accepts `name`; `None` when it is not even a token.
+    fn name_ok(&self, name: &[u8]) -> Option<bool> {
+        if !is_token(name) {
+            return None;
+        }
+        if *self == Self::LENIENT {
+            return Some(true);
+        }
+        Some(
+            name.iter().all(|&c| {
+                c.is_ascii_alphanumeric() || c == b'-' || (c == b'_' && self.underscores)
+            }),
+        )
+    }
+}
 
 /// A byte range of the buffer a message was parsed from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,7 +121,7 @@ impl Method {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Version {
     Http10,
     #[default]
@@ -212,6 +256,12 @@ impl Headers {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Forgets the headers, as after a head that failed to parse: their
+    /// spans point into a buffer that no longer holds them.
+    pub fn clear(&mut self) {
+        self.len = 0;
     }
 }
 
@@ -361,9 +411,11 @@ fn parse_headers(
     mut pos: usize,
     headers: &mut Headers,
     framing: &mut Framing,
+    rules: &HeadRules,
     mut on_header: impl FnMut(&Header) -> Result<(), Error>,
 ) -> Result<Option<usize>, Error> {
     headers.len = 0;
+    let max_headers = rules.max_headers.min(MAX_HEADERS);
     loop {
         let Some((start, end, next)) = next_line(buf, pos)? else {
             return Ok(None);
@@ -377,9 +429,6 @@ fn parse_headers(
             return Err(Error::BadRequest);
         }
         let colon = memchr(b':', &buf[start..end]).ok_or(Error::BadRequest)? + start;
-        if !is_token(&buf[start..colon]) {
-            return Err(Error::BadRequest);
-        }
         let (vs, ve) = trim_ows(buf, colon + 1, end);
         if buf[vs..ve]
             .iter()
@@ -387,7 +436,13 @@ fn parse_headers(
         {
             return Err(Error::BadRequest);
         }
-        if headers.len == MAX_HEADERS {
+        match rules.name_ok(&buf[start..colon]) {
+            Some(true) => {}
+            // nginx ignore_invalid_headers: the line is skipped.
+            Some(false) if !rules.strict_names => continue,
+            _ => return Err(Error::BadRequest),
+        }
+        if headers.len == max_headers {
             return Err(Error::HeaderTooLarge);
         }
         let h = Header {
@@ -433,11 +488,16 @@ fn parse_headers(
     }
 }
 
+/// [`parse_request_with`] under nginx's default rules.
+pub fn parse_request(buf: &[u8], req: &mut Request) -> Result<bool, Error> {
+    parse_request_with(buf, req, &HeadRules::DEFAULT)
+}
+
 /// Parses a request head from `buf`.
 ///
 /// Returns `Ok(false)` when more bytes are needed. Leading empty lines are
 /// skipped as RFC 9112 §2.2 allows.
-pub fn parse_request(buf: &[u8], req: &mut Request) -> Result<bool, Error> {
+pub fn parse_request_with(buf: &[u8], req: &mut Request, rules: &HeadRules) -> Result<bool, Error> {
     let mut pos = 0;
     while pos < buf.len() && matches!(buf[pos], b'\r' | b'\n') {
         pos += 1;
@@ -496,7 +556,7 @@ pub fn parse_request(buf: &[u8], req: &mut Request) -> Result<bool, Error> {
     let mut framing = Framing::default();
     let mut host_header = None;
     let mut expect = false;
-    let Some(head_end) = parse_headers(buf, next, &mut req.headers, &mut framing, |h| {
+    let Some(head_end) = parse_headers(buf, next, &mut req.headers, &mut framing, rules, |h| {
         match h.kind {
             HeaderKind::Host => {
                 if host_header.is_some() {
@@ -583,7 +643,14 @@ pub fn parse_response(buf: &[u8], head_request: bool, resp: &mut Response) -> Re
     };
 
     let mut framing = Framing::default();
-    let Some(head_end) = parse_headers(buf, next, &mut resp.headers, &mut framing, |_| Ok(()))?
+    let Some(head_end) = parse_headers(
+        buf,
+        next,
+        &mut resp.headers,
+        &mut framing,
+        &HeadRules::LENIENT,
+        |_| Ok(()),
+    )?
     else {
         return Ok(false);
     };

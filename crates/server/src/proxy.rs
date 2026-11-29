@@ -9,7 +9,7 @@ use proxelo_snapshot::{Balancing, Proxy, ProxyEdits, Route, Sticky};
 use tokio::io::AsyncRead;
 use tokio::time::timeout;
 
-use crate::conn::{BodyLeft, Conn, Fail, KeepAlive, SEND_TIMEOUT as CLIENT_SEND, upstream_fail};
+use crate::conn::{BodyLeft, Conn, Fail, KeepAlive, upstream_fail};
 use crate::exchange::Exchange;
 use crate::io::write_timeout;
 use crate::upstream::{Choice, Conn as UpConn, ConnectError, State, UpStream};
@@ -223,11 +223,11 @@ impl Conn {
                         active
                             .metrics
                             .upstream_response(p.upstream, i, st, started.elapsed());
-                        return Ok(self.x.req.keep_alive);
+                        return Ok(self.x.keeps_alive());
                     }
                     let (keep, complete) = if quiet {
                         let r = self.body_store(&mut up.stream, p.read_timeout).await;
-                        (self.x.req.keep_alive, r)
+                        (self.x.keeps_alive(), r)
                     } else {
                         self.pace_upstream(p.limit_rate);
                         let r = self.relay(&mut up.stream, route, p.read_timeout).await;
@@ -513,7 +513,7 @@ impl Conn {
             write_timeout(
                 &mut self.client,
                 b"HTTP/1.1 100 Continue\r\n\r\n",
-                CLIENT_SEND,
+                self.x.http.send_timeout,
             )
             .await
             .map_err(|_| Err(Fail::Client))?;
@@ -569,7 +569,7 @@ impl Conn {
         read_timeout: Duration,
     ) -> (KeepAlive, bool) {
         let client11 = self.x.req.version == Version::Http11;
-        let mut keep = self.x.req.keep_alive;
+        let mut keep = self.x.keeps_alive();
         let mode = match self.resp.body {
             Body::None => Mode::None,
             Body::Length(n) => Mode::Length(n),
@@ -633,6 +633,7 @@ impl Conn {
         };
         reply::start_with(
             out,
+            self.x.http.server_tokens,
             status_line.0,
             status_line.1,
             own(HeaderKind::Server, b"server"),
@@ -714,7 +715,7 @@ impl Conn {
         if let Some((before, now)) = &wasm {
             crate::wasm::push_added(out, now, before);
         }
-        reply::connection(out, keep, &self.x.resp_extra);
+        reply::connection(out, keep, &self.x.resp_extra, self.x.http.keepalive_header);
         out.extend_from_slice(b"\r\n");
         self.ubuf.consume(self.resp.head_len);
         self.x.sent.status = status;
@@ -929,7 +930,7 @@ impl Conn {
     /// Writes `out` to the client and counts it.
     pub(crate) async fn flush(&mut self) -> Result<(), ()> {
         self.x.sent.bytes += self.out.len() as u64;
-        let r = write_timeout(&mut self.client, &self.out, CLIENT_SEND)
+        let r = write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
             .await
             .map_err(|_| ());
         if let Some(b) = self.x.bandwidth {

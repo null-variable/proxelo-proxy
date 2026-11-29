@@ -54,8 +54,14 @@ impl Ranges {
 /// nginx's rules: "bytes=" in any case, spaces allowed around numbers, a
 /// range past the end is clipped, a range starting past the end is skipped,
 /// and a list of ranges whose total exceeds the file is served whole.
-pub(crate) fn parse(value: &[u8], len: u64) -> Ranges {
+/// `max_ranges` is nginx's: more ranges than that serve the file whole,
+/// zero turns ranges off (the caller then skips Accept-Ranges too).
+pub(crate) fn parse(value: &[u8], len: u64, max_ranges: Option<u32>) -> Ranges {
     if value.len() < 7 || !value[..6].eq_ignore_ascii_case(b"bytes=") {
+        return Ranges::WHOLE;
+    }
+    let limit = max_ranges.map_or(MAX_RANGES, |m| (m as usize).min(MAX_RANGES));
+    if limit == 0 {
         return Ranges::WHOLE;
     }
     let mut r = Ranges::of(Answer::Partial);
@@ -96,7 +102,7 @@ pub(crate) fn parse(value: &[u8], len: u64) -> Ranges {
             return Ranges::of(Answer::Unsatisfiable);
         }
         if start < end {
-            if r.n == MAX_RANGES {
+            if r.n == limit {
                 return Ranges::WHOLE;
             }
             r.spans[r.n] = Span { start, end };
@@ -222,17 +228,17 @@ mod tests {
 
     #[test]
     fn single_ranges() {
-        assert_eq!(spans(&parse(b"bytes=0-3", 11)), [(0, 4)]);
-        assert_eq!(spans(&parse(b"BYTES=4-", 11)), [(4, 11)]);
-        assert_eq!(spans(&parse(b"bytes=-3", 11)), [(8, 11)]);
-        assert_eq!(spans(&parse(b"bytes=-30", 11)), [(0, 11)]);
-        assert_eq!(spans(&parse(b"bytes=5-100", 11)), [(5, 11)]);
-        assert_eq!(spans(&parse(b"bytes= 1 - 2 ", 11)), [(1, 3)]);
+        assert_eq!(spans(&parse(b"bytes=0-3", 11, None)), [(0, 4)]);
+        assert_eq!(spans(&parse(b"BYTES=4-", 11, None)), [(4, 11)]);
+        assert_eq!(spans(&parse(b"bytes=-3", 11, None)), [(8, 11)]);
+        assert_eq!(spans(&parse(b"bytes=-30", 11, None)), [(0, 11)]);
+        assert_eq!(spans(&parse(b"bytes=5-100", 11, None)), [(5, 11)]);
+        assert_eq!(spans(&parse(b"bytes= 1 - 2 ", 11, None)), [(1, 3)]);
     }
 
     #[test]
     fn unsatisfiable_and_whole() {
-        let answer = |v: &[u8], len| parse(v, len).answer;
+        let answer = |v: &[u8], len| parse(v, len, None).answer;
         for v in [
             &b"bytes=20-"[..],
             b"bytes=abc",
@@ -251,9 +257,17 @@ mod tests {
 
     #[test]
     fn several_ranges() {
-        assert_eq!(spans(&parse(b"bytes=0-1,4-5", 11)), [(0, 2), (4, 6)]);
+        assert_eq!(spans(&parse(b"bytes=0-1,4-5", 11, None)), [(0, 2), (4, 6)]);
         // A part past the end is skipped.
-        assert_eq!(spans(&parse(b"bytes=0-1,20-30", 11)), [(0, 2)]);
+        assert_eq!(spans(&parse(b"bytes=0-1,20-30", 11, None)), [(0, 2)]);
+        // max_ranges: one more than allowed serves the file whole; zero
+        // turns ranges off.
+        assert_eq!(
+            spans(&parse(b"bytes=0-1,4-5", 11, Some(2))),
+            [(0, 2), (4, 6)]
+        );
+        assert_eq!(parse(b"bytes=0-1,4-5", 11, Some(1)).answer, Answer::Whole);
+        assert_eq!(parse(b"bytes=0-1", 11, Some(0)).answer, Answer::Whole);
     }
 
     #[test]
@@ -261,7 +275,7 @@ mod tests {
         // nginx 1.31.10, "Range: bytes=0-1,4-5" of "plain text\n".
         let want = b"\r\n--00000000000000000001\r\nContent-Type: text/plain\r\nContent-Range: bytes 0-1/11\r\n\r\npl\r\n--00000000000000000001\r\nContent-Type: text/plain\r\nContent-Range: bytes 4-5/11\r\n\r\nn \r\n--00000000000000000001--\r\n";
         let file = b"plain text\n";
-        let r = parse(b"bytes=0-1,4-5", 11);
+        let r = parse(b"bytes=0-1,4-5", 11, None);
         let mut out = Vec::new();
         for &s in r.parts() {
             push_part_head(&mut out, 1, b"text/plain", s, 11);

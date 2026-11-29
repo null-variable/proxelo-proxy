@@ -21,6 +21,7 @@ use crate::cache::{self, Cache, CacheZone};
 use crate::compression::{self, Compression};
 use crate::cond::{Cond, Facts};
 use crate::filters::{self, Filters, Mirror};
+use crate::http::{Http, RequestHead};
 use crate::lookup::{self, Lookup};
 use crate::template::Template;
 
@@ -205,6 +206,8 @@ pub struct Listener {
     pub http2: bool,
     /// HTTP/3 over QUIC on the same addresses (UDP).
     pub http3: bool,
+    /// How request heads are read on this listener.
+    pub head: RequestHead,
     hosts: Hosts,
     /// The site answering requests whose host matches no site. nginx uses the
     /// first server of a listen socket when none is marked default.
@@ -380,6 +383,11 @@ pub struct Site {
     /// Index into `Runtime::compressions` for responses without a route.
     pub compression: Option<u32>,
     pub filters: Option<Arc<Filters>>,
+    /// Core settings of responses made before a route is chosen.
+    pub http: Arc<Http>,
+    /// The first hostname, for server_name_in_redirect; nginx uses the
+    /// first server_name. Empty for a site with none or a wildcard first.
+    pub server_name: Box<[u8]>,
 }
 
 #[derive(Debug)]
@@ -403,6 +411,8 @@ pub struct Route {
     pub mirror: Option<Box<Mirror>>,
     /// Upstream request and response edits of the route's action.
     pub edits: Option<Box<crate::ProxyEdits>>,
+    /// Core settings of this route's requests.
+    pub http: Arc<Http>,
     children: Option<Level>,
 }
 
@@ -1064,6 +1074,7 @@ impl Runtime {
         let (lookups, names) = lookup::build(&snap.lookups)
             .map_err(|(field, error)| BuildError::Field { field, error })?;
         let mut compressions = Vec::new();
+        let default_http = Arc::new(Http::default());
         let mut listeners = Vec::with_capacity(snap.listeners.len());
         for (i, l) in snap.listeners.iter().enumerate() {
             let addrs = resolve(&l.address)
@@ -1077,6 +1088,7 @@ impl Runtime {
                 tls,
                 http2: l.http2,
                 http3: l.http3,
+                head: RequestHead::build(l.head.as_ref()),
                 hosts: Hosts::default(),
                 default_site: l.default_site,
             });
@@ -1114,6 +1126,7 @@ impl Runtime {
                 cache_zones: snap.cache_zones.len(),
                 names: &names,
                 compressions: &mut compressions,
+                default_http: &default_http,
             };
             let top = b.level(&site.routes, "routes")?;
             for (n, route) in site.named_routes.iter().enumerate() {
@@ -1143,6 +1156,13 @@ impl Runtime {
                     .map_err(|(f, e)| b.err(format!("real_ip.{f}"), e))?,
                 compression: b.compression(site.compression.as_ref(), "compression")?,
                 filters: b.filters(site.filters.as_ref(), "filters")?,
+                http: Http::build(site.http.as_ref(), &default_http),
+                server_name: site
+                    .hostnames
+                    .first()
+                    .filter(|h| h.kind() == host_match::Kind::Exact)
+                    .map(|h| h.value.as_bytes().into())
+                    .unwrap_or_default(),
                 routes: b.routes.into(),
             });
         }
@@ -1376,6 +1396,8 @@ struct SiteBuilder<'a> {
     names: &'a [Box<str>],
     /// Compression settings built so far, shared across sites.
     compressions: &'a mut Vec<Compression>,
+    /// nginx's core defaults, shared by every route without its own.
+    default_http: &'a Arc<Http>,
 }
 
 impl SiteBuilder<'_> {
@@ -1618,6 +1640,7 @@ impl SiteBuilder<'_> {
             .transpose()?
             .flatten()
             .map(Box::new),
+            http: Http::build(route.http.as_ref(), self.default_http),
             children: None,
         })
     }

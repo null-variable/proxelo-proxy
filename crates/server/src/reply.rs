@@ -3,22 +3,36 @@
 use std::io::Write as _;
 use std::net::SocketAddr;
 
-use proxelo_http1::{push_u64, reason};
+use proxelo_http1::{Version, push_u64, reason};
+use proxelo_snapshot::{Http, ServerTokens};
 
+use crate::exchange::{Browser, Exchange};
 use crate::worker;
 
+/// The Server header value and error page footer for `tokens` (nginx
+/// server_tokens).
+pub(crate) fn server(tokens: ServerTokens) -> &'static [u8] {
+    match tokens {
+        ServerTokens::Off => b"proxelo",
+        ServerTokens::On | ServerTokens::Build => {
+            concat!("proxelo/", env!("CARGO_PKG_VERSION")).as_bytes()
+        }
+    }
+}
+
 /// Writes the status line and the headers every response carries.
-pub(crate) fn start(out: &mut Vec<u8>, status: u16, reason_phrase: &[u8]) {
-    start_with(out, status, reason_phrase, None, None);
+pub(crate) fn start(out: &mut Vec<u8>, tokens: ServerTokens, status: u16, reason_phrase: &[u8]) {
+    start_with(out, tokens, status, reason_phrase, None, None);
 }
 
 /// [`start`] with an upstream's Server and Date in place of the proxy's
 /// (nginx proxy_pass_header).
 pub(crate) fn start_with(
     out: &mut Vec<u8>,
+    tokens: ServerTokens,
     status: u16,
     reason_phrase: &[u8],
-    server: Option<&[u8]>,
+    server_value: Option<&[u8]>,
     date: Option<&[u8]>,
 ) {
     out.extend_from_slice(b"HTTP/1.1 ");
@@ -30,7 +44,7 @@ pub(crate) fn start_with(
         out.extend_from_slice(reason_phrase);
     }
     out.extend_from_slice(b"\r\nServer: ");
-    out.extend_from_slice(server.unwrap_or(b"proxelo"));
+    out.extend_from_slice(server_value.unwrap_or(server(tokens)));
     out.extend_from_slice(b"\r\nDate: ");
     match date {
         Some(d) => out.extend_from_slice(d),
@@ -40,19 +54,54 @@ pub(crate) fn start_with(
 }
 
 /// Writes the headers configured for the response (`extra`, complete lines)
-/// and Connection. The caller ends the head.
-pub(crate) fn connection(out: &mut Vec<u8>, keep_alive: bool, extra: &[u8]) {
+/// and Connection, with Keep-Alive: timeout=N on a kept connection when
+/// `keepalive_header` is set (keepalive_timeout's second argument). The
+/// caller ends the head.
+pub(crate) fn connection(
+    out: &mut Vec<u8>,
+    keep_alive: bool,
+    extra: &[u8],
+    keepalive_header: Option<u32>,
+) {
     out.extend_from_slice(extra);
-    out.extend_from_slice(if keep_alive {
-        b"Connection: keep-alive\r\n"
+    if keep_alive {
+        out.extend_from_slice(b"Connection: keep-alive\r\n");
+        if let Some(t) = keepalive_header {
+            out.extend_from_slice(b"Keep-Alive: timeout=");
+            push_u64(out, u64::from(t));
+            out.extend_from_slice(b"\r\n");
+        }
     } else {
-        b"Connection: close\r\n"
-    });
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
 }
+
+/// nginx's comment lines that keep MSIE and Chrome from replacing a short
+/// error page with their own (msie_padding).
+const MSIE_PADDING: &[u8] = b"<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n";
 
 /// Finishes a head started with [`start`] with the HTML page nginx generates
 /// for `status`. `head` omits the body for HEAD requests.
-pub(crate) fn page(out: &mut Vec<u8>, status: u16, keep_alive: bool, head: bool, extra: &[u8]) {
+pub(crate) fn page(
+    out: &mut Vec<u8>,
+    x: &Exchange,
+    status: u16,
+    keep_alive: bool,
+    head: bool,
+    extra: &[u8],
+) {
+    let footer = server(x.http.server_tokens);
+    let padding: &[u8] = if x.http.msie_padding
+        && status >= 400
+        && x.req.version >= Version::Http10
+        && matches!(
+            x.browser(),
+            Browser::Msie | Browser::Msie6 | Browser::Chrome
+        ) {
+        MSIE_PADDING
+    } else {
+        b""
+    };
     // ssl_verify_client failures: 400 with nginx's explanation.
     let detail: &[u8] = match status {
         495 => b"The SSL certificate error",
@@ -60,27 +109,31 @@ pub(crate) fn page(out: &mut Vec<u8>, status: u16, keep_alive: bool, head: bool,
         _ => b"",
     };
     if !detail.is_empty() {
-        let body_len = b"<html>\r\n<head><title>400 </title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<center></center>\r\n<hr><center>proxelo</center>\r\n</body>\r\n</html>\r\n".len()
-            + 2 * detail.len();
+        let body_len = b"<html>\r\n<head><title>400 </title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<center></center>\r\n<hr><center></center>\r\n</body>\r\n</html>\r\n".len()
+            + 2 * detail.len()
+            + footer.len()
+            + padding.len();
         out.extend_from_slice(b"Content-Type: text/html\r\nContent-Length: ");
         push_u64(out, body_len as u64);
         out.extend_from_slice(b"\r\n");
-        connection(out, keep_alive, extra);
+        connection(out, keep_alive, extra, x.http.keepalive_header);
         out.extend_from_slice(b"\r\n");
         if !head {
             out.extend_from_slice(b"<html>\r\n<head><title>400 ");
             out.extend_from_slice(detail);
             out.extend_from_slice(b"</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<center>");
             out.extend_from_slice(detail);
-            out.extend_from_slice(
-                b"</center>\r\n<hr><center>proxelo</center>\r\n</body>\r\n</html>\r\n",
-            );
+            out.extend_from_slice(b"</center>\r\n<hr><center>");
+            out.extend_from_slice(footer);
+            out.extend_from_slice(b"</center>\r\n</body>\r\n</html>\r\n");
+            out.extend_from_slice(padding);
         }
         return;
     }
     const PRE: &[u8] = b"<html>\r\n<head><title>";
     const MID: &[u8] = b"</title></head>\r\n<body>\r\n<center><h1>";
-    const POST: &[u8] = b"</h1></center>\r\n<hr><center>proxelo</center>\r\n</body>\r\n</html>\r\n";
+    const POST: &[u8] = b"</h1></center>\r\n<hr><center>";
+    const END: &[u8] = b"</center>\r\n</body>\r\n</html>\r\n";
     // nginx's page titles follow the status line except for 401.
     let reason = match status {
         401 => b"Authorization Required",
@@ -88,12 +141,13 @@ pub(crate) fn page(out: &mut Vec<u8>, status: u16, keep_alive: bool, head: bool,
     };
     // "404 Not Found": three digits, a space and the reason, twice.
     let title = 4 + reason.len();
-    let len = PRE.len() + MID.len() + POST.len() + 2 * title;
+    let len =
+        PRE.len() + MID.len() + POST.len() + footer.len() + END.len() + 2 * title + padding.len();
 
     out.extend_from_slice(b"Content-Type: text/html\r\nContent-Length: ");
     push_u64(out, len as u64);
     out.extend_from_slice(b"\r\n");
-    connection(out, keep_alive, extra);
+    connection(out, keep_alive, extra, x.http.keepalive_header);
     out.extend_from_slice(b"\r\n");
     if head {
         return;
@@ -105,6 +159,26 @@ pub(crate) fn page(out: &mut Vec<u8>, status: u16, keep_alive: bool, head: bool,
         out.extend_from_slice(reason);
         out.extend_from_slice(part);
     }
+    out.extend_from_slice(footer);
+    out.extend_from_slice(END);
+    out.extend_from_slice(padding);
+}
+
+/// Appends what goes before the path of a Location the proxy makes itself:
+/// `scheme://host[:port]` as [`push_origin`], or nothing with
+/// absolute_redirect off. The host honours server_name_in_redirect and the
+/// port port_in_redirect.
+pub(crate) fn push_location_origin(out: &mut Vec<u8>, x: &Exchange) {
+    if !x.http.absolute_redirect {
+        return;
+    }
+    let local = if x.http.port_in_redirect {
+        x.local
+    } else {
+        // The scheme's default port is never written.
+        SocketAddr::new(x.local.ip(), if x.https() { 443 } else { 80 })
+    };
+    push_origin(out, x.https(), x.redirect_host(), local);
 }
 
 /// Appends a decoded path percent-encoded where it could not appear literally
@@ -165,12 +239,26 @@ pub(crate) fn push_header_value_lenient(out: &mut Vec<u8>, value: &[u8]) {
     );
 }
 
-/// Content type by file extension, as in nginx's default `mime.types`.
-pub(crate) fn mime(path: &[u8]) -> &'static [u8] {
+/// Content type by file extension: the route's `types`, then nginx's default
+/// `mime.types`, then its `default_type`.
+pub(crate) fn mime_for<'a>(http: &'a Http, path: &[u8]) -> &'a [u8] {
+    let fallback: &[u8] = if http.default_type.is_empty() {
+        b"application/octet-stream"
+    } else {
+        &http.default_type
+    };
     let ext = match path.iter().rposition(|&c| c == b'.' || c == b'/') {
         Some(i) if path[i] == b'.' => &path[i + 1..],
-        _ => return b"application/octet-stream",
+        _ => return fallback,
     };
+    match http.type_of(ext) {
+        Some(Some(t)) => t,
+        Some(None) => fallback,
+        None => builtin_mime(ext).unwrap_or(fallback),
+    }
+}
+
+fn builtin_mime(ext: &[u8]) -> Option<&'static [u8]> {
     const TABLE: &[(&[u8], &[u8])] = &[
         (b"html", b"text/html"),
         (b"htm", b"text/html"),
@@ -203,18 +291,34 @@ pub(crate) fn mime(path: &[u8]) -> &'static [u8] {
     TABLE
         .iter()
         .find(|(e, _)| e.eq_ignore_ascii_case(ext))
-        .map_or(b"application/octet-stream", |&(_, m)| m)
+        .map(|&(_, m)| m)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn exchange(ua: Option<&str>) -> Exchange {
+        let mut x = Exchange::new(
+            "127.0.0.1:80".parse().unwrap(),
+            "10.0.0.1:1".parse().unwrap(),
+        );
+        let mut head = b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec();
+        if let Some(ua) = ua {
+            head.extend_from_slice(format!("User-Agent: {ua}\r\n").as_bytes());
+        }
+        head.extend_from_slice(b"\r\n");
+        assert!(proxelo_http1::parse_request(&head, &mut x.req).unwrap());
+        x.head = head;
+        x
+    }
+
     #[test]
     fn page_length_matches_body() {
+        let x = exchange(None);
         for status in [301, 400, 404, 502] {
             let mut out = Vec::new();
-            page(&mut out, status, true, false, b"");
+            page(&mut out, &x, status, true, false, b"");
             let text = String::from_utf8(out).unwrap();
             let (head, body) = text.split_once("\r\n\r\n").unwrap();
             assert!(
@@ -222,14 +326,81 @@ mod tests {
                 "{head}"
             );
             assert!(body.contains(&format!("<title>{status} {}</title>", reason(status))));
+            assert!(body.contains(&format!(
+                "<center>proxelo/{}</center>",
+                env!("CARGO_PKG_VERSION")
+            )));
         }
+    }
+
+    #[test]
+    fn msie_padding_and_tokens() {
+        let mut x = exchange(Some("Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)"));
+        let mut out = Vec::new();
+        page(&mut out, &x, 404, true, false, b"");
+        let text = String::from_utf8(out).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains(&format!("Content-Length: {}", body.len())));
+        assert_eq!(body.matches("<!-- a padding").count(), 6);
+        // A 3xx is not padded; a non-browser is not either.
+        let mut out = Vec::new();
+        page(&mut out, &x, 301, true, false, b"");
+        assert!(!String::from_utf8(out).unwrap().contains("padding"));
+        let h = Http {
+            msie_padding: false,
+            server_tokens: ServerTokens::Off,
+            ..Http::default()
+        };
+        x.http = std::sync::Arc::new(h);
+        let mut out = Vec::new();
+        page(&mut out, &x, 404, true, false, b"");
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("padding"));
+        assert!(text.contains("<center>proxelo</center>"));
     }
 
     #[test]
     fn head_page_has_no_body() {
         let mut out = Vec::new();
-        page(&mut out, 404, false, true, b"");
+        page(&mut out, &exchange(None), 404, false, true, b"");
         assert!(out.ends_with(b"Connection: close\r\n\r\n"));
+    }
+
+    #[test]
+    fn keepalive_header() {
+        let mut out = Vec::new();
+        connection(&mut out, true, b"", Some(20));
+        assert_eq!(out, b"Connection: keep-alive\r\nKeep-Alive: timeout=20\r\n");
+        out.clear();
+        connection(&mut out, false, b"", Some(20));
+        assert_eq!(out, b"Connection: close\r\n");
+    }
+
+    #[test]
+    fn location_origin_flags() {
+        let mut x = exchange(None);
+        x.local = "127.0.0.1:8080".parse().unwrap();
+        x.host = b"a".to_vec();
+        x.server_name = b"first.example".to_vec();
+        let origin = |x: &Exchange| {
+            let mut out = Vec::new();
+            push_location_origin(&mut out, x);
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(origin(&x), "http://a:8080");
+        let h = Http {
+            port_in_redirect: false,
+            server_name_in_redirect: true,
+            ..Http::default()
+        };
+        x.http = std::sync::Arc::new(h);
+        assert_eq!(origin(&x), "http://first.example");
+        let h = Http {
+            absolute_redirect: false,
+            ..Http::default()
+        };
+        x.http = std::sync::Arc::new(h);
+        assert_eq!(origin(&x), "");
     }
 
     #[test]
@@ -241,9 +412,20 @@ mod tests {
 
     #[test]
     fn mime_types() {
-        assert_eq!(mime(b"/a/index.HTML"), b"text/html");
-        assert_eq!(mime(b"/a.b/file"), b"application/octet-stream");
-        assert_eq!(mime(b"/x.woff2"), b"font/woff2");
-        assert_eq!(mime(b"/x."), b"application/octet-stream");
+        let d = Http::default();
+        assert_eq!(mime_for(&d, b"/a/index.HTML"), b"text/html");
+        assert_eq!(mime_for(&d, b"/a.b/file"), b"application/octet-stream");
+        assert_eq!(mime_for(&d, b"/x.woff2"), b"font/woff2");
+        assert_eq!(mime_for(&d, b"/x."), b"application/octet-stream");
+        let mut h = Http {
+            default_type: b"text/plain"[..].into(),
+            types: Box::new([(b"html"[..].into(), b"text/x-html"[..].into())]),
+            ..Http::default()
+        };
+        assert_eq!(mime_for(&h, b"/a.HTML"), b"text/x-html");
+        assert_eq!(mime_for(&h, b"/a.css"), b"text/css");
+        assert_eq!(mime_for(&h, b"/a.zzz"), b"text/plain");
+        h.types_only = true;
+        assert_eq!(mime_for(&h, b"/a.css"), b"text/plain");
     }
 }

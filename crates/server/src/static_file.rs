@@ -9,7 +9,7 @@ use proxelo_http1::{Method, http_date, push_hex, push_u64};
 use proxelo_snapshot::{Bandwidth, HeaderOps};
 
 use crate::compress;
-use crate::conn::{Conn, KeepAlive, SEND_TIMEOUT, body_len};
+use crate::conn::{Conn, KeepAlive, body_len};
 use crate::io::write_timeout;
 use crate::range::{self, Answer, Ranges, Span};
 use crate::reply;
@@ -52,7 +52,9 @@ impl Conn {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
         let modified = http_date(mtime);
-        // nginx ETag: hex mtime and length.
+        // nginx ETag: hex mtime and length; none with etag off, and then
+        // If-None-Match cannot match.
+        let send_etag = self.x.http.etag;
         let etag = &mut self.x.scratch;
         etag.clear();
         etag.push(b'"');
@@ -61,17 +63,18 @@ impl Conn {
         push_hex(etag, len);
         etag.push(b'"');
         let not_modified = match self.x.main_header(b"if-none-match") {
-            Some(v) => v == b"*" || v == &self.x.scratch[..],
-            None => self.x.main_header(b"if-modified-since") == Some(&modified[..]),
+            Some(v) => v == b"*" || (send_etag && v == &self.x.scratch[..]),
+            None => self.x.unmodified_since(&modified),
         };
         // Ranges apply to a 200 only: not to a 304 or a page error_page set.
         let ranges = match self.x.main_header(b"range") {
             Some(v) if !not_modified && self.x.err_status == 0 && self.if_range(&modified) => {
-                range::parse(v, len)
+                range::parse(v, len, self.x.http.max_ranges)
             }
             _ => Ranges::WHOLE,
         };
-        let mime = reply::mime(&self.x.path);
+        let http = std::sync::Arc::clone(&self.x.http);
+        let mime = reply::mime_for(&http, &self.x.path);
         // The response filters run before compression and ranges; a body
         // they change is sent whole.
         let mut plan = if not_modified {
@@ -122,7 +125,7 @@ impl Conn {
             (Answer::Whole, _) => self.x.status(200),
         };
         self.extra(ops, status);
-        let keep = self.x.req.keep_alive;
+        let keep = self.x.keeps_alive();
         if status == 416 {
             return self.unsatisfiable(len, keep).await;
         }
@@ -145,7 +148,7 @@ impl Conn {
 
         let out = &mut self.out;
         out.clear();
-        reply::start(out, status, b"");
+        reply::start(out, self.x.http.server_tokens, status, b"");
         if !not_modified {
             out.extend_from_slice(b"Content-Type: ");
             if boundary != 0 {
@@ -165,9 +168,11 @@ impl Conn {
             out.extend_from_slice(&modified);
             out.extend_from_slice(b"\r\n");
         }
-        out.extend_from_slice(b"ETag: ");
-        out.extend_from_slice(&self.x.scratch);
-        out.extend_from_slice(b"\r\n");
+        if send_etag {
+            out.extend_from_slice(b"ETag: ");
+            out.extend_from_slice(&self.x.scratch);
+            out.extend_from_slice(b"\r\n");
+        }
         if gz {
             out.extend_from_slice(b"Content-Encoding: gzip\r\n");
         }
@@ -178,11 +183,12 @@ impl Conn {
             out.extend_from_slice(b"Content-Range: bytes ");
             range::push_span(out, *one, len);
             out.extend_from_slice(b"\r\n");
-        } else if status == 200 {
-            // nginx's range filter offers ranges on 200 only.
+        } else if status == 200 && http.max_ranges != Some(0) {
+            // nginx's range filter offers ranges on 200 only, and not at
+            // all with max_ranges 0.
             out.extend_from_slice(b"Accept-Ranges: bytes\r\n");
         }
-        reply::connection(out, keep, &self.x.resp_extra);
+        reply::connection(out, keep, &self.x.resp_extra, self.x.http.keepalive_header);
         out.extend_from_slice(b"\r\n");
         self.x.sent.status = status;
         self.x.sent.bytes = out.len() as u64;
@@ -210,7 +216,7 @@ impl Conn {
             range::push_close(&mut self.out, boundary);
         }
         if !self.out.is_empty() {
-            return write_timeout(&mut self.client, &self.out, SEND_TIMEOUT)
+            return write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
                 .await
                 .is_ok()
                 && keep;
@@ -234,14 +240,14 @@ impl Conn {
     ) -> KeepAlive {
         let head_only = self.x.req.method == Method::Head;
         let chunked = compress::chunked_for(&self.x);
-        let keep = self.x.req.keep_alive && (chunked || head_only);
+        let keep = self.x.keeps_alive() && (chunked || head_only);
         let (token, coder) = match encoding {
             Some((e, k)) => (Some(e.token()), Some(k)),
             None => (None, None),
         };
         let out = &mut self.out;
         out.clear();
-        reply::start(out, status, b"");
+        reply::start(out, self.x.http.server_tokens, status, b"");
         out.extend_from_slice(b"Content-Type: ");
         out.extend_from_slice(mime);
         out.extend_from_slice(b"\r\n");
@@ -251,12 +257,14 @@ impl Conn {
                 out.extend_from_slice(modified);
                 out.extend_from_slice(b"\r\n");
             }
-            out.extend_from_slice(b"ETag: ");
-            if plan.etag(token.is_some()) == crate::filter::Etag::Weak {
-                out.extend_from_slice(b"W/");
+            if self.x.http.etag {
+                out.extend_from_slice(b"ETag: ");
+                if plan.etag(token.is_some()) == crate::filter::Etag::Weak {
+                    out.extend_from_slice(b"W/");
+                }
+                out.extend_from_slice(&self.x.scratch);
+                out.extend_from_slice(b"\r\n");
             }
-            out.extend_from_slice(&self.x.scratch);
-            out.extend_from_slice(b"\r\n");
         }
         if vary {
             out.extend_from_slice(b"Vary: Accept-Encoding\r\n");
@@ -269,7 +277,7 @@ impl Conn {
         if chunked && !head_only {
             out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
         }
-        reply::connection(out, keep, &self.x.resp_extra);
+        reply::connection(out, keep, &self.x.resp_extra, self.x.http.keepalive_header);
         out.extend_from_slice(b"\r\n");
         self.x.sent.status = status;
         let head_len = self.out.len() as u64;
@@ -318,7 +326,7 @@ impl Conn {
             }
             if (last || self.out.len() >= FILE_CHUNK) && !self.out.is_empty() {
                 self.x.sent.bytes += self.out.len() as u64;
-                if write_timeout(&mut self.client, &self.out, SEND_TIMEOUT)
+                if write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
                     .await
                     .is_err()
                 {
@@ -396,7 +404,7 @@ impl Conn {
             }
             if (last || self.out.len() >= FILE_CHUNK) && !self.out.is_empty() {
                 self.x.sent.bytes += self.out.len() as u64;
-                if write_timeout(&mut self.client, &self.out, SEND_TIMEOUT)
+                if write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
                     .await
                     .is_err()
                 {
@@ -446,7 +454,7 @@ impl Conn {
             self.out.truncate(start + n);
             crate::filter::map_bytes(map, &mut self.out[start..]);
             left -= n as u64;
-            if write_timeout(&mut self.client, &self.out, SEND_TIMEOUT)
+            if write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
                 .await
                 .is_err()
             {
@@ -476,12 +484,12 @@ impl Conn {
     async fn unsatisfiable(&mut self, len: u64, keep: KeepAlive) -> KeepAlive {
         let out = &mut self.out;
         out.clear();
-        reply::start(out, 416, b"");
+        reply::start(out, self.x.http.server_tokens, 416, b"");
         out.extend_from_slice(b"Content-Range: bytes */");
         push_u64(out, len);
         out.extend_from_slice(b"\r\n");
         let head = self.x.req.method == Method::Head;
-        reply::page(out, 416, keep, head, &self.x.resp_extra);
+        reply::page(out, &self.x, 416, keep, head, &self.x.resp_extra);
         self.x.sent.status = 416;
         self.x.sent.bytes = out.len() as u64;
         self.x.sent.body_bytes = body_len(out) as u64;
@@ -506,13 +514,13 @@ impl Conn {
             .map_or(0, |d| d.as_secs());
         let status = self.x.status(200);
         self.extra(ops, status);
-        let keep = self.x.req.keep_alive;
+        let keep = self.x.keeps_alive();
         let body_len = HEADER.len() as u64 + len - start;
         let out = &mut self.out;
         out.clear();
-        reply::start(out, status, b"");
+        reply::start(out, self.x.http.server_tokens, status, b"");
         out.extend_from_slice(b"Content-Type: ");
-        out.extend_from_slice(reply::mime(&self.x.path));
+        out.extend_from_slice(reply::mime_for(&self.x.http, &self.x.path));
         out.extend_from_slice(b"\r\nContent-Length: ");
         push_u64(out, body_len);
         out.extend_from_slice(b"\r\nLast-Modified: ");
@@ -522,7 +530,7 @@ impl Conn {
         out.push(b'-');
         push_hex(out, len);
         out.extend_from_slice(b"\"\r\nAccept-Ranges: bytes\r\n");
-        reply::connection(out, keep, &self.x.resp_extra);
+        reply::connection(out, keep, &self.x.resp_extra, self.x.http.keepalive_header);
         out.extend_from_slice(b"\r\n");
         self.x.sent.status = status;
         self.x.sent.bytes = out.len() as u64;
@@ -547,12 +555,12 @@ impl Conn {
     /// A directory without a trailing slash gets a 301 to the same URI with
     /// one, absolute, from the Host header and the listen port.
     pub async fn redirect_dir(&mut self) -> KeepAlive {
-        let keep = self.x.req.keep_alive;
+        let keep = self.x.keeps_alive();
         let out = &mut self.out;
         out.clear();
-        reply::start(out, 301, b"");
+        reply::start(out, self.x.http.server_tokens, 301, b"");
         out.extend_from_slice(b"Location: ");
-        reply::push_origin(out, self.x.tls.is_some(), &self.x.host, self.x.local);
+        reply::push_location_origin(out, &self.x);
         reply::push_uri_path(out, &self.x.path);
         out.push(b'/');
         if !self.x.args.is_empty() {
@@ -561,7 +569,7 @@ impl Conn {
         }
         out.extend_from_slice(b"\r\n");
         let head = self.x.req.method == Method::Head;
-        reply::page(out, 301, keep, head, &self.x.resp_extra);
+        reply::page(out, &self.x, 301, keep, head, &self.x.resp_extra);
         self.x.sent.status = 301;
         self.x.sent.bytes = out.len() as u64;
         self.x.sent.body_bytes = body_len(out) as u64;

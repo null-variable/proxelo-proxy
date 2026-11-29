@@ -5,8 +5,8 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
-use proxelo_http1::{Method, Request, normalize_path};
-use proxelo_snapshot::{Captures, Facts};
+use proxelo_http1::{Method, Request, normalize_path_with};
+use proxelo_snapshot::{Captures, Facts, Http, IfModifiedSince};
 
 use crate::tls::TlsInfo;
 
@@ -155,6 +155,16 @@ pub(crate) struct Exchange {
     pub listener: SocketAddr,
     /// Subrequest nesting: 0 for a client's request.
     pub depth: u8,
+    /// Core settings of the route (or site) answering; nginx's defaults
+    /// until one is chosen.
+    pub http: std::sync::Arc<Http>,
+    /// The first hostname of the site answering, for
+    /// server_name_in_redirect; empty before a site is chosen.
+    pub server_name: Vec<u8>,
+    /// When the connection was accepted (keepalive_time).
+    pub conn_started: Instant,
+    /// Adjacent slashes in the path stay (merge_slashes off).
+    pub keep_slashes: bool,
     /// The snapshot answering the request, for its subrequests. `None`
     /// between requests and in the simulator.
     pub active: Option<std::sync::Arc<crate::Active>>,
@@ -249,6 +259,10 @@ impl Exchange {
             err_lines: Vec::new(),
             listener: local,
             depth: 0,
+            http: std::sync::Arc::new(Http::default()),
+            server_name: Vec::new(),
+            conn_started: Instant::now(),
+            keep_slashes: false,
             active: None,
             paged: false,
             ssi: None,
@@ -337,7 +351,13 @@ impl Exchange {
             Some(h) => host_key(h.get(&self.head), &mut self.host),
             None => self.host.clear(),
         }
-        if normalize_path(self.req.path.get(&self.head), &mut self.path).is_err() {
+        if normalize_path_with(
+            self.req.path.get(&self.head),
+            &mut self.path,
+            !self.keep_slashes,
+        )
+        .is_err()
+        {
             return Err(400);
         }
         self.args.clear();
@@ -405,6 +425,98 @@ impl Exchange {
             self.request_header(name)
         }
     }
+
+    /// Whether If-Modified-Since says a response last modified at
+    /// `modified` (an HTTP date) is unchanged, under if_modified_since.
+    pub(crate) fn unmodified_since(&self, modified: &[u8]) -> bool {
+        let Some(since) = self.main_header(b"if-modified-since") else {
+            return false;
+        };
+        match self.http.if_modified_since {
+            IfModifiedSince::Off => false,
+            IfModifiedSince::Exact => since == modified,
+            IfModifiedSince::Before => {
+                let secs = |v: &[u8]| {
+                    std::str::from_utf8(v)
+                        .ok()
+                        .and_then(crate::compress::httpdate_secs)
+                };
+                matches!((secs(modified), secs(since)), (Some(m), Some(s)) if m <= s)
+            }
+        }
+    }
+
+    /// The browser the User-Agent names, as far as nginx tells them apart.
+    pub(crate) fn browser(&self) -> Browser {
+        let Some(ua) = self.request_header(b"user-agent") else {
+            return Browser::Other;
+        };
+        let find = |needle: &[u8]| ua.windows(needle.len()).position(|w| w == needle);
+        if find(b"Opera").is_some() {
+            return Browser::Other;
+        }
+        if let Some(i) = find(b"MSIE ") {
+            // "MSIE 6.0": nginx needs the version digit and dot to follow.
+            let v = &ua[i + 5..];
+            let msie6 = v.get(1) == Some(&b'.')
+                && match v.first() {
+                    Some(b'4' | b'5') => true,
+                    Some(b'6') => !v[2..].windows(3).any(|w| w == b"SV1"),
+                    _ => false,
+                };
+            return if msie6 { Browser::Msie6 } else { Browser::Msie };
+        }
+        if find(b"Gecko/").is_some() {
+            Browser::Other
+        } else if find(b"Chrome/").is_some() {
+            Browser::Chrome
+        } else if find(b"Safari/").is_some() && find(b"Mac OS X").is_some() {
+            Browser::Safari
+        } else {
+            Browser::Other
+        }
+    }
+
+    /// Whether the connection may stay open after this response: the
+    /// request allows it, and the route's keepalive settings do too.
+    pub(crate) fn keeps_alive(&self) -> bool {
+        if !self.req.keep_alive {
+            return false;
+        }
+        let h = &self.http;
+        if h.keepalive_timeout.is_none()
+            || self.requests >= h.keepalive_requests
+            || self.conn_started.elapsed() > h.keepalive_time
+        {
+            return false;
+        }
+        match self.browser() {
+            Browser::Msie6 => !(h.keepalive_disable.msie6 && self.req.method == Method::Post),
+            Browser::Safari => !h.keepalive_disable.safari,
+            _ => true,
+        }
+    }
+
+    /// The host of a Location the proxy makes itself: the site's first
+    /// name with server_name_in_redirect, else the request's.
+    pub(crate) fn redirect_host(&self) -> &[u8] {
+        if self.http.server_name_in_redirect && !self.server_name.is_empty() {
+            &self.server_name
+        } else {
+            &self.host
+        }
+    }
+}
+
+/// What nginx's `ngx_http_process_user_agent` tells apart, as far as the
+/// core settings care.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Browser {
+    Msie,
+    Msie6,
+    Chrome,
+    Safari,
+    Other,
 }
 
 impl Facts for Exchange {

@@ -10,8 +10,8 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use proxelo_http1::{
-    Body, ChunkedDecoder, Error as ParseError, Method, Response, parse_request, push_u64,
-    request_line_complete,
+    Body, ChunkedDecoder, Error as ParseError, HeadRules, Method, Response, parse_request_with,
+    push_u64, request_line_complete,
 };
 use proxelo_snapshot::{Action, HeaderOps, MatchError};
 
@@ -20,19 +20,6 @@ use crate::exchange::Exchange;
 use crate::io::{Stream, write_timeout};
 use crate::phases::{Outcome, Phases};
 use crate::{Active, acme, drain, headers, log, reply};
-
-// nginx defaults.
-const CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
-pub(crate) const CLIENT_BODY_TIMEOUT: Duration = Duration::from_secs(60);
-pub(crate) const SEND_TIMEOUT: Duration = Duration::from_secs(60);
-const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(75);
-/// `client_header_buffer_size`, growing up to `large_client_header_buffers`.
-pub(crate) const HEADER_BUF: usize = 1024;
-pub(crate) const MAX_HEADER: usize = 32 * 1024;
-/// `client_max_body_size`.
-pub(crate) const MAX_BODY: u64 = 1024 * 1024;
-/// `keepalive_requests`.
-const KEEPALIVE_REQUESTS: u64 = 1000;
 
 /// Unread part of the request body.
 pub(crate) enum BodyLeft {
@@ -63,7 +50,7 @@ pub(crate) fn upstream_fail(e: io::Error) -> Fail {
 pub(crate) enum Sink<'a> {
     Drop,
     Upstream(&'a mut crate::upstream::UpStream, Duration),
-    /// The body without framing, at most [`MAX_BODY`] bytes.
+    /// The body without framing, at most `client_max_body_size` bytes.
     Collect(&'a mut Vec<u8>),
 }
 
@@ -73,6 +60,12 @@ pub(crate) type KeepAlive = bool;
 pub(crate) struct Conn {
     pub client: Stream,
     served: bool,
+    /// How request heads are read: the listener's limits, nginx's defaults
+    /// until the first request finds the listener.
+    pub head: proxelo_snapshot::RequestHead,
+    /// Idle time allowed before the next request: the last route's
+    /// keepalive_timeout.
+    keepalive_timeout: Duration,
     pub buf: Buf,
     pub ubuf: Buf,
     pub resp: Response,
@@ -134,6 +127,8 @@ impl Conn {
         Self {
             client,
             served: false,
+            head: proxelo_snapshot::RequestHead::default(),
+            keepalive_timeout: Duration::from_secs(75),
             buf: Buf::new(),
             ubuf: Buf::new(),
             resp: Response::default(),
@@ -157,6 +152,12 @@ impl Conn {
     /// snapshot, read once per request.
     pub async fn serve(mut self, active: impl Fn() -> std::sync::Arc<Active>) {
         loop {
+            // The listener's head limits of the newest snapshot, for the
+            // head about to be read.
+            if let Some(l) = active().rt.listener(self.x.listener) {
+                self.head = l.head;
+                self.x.keep_slashes = l.head.keep_slashes;
+            }
             match self.read_head().await {
                 Ok(true) => {}
                 Ok(false) => return,
@@ -167,7 +168,7 @@ impl Conn {
             }
             let active = active();
             self.x.requests += 1;
-            if self.x.requests >= KEEPALIVE_REQUESTS || drain::draining() {
+            if drain::draining() {
                 self.x.req.keep_alive = false;
             }
             self.x.active = Some(std::sync::Arc::clone(&active));
@@ -176,6 +177,11 @@ impl Conn {
             if !keep {
                 return;
             }
+            self.keepalive_timeout = self
+                .x
+                .http
+                .keepalive_timeout
+                .unwrap_or(Duration::from_secs(75));
             self.served = true;
         }
     }
@@ -216,7 +222,7 @@ impl Conn {
                 continue;
             };
             if m.request_body && body.is_none() {
-                body = Some(self.peek_body(MAX_BODY).await?);
+                body = Some(self.peek_body(self.x.http.max_body).await?);
             }
             let method = self.x.req.method_span.get(&self.x.head).to_vec();
             for uri in &m.uris {
@@ -240,12 +246,17 @@ impl Conn {
     /// Reads until a full request head is buffered. `Ok(false)` means the
     /// connection ended or timed out; nginx closes silently then.
     async fn read_head(&mut self) -> Result<bool, ParseError> {
+        let rules = HeadRules {
+            max_headers: self.head.max_headers,
+            underscores: self.head.underscores,
+            strict_names: self.head.strict_names,
+        };
         loop {
-            if self.buf.end > 0 && parse_request(self.buf.filled(), &mut self.x.req)? {
+            if self.buf.end > 0 && parse_request_with(self.buf.filled(), &mut self.x.req, &rules)? {
                 self.x.started = Instant::now();
                 return Ok(true);
             }
-            if self.buf.end >= MAX_HEADER {
+            if self.buf.end >= self.head.max_size {
                 return Err(if request_line_complete(self.buf.filled()) {
                     ParseError::HeaderTooLarge
                 } else {
@@ -254,13 +265,14 @@ impl Conn {
             }
             let idle = self.buf.end == 0 && self.served;
             let wait = if idle {
-                KEEPALIVE_TIMEOUT
+                self.keepalive_timeout
             } else {
-                CLIENT_HEADER_TIMEOUT
+                self.head.timeout
             };
             let read = tokio::time::timeout(
                 wait,
-                self.buf.fill(&mut self.client, HEADER_BUF, MAX_HEADER),
+                self.buf
+                    .fill(&mut self.client, self.head.buffer_size, self.head.max_size),
             );
             // An idle keepalive connection closes when draining starts.
             let r = if idle {
@@ -280,10 +292,12 @@ impl Conn {
 
     /// Answers a request that could not be parsed and closes.
     async fn error(&mut self, status: u16) {
+        // A head that failed to parse leaves spans into `buf`, not `x.head`.
+        self.x.req.headers.clear();
         self.out.clear();
-        reply::start(&mut self.out, status, b"");
-        reply::page(&mut self.out, status, false, false, b"");
-        let _ = write_timeout(&mut self.client, &self.out, SEND_TIMEOUT).await;
+        reply::start(&mut self.out, self.x.http.server_tokens, status, b"");
+        reply::page(&mut self.out, &self.x, status, false, false, b"");
+        let _ = write_timeout(&mut self.client, &self.out, self.x.http.send_timeout).await;
     }
 
     async fn handle(&mut self, active: &Active) -> KeepAlive {
@@ -343,11 +357,6 @@ impl Conn {
             Body::None | Body::Close => BodyLeft::None,
         };
 
-        if let Body::Length(n) = self.x.req.body
-            && n > MAX_BODY
-        {
-            return self.page(413).await;
-        }
         if !std::sync::Arc::ptr_eq(&self.x.lookups, &active.rt.lookups) {
             self.x.lookups = std::sync::Arc::clone(&active.rt.lookups);
         }
@@ -390,6 +399,9 @@ impl Conn {
         };
         done.site = Some(site_index);
         let site = &active.rt.sites[site_index as usize];
+        self.x.http = std::sync::Arc::clone(&site.http);
+        self.x.server_name.clear();
+        self.x.server_name.extend_from_slice(&site.server_name);
         if site.redirect_https && !self.x.https() {
             return self.redirect_https().await;
         }
@@ -397,9 +409,31 @@ impl Conn {
             crate::access::real_ip(&mut self.x, ri);
         }
         let mut phases = Phases::new(site, false);
+        // client_max_body_size is checked once, against the first location
+        // found (nginx's find_config phase); error_page redirects do not
+        // check it again.
+        let mut body_checked = false;
         loop {
             let outcome = phases.run(&mut self.x);
             done.route = phases.route;
+            // The route's core settings, for the body it reads and the
+            // response it makes.
+            let http = match phases.route {
+                Some(r) => &site.routes[r as usize].http,
+                None => &site.http,
+            };
+            if !std::sync::Arc::ptr_eq(&self.x.http, http) {
+                self.x.http = std::sync::Arc::clone(http);
+            }
+            if !body_checked && phases.route.is_some() {
+                body_checked = true;
+                if let Body::Length(n) = self.x.req.body
+                    && n > self.x.http.max_body
+                {
+                    phases.fail(413);
+                    continue;
+                }
+            }
             if !phases.mirrors.is_empty() {
                 let due = std::mem::take(&mut phases.mirrors);
                 if let Err(status) = self.mirror(site, &due).await {
@@ -540,21 +574,21 @@ impl Conn {
     /// Answers `status` with the body in `tmpl`.
     pub async fn send_text(&mut self, status: u16) -> KeepAlive {
         let status = self.x.status(status);
-        let keep = self.x.req.keep_alive;
+        let keep = self.x.keeps_alive();
         let out = &mut self.out;
         out.clear();
-        reply::start(out, status, b"");
+        reply::start(out, self.x.http.server_tokens, status, b"");
         if !self.x.tmpl.is_empty() {
             // nginx types the body by the URI's extension, like a file,
-            // falling back to `default_type application/octet-stream`.
+            // falling back to default_type.
             out.extend_from_slice(b"Content-Type: ");
-            out.extend_from_slice(reply::mime(&self.x.path));
+            out.extend_from_slice(reply::mime_for(&self.x.http, &self.x.path));
             out.extend_from_slice(b"\r\n");
         }
         out.extend_from_slice(b"Content-Length: ");
         push_u64(out, self.x.tmpl.len() as u64);
         out.extend_from_slice(b"\r\n");
-        reply::connection(out, keep, &self.x.resp_extra);
+        reply::connection(out, keep, &self.x.resp_extra, self.x.http.keepalive_header);
         out.extend_from_slice(b"\r\n");
         let mut body = 0;
         if self.x.req.method != Method::Head {
@@ -568,18 +602,18 @@ impl Conn {
     /// scheme, host and port when it is a path (nginx `absolute_redirect on`).
     async fn send_redirect(&mut self, status: u16) -> KeepAlive {
         let status = self.x.status(status);
-        let keep = self.x.req.keep_alive && keeps_alive(status);
+        let keep = self.x.keeps_alive() && keeps_alive(status);
         let out = &mut self.out;
         out.clear();
-        reply::start(out, status, b"");
+        reply::start(out, self.x.http.server_tokens, status, b"");
         out.extend_from_slice(b"Location: ");
         if self.x.tmpl.starts_with(b"/") {
-            reply::push_origin(out, self.x.tls.is_some(), &self.x.host, self.x.local);
+            reply::push_location_origin(out, &self.x);
         }
         reply::push_header_value(out, &self.x.tmpl);
         out.extend_from_slice(b"\r\n");
         let head = self.x.req.method == Method::Head;
-        reply::page(out, status, keep, head, &self.x.resp_extra);
+        reply::page(out, &self.x, status, keep, head, &self.x.resp_extra);
         let body = body_len(out);
         self.send(keep, status, body).await
     }
@@ -587,10 +621,10 @@ impl Conn {
     /// 301 to the same URI over https on the default port, like the nginx
     /// idiom `return 301 https://$host$request_uri`.
     async fn redirect_https(&mut self) -> KeepAlive {
-        let keep = self.x.req.keep_alive;
+        let keep = self.x.keeps_alive();
         let out = &mut self.out;
         out.clear();
-        reply::start(out, 301, b"");
+        reply::start(out, self.x.http.server_tokens, 301, b"");
         out.extend_from_slice(b"Location: https://");
         if self.x.host.is_empty() {
             let _ = std::io::Write::write_fmt(out, format_args!("{}", self.x.local.ip()));
@@ -600,7 +634,7 @@ impl Conn {
         out.extend_from_slice(self.x.req.target.get(&self.x.head));
         out.extend_from_slice(b"\r\n");
         let head = self.x.req.method == Method::Head;
-        reply::page(out, 301, keep, head, b"");
+        reply::page(out, &self.x, 301, keep, head, b"");
         let body = body_len(out);
         self.send(keep, 301, body).await
     }
@@ -615,8 +649,9 @@ impl Conn {
             }
             if self.buf.end == 0 {
                 match tokio::time::timeout(
-                    CLIENT_BODY_TIMEOUT,
-                    self.buf.fill(&mut self.client, HEADER_BUF, MAX_HEADER),
+                    self.x.http.body_timeout,
+                    self.buf
+                        .fill(&mut self.client, self.head.buffer_size, self.head.max_size),
                 )
                 .await
                 {
@@ -643,7 +678,7 @@ impl Conn {
                         })
                         .map_err(|_| Fail::BadBody)?;
                     *total += data;
-                    if !matches!(sink, Sink::Drop) && *total > MAX_BODY {
+                    if !matches!(sink, Sink::Drop) && *total > self.x.http.max_body {
                         return Err(Fail::TooLarge);
                     }
                     (take, dec.is_done())
@@ -675,7 +710,7 @@ impl Conn {
         if keep && self.pump_body(Sink::Drop).await.is_err() {
             return false;
         }
-        write_timeout(&mut self.client, &self.out, SEND_TIMEOUT)
+        write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
             .await
             .is_ok()
             && keep
@@ -683,7 +718,7 @@ impl Conn {
 
     pub async fn page(&mut self, status: u16) -> KeepAlive {
         self.x.paged = true;
-        let keep = self.x.req.keep_alive && keeps_alive(status);
+        let keep = self.x.keeps_alive() && keeps_alive(status);
         self.out.clear();
         // 495 and 496 are nginx's internal codes; the client sees 400.
         let wire = if matches!(status, 495 | 496) {
@@ -691,7 +726,7 @@ impl Conn {
         } else {
             status
         };
-        reply::start(&mut self.out, wire, b"");
+        reply::start(&mut self.out, self.x.http.server_tokens, wire, b"");
         // The access phase's challenge, or the cookies and Location of a
         // sign-in redirect.
         if matches!(status, 401 | 302) {
@@ -706,7 +741,12 @@ impl Conn {
             self.out.extend_from_slice(b"Content-Length: ");
             push_u64(&mut self.out, body.len() as u64);
             self.out.extend_from_slice(b"\r\n");
-            reply::connection(&mut self.out, keep, &self.x.resp_extra);
+            reply::connection(
+                &mut self.out,
+                keep,
+                &self.x.resp_extra,
+                self.x.http.keepalive_header,
+            );
             self.out.extend_from_slice(b"\r\n");
             let n = if head { 0 } else { body.len() };
             if !head {
@@ -714,7 +754,14 @@ impl Conn {
             }
             return self.send(keep, wire, n).await;
         }
-        reply::page(&mut self.out, status, keep, head, &self.x.resp_extra);
+        reply::page(
+            &mut self.out,
+            &self.x,
+            status,
+            keep,
+            head,
+            &self.x.resp_extra,
+        );
         let body = body_len(&self.out);
         self.send(keep, wire, body).await
     }

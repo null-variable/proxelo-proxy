@@ -16,6 +16,9 @@ use proxelo_api::snapshot::v1::{
 use proxelo_server::{Listeners, Server};
 use proxelo_snapshot::Runtime;
 
+/// The Server header with nginx's default server_tokens on.
+const SERVER: &str = concat!("Server: proxelo/", env!("CARGO_PKG_VERSION"), "\r\n");
+
 fn route(kind: path_match::Kind, path: &str, action: action::Kind) -> Route {
     Route {
         path: Some(PathMatch {
@@ -296,7 +299,7 @@ fn static_files() {
     let (h, b) = get(addr, &format!("GET / HTTP/1.1\r\n{host}\r\n"));
     assert_eq!(status(&h), 200, "{h}");
     assert!(h.contains("Content-Type: text/html\r\n"));
-    assert!(h.contains("Server: proxelo\r\n"));
+    assert!(h.contains(SERVER));
     assert!(h.contains("ETag: \""));
     assert_eq!(b, b"<h1>home</h1>");
 
@@ -1303,10 +1306,7 @@ fn proxy_request_edits() {
     }
 
     let (h, _) = get(addr, &format!("GET /hidden/ HTTP/1.1\r\n{host}\r\n"));
-    assert!(
-        h.contains("Server: proxelo\r\n") && !h.contains("backend"),
-        "{h}"
-    );
+    assert!(h.contains(SERVER) && !h.contains("backend"), "{h}");
     assert!(!h.contains("X-Accel") && !h.contains("2030"), "{h}");
     let (h, _) = get(addr, &format!("GET /passed/ HTTP/1.1\r\n{host}\r\n"));
     assert!(
@@ -1329,4 +1329,153 @@ fn proxy_request_edits() {
         "{:?}",
         t.elapsed()
     );
+}
+
+#[test]
+fn core_http_settings() {
+    use path_match::Kind::Prefix;
+    let root = www();
+    let mut types = std::collections::HashMap::new();
+    types.insert("bin".to_string(), "application/x-test".to_string());
+    // The route turns off ETag, ranges and server tokens and types .bin.
+    let mut files = route(Prefix, "/", static_root(&root));
+    files.http = Some(ir::Http {
+        no_etag: true,
+        max_ranges: Some(0),
+        server_tokens: ir::ServerTokens::Off as i32,
+        types,
+        keepalive_header_s: 5,
+        no_port_in_redirect: true,
+        ..Default::default()
+    });
+    // A small body limit on one route, a redirect without its port on another.
+    let mut small = route(Prefix, "/small/", static_root(&root));
+    small.http = Some(ir::Http {
+        max_body: 4,
+        ..Default::default()
+    });
+    let mut snap = snapshot(vec![files, small], vec![]);
+    // Route settings are resolved by the control plane: the site's are not
+    // inherited here.
+    snap.sites[0].http = Some(ir::Http {
+        max_body: 1,
+        ..Default::default()
+    });
+    snap.listeners[0].head = Some(ir::RequestHead {
+        max_headers: 3,
+        strict_names: true,
+        keep_slashes: true,
+        ..Default::default()
+    });
+    let (_, addr) = start(&snap);
+    let host = "Host: example.com\r\n";
+
+    let (h, _) = get(addr, &format!("GET /big.bin HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 200, "{h}");
+    assert!(h.contains("Content-Type: application/x-test\r\n"), "{h}");
+    assert!(!h.contains("ETag:") && !h.contains("Accept-Ranges"), "{h}");
+    assert!(h.contains("Server: proxelo\r\n"), "{h}");
+    assert!(h.contains("Keep-Alive: timeout=5\r\n"), "{h}");
+    // max_ranges 0: a range gets the whole file.
+    let (h, _) = get(
+        addr,
+        &format!("GET /big.bin HTTP/1.1\r\n{host}Range: bytes=0-1\r\n\r\n"),
+    );
+    assert_eq!(status(&h), 200, "{h}");
+
+    let (h, _) = get(
+        addr,
+        &format!("POST /small/x HTTP/1.1\r\n{host}Content-Length: 5\r\n\r\nhello"),
+    );
+    assert_eq!(status(&h), 413, "{h}");
+    // The route's default body limit (1m), not the site's, applies.
+    let (h, _) = get(
+        addr,
+        &format!("GET /index.html HTTP/1.1\r\n{host}Content-Length: 5\r\n\r\nhello"),
+    );
+    assert_eq!(status(&h), 200, "{h}");
+
+    // port_in_redirect off: the directory redirect names no port.
+    let (h, _) = get(addr, &format!("GET /docs HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 301, "{h}");
+    assert!(h.contains("Location: http://example.com/docs/\r\n"), "{h}");
+
+    // The listener's head limits.
+    let (h, _) = get(
+        addr,
+        &format!("GET / HTTP/1.1\r\n{host}A: 1\r\nB: 2\r\nC: 3\r\n\r\n"),
+    );
+    assert_eq!(status(&h), 400, "max_headers: {h}");
+    let (h, _) = get(addr, &format!("GET / HTTP/1.1\r\n{host}X.Y: 1\r\n\r\n"));
+    assert_eq!(status(&h), 400, "strict_names: {h}");
+    // keep_slashes: //small/ does not match the /small/ route (server
+    // tokens on) but / (off).
+    let (h, _) = get(addr, &format!("GET /small/x HTTP/1.1\r\n{host}\r\n"));
+    assert!(h.contains(SERVER), "{h}");
+    let (h, _) = get(addr, &format!("GET //small/x HTTP/1.1\r\n{host}\r\n"));
+    assert!(h.contains("Server: proxelo\r\n"), "{h}");
+}
+
+#[test]
+fn error_page_recursion_and_conditionals() {
+    use path_match::Kind::Prefix;
+    let root = www();
+    // /a/ and /b/ send 404 to the other's missing page, so the second
+    // error_page only applies with recursive_error_pages.
+    let page = |to: &str| {
+        vec![ir::ErrorPage {
+            codes: vec![404],
+            target: Some(ir::error_page::Target::Uri(to.into())),
+            status: None,
+        }]
+    };
+    let mut a = route(Prefix, "/a/", static_root(&root));
+    a.error_pages = page("/b/missing");
+    let mut b = route(Prefix, "/b/", static_root(&root));
+    b.error_pages = page("/index.html");
+    let mut ra = a.clone();
+    ra.path.as_mut().unwrap().value = "/ra/".into();
+    ra.error_pages = page("/rb/missing");
+    let mut rb = b.clone();
+    rb.path.as_mut().unwrap().value = "/rb/".into();
+    rb.http = Some(ir::Http {
+        recursive_error_pages: true,
+        ..Default::default()
+    });
+    let mut before = route(Prefix, "/", static_root(&root));
+    before.http = Some(ir::Http {
+        if_modified_since: ir::IfModifiedSince::Before as i32,
+        ..Default::default()
+    });
+    let docs = route(Prefix, "/docs/", static_root(&root));
+    let (_, addr) = start(&snapshot(vec![a, b, ra, rb, docs, before], vec![]));
+    let host = "Host: example.com\r\n";
+
+    let (h, b) = get(addr, &format!("GET /a/missing HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 404, "{h}");
+    assert!(!b.starts_with(b"<h1>home"), "not recursive");
+    // error_page without `=` keeps the 404.
+    let (h, b) = get(addr, &format!("GET /ra/missing HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 404, "{h}");
+    assert_eq!(b, b"<h1>home</h1>");
+
+    // if_modified_since before: a later date is unmodified too.
+    let later = "If-Modified-Since: Fri, 01 Jan 2100 00:00:00 GMT\r\n";
+    let (h, _) = get(
+        addr,
+        &format!("GET /index.html HTTP/1.1\r\n{host}{later}\r\n"),
+    );
+    assert_eq!(status(&h), 304, "{h}");
+    let early = "If-Modified-Since: Thu, 01 Jan 1970 00:00:00 GMT\r\n";
+    let (h, _) = get(
+        addr,
+        &format!("GET /index.html HTTP/1.1\r\n{host}{early}\r\n"),
+    );
+    assert_eq!(status(&h), 200, "{h}");
+    // exact (the default) needs the same date.
+    let (h, _) = get(
+        addr,
+        &format!("GET /docs/index.html HTTP/1.1\r\n{host}{later}\r\n"),
+    );
+    assert_eq!(status(&h), 200, "{h}");
 }

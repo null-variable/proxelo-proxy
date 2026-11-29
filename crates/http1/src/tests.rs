@@ -130,6 +130,55 @@ fn header_limit() {
     }
     raw.extend_from_slice(b"\r\n");
     assert_eq!(req(&raw).err(), Some(Error::HeaderTooLarge));
+    let mut r = Request::default();
+    let rules = HeadRules {
+        max_headers: 2,
+        ..HeadRules::DEFAULT
+    };
+    let two = b"GET / HTTP/1.1\r\nHost: a\r\nX: y\r\n\r\n";
+    assert_eq!(parse_request_with(two, &mut r, &rules), Ok(true));
+    let three = b"GET / HTTP/1.1\r\nHost: a\r\nX: y\r\nZ: w\r\n\r\n";
+    assert_eq!(
+        parse_request_with(three, &mut r, &rules),
+        Err(Error::HeaderTooLarge)
+    );
+}
+
+#[test]
+fn header_names_like_nginx() {
+    // Underscores and other token bytes are dropped by default.
+    let raw = b"GET / HTTP/1.1\r\nHost: a\r\nX_Y: 1\r\nX!Y: 2\r\nX-Y: 3\r\n\r\n";
+    let r = req(raw).unwrap().unwrap();
+    assert_eq!(r.headers.len(), 2);
+    assert_eq!(header(raw, &r.headers, b"x_y"), None);
+    assert_eq!(header(raw, &r.headers, b"x-y"), Some(&b"3"[..]));
+    // underscores_in_headers on keeps X_Y; ignore_invalid_headers off
+    // rejects X!Y.
+    let mut r = Request::default();
+    let rules = HeadRules {
+        underscores: true,
+        ..HeadRules::DEFAULT
+    };
+    assert_eq!(parse_request_with(raw, &mut r, &rules), Ok(true));
+    assert_eq!(header(raw, &r.headers, b"x_y"), Some(&b"1"[..]));
+    let rules = HeadRules {
+        strict_names: true,
+        ..HeadRules::DEFAULT
+    };
+    assert_eq!(
+        parse_request_with(raw, &mut r, &rules),
+        Err(Error::BadRequest)
+    );
+    // A non-token name is always a 400.
+    assert_eq!(
+        req(b"GET / HTTP/1.1\r\nHost: a\r\nX Y: 1\r\n\r\n").err(),
+        Some(Error::BadRequest)
+    );
+    // Responses keep every token name.
+    let mut resp = Response::default();
+    let raw = b"HTTP/1.1 200 OK\r\nX_Y: 1\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(parse_response(raw, false, &mut resp), Ok(true));
+    assert_eq!(resp.headers.len(), 2);
 }
 
 #[test]

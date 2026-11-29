@@ -15,9 +15,20 @@ fn hex(c: u8) -> Option<u8> {
     }
 }
 
+/// [`normalize_path_with`] merging slashes, as nginx does by default.
+pub fn normalize_path(raw: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+    normalize_path_with(raw, out, true)
+}
+
 /// Writes the normalized form of `raw` into `out`, replacing its contents.
 /// `out` keeps its capacity so a reused buffer does not allocate once warm.
-pub fn normalize_path(raw: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+/// Without `merge_slashes` (nginx `merge_slashes off`) `//` stays as sent;
+/// `.` and `..` segments are still resolved.
+pub fn normalize_path_with(
+    raw: &[u8],
+    out: &mut Vec<u8>,
+    merge_slashes: bool,
+) -> Result<(), Error> {
     out.clear();
     if raw.first() != Some(&b'/') {
         return Err(Error::BadRequest);
@@ -40,7 +51,7 @@ pub fn normalize_path(raw: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
             return Err(Error::BadRequest);
         }
         if c == b'/' {
-            if out.last() == Some(&b'/') {
+            if merge_slashes && out.last() == Some(&b'/') {
                 continue;
             }
             if !resolve_dots(out)? {
@@ -99,6 +110,16 @@ mod tests {
         ] {
             assert_eq!(norm(raw).as_deref(), Ok(want), "{raw}");
         }
+    }
+
+    #[test]
+    fn keeps_slashes_when_asked() {
+        let mut out = Vec::new();
+        normalize_path_with(b"/a//b/./c//", &mut out, false).unwrap();
+        assert_eq!(out, b"/a//b/c//");
+        // A `..` after an empty segment pops the empty one, as nginx does.
+        normalize_path_with(b"/a//../b", &mut out, false).unwrap();
+        assert_eq!(out, b"/a/b");
     }
 
     #[test]

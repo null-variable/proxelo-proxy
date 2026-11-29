@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use proxelo_http1::{Body, Method, normalize_path};
 use proxelo_snapshot::{Action, Dav};
 
-use crate::conn::{Conn, Fail, KeepAlive, SEND_TIMEOUT, Sink, keeps_alive};
+use crate::conn::{Conn, Fail, KeepAlive, Sink, keeps_alive};
 use crate::exchange::Exchange;
 use crate::io::write_timeout;
 use crate::reply;
@@ -215,7 +215,7 @@ impl Conn {
             if write_timeout(
                 &mut self.client,
                 b"HTTP/1.1 100 Continue\r\n\r\n",
-                SEND_TIMEOUT,
+                self.x.http.send_timeout,
             )
             .await
             .is_err()
@@ -410,21 +410,21 @@ impl Conn {
 
     /// 201 or 204 without a body; 201 carries Location for PUT and MKCOL.
     async fn send_dav(&mut self, status: u16, location: bool) -> KeepAlive {
-        let keep = self.x.req.keep_alive && keeps_alive(status);
+        let keep = self.x.keeps_alive() && keeps_alive(status);
         let out = &mut self.out;
         out.clear();
-        reply::start(out, status, b"");
+        reply::start(out, self.x.http.server_tokens, status, b"");
         if location {
             // Made absolute like every Location nginx sends itself.
             out.extend_from_slice(b"Location: ");
-            reply::push_origin(out, self.x.tls.is_some(), &self.x.host, self.x.local);
+            reply::push_location_origin(out, &self.x);
             reply::push_uri_path(out, &self.x.path);
             out.extend_from_slice(b"\r\n");
         }
         if status == 201 {
             out.extend_from_slice(b"Content-Length: 0\r\n");
         }
-        reply::connection(out, keep, &self.x.resp_extra);
+        reply::connection(out, keep, &self.x.resp_extra, self.x.http.keepalive_header);
         out.extend_from_slice(b"\r\n");
         self.x.sent.status = status;
         self.x.sent.bytes = self.out.len() as u64;

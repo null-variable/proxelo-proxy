@@ -11,6 +11,7 @@ mod compression;
 mod cond;
 mod edits;
 mod filters;
+mod http;
 mod lookup;
 mod runtime;
 mod template;
@@ -30,6 +31,7 @@ pub use edits::{CookieFlags, CookieName, HeaderRewrite, ProxyEdits, RewriteMatch
 pub use filters::{
     Addition, Charset, Filters, Mirror, Recode, Ssi, SubFilter, Types, Userid, UseridMode,
 };
+pub use http::{Http, IfModifiedSince, KeepaliveDisable, RequestHead, ServerTokens};
 pub use lookup::{GeoTable, Lookup, MapTable, SplitTable, Table, murmur2};
 pub use runtime::{
     AccessLog, Action, Autoindex, AutoindexFormat, Balancing, BuildError, Captures, Certificate,

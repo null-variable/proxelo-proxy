@@ -357,10 +357,16 @@ impl<'s> Phases<'s> {
 
     /// nginx error_page: the first page listing `status` turns the response
     /// into an internal redirect, a named route or a redirect, once per
-    /// request (`recursive_error_pages off`).
+    /// request unless recursive_error_pages is on.
     fn error_page(&mut self, x: &mut Exchange, status: u16) -> Step {
+        // recursive_error_pages of the location the error happened in; the
+        // redirection cycle limit still ends a loop.
+        let recursive = match self.route {
+            Some(r) => self.site.routes[r as usize].http.recursive_error_pages,
+            None => self.site.http.recursive_error_pages,
+        };
         let page = match self.pages.iter().find(|p| p.codes.contains(&status)) {
-            Some(p) if !x.error_paged => p,
+            Some(p) if recursive || !x.error_paged => p,
             _ => return Ok(Outcome::Page(status)),
         };
         x.error_paged = true;
