@@ -2486,3 +2486,113 @@ fn access_log_condition_and_escape() {
     assert_eq!(read("raw.log"), "\"q\"|-\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// lingering_close and reset_timedout_connection: how the connection ends
+/// after a response the client was still sending to.
+#[test]
+fn closing_connections() {
+    use path_match::Kind::Prefix;
+    let ret = |path: &str, status: u32, http: ir::Http| {
+        let mut r = route(
+            Prefix,
+            path,
+            action::Kind::Return(ir::ReturnAction {
+                status,
+                text: "no".into(),
+            }),
+        );
+        r.http = Some(http);
+        r
+    };
+    let routes = vec![
+        ret("/linger/", 403, ir::Http::default()),
+        ret(
+            "/off/",
+            403,
+            ir::Http {
+                lingering_close: ir::LingeringClose::Off as i32,
+                ..Default::default()
+            },
+        ),
+        ret(
+            "/short/",
+            403,
+            ir::Http {
+                lingering_timeout_ms: 200,
+                ..Default::default()
+            },
+        ),
+        ret(
+            "/reset/",
+            444,
+            ir::Http {
+                reset_timedout_connection: true,
+                ..Default::default()
+            },
+        ),
+        ret("/close/", 444, ir::Http::default()),
+    ];
+    let (_, addr) = start(&snapshot(routes, vec![]));
+    // A 403 to a request whose 1 MB body was not read: the connection
+    // closes, so the rest of the body must be drained, not refused.
+    let big = |path: &str| {
+        let mut s = client(addr);
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nContent-Length: 1048576\r\n\r\n"
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s
+    };
+    // Lingering: the server keeps reading, so the whole body goes out and
+    // the response arrives intact; the close is a FIN.
+    let mut s = big("/linger/");
+    s.write_all(&vec![b'x'; 1 << 20]).unwrap();
+    let (head, body) = read_response(&mut s);
+    assert_eq!(status(&head), 403);
+    assert_eq!(body, b"no");
+    assert!(head.contains("Connection: close"), "{head}");
+    let mut rest = Vec::new();
+    assert_eq!(s.read_to_end(&mut rest).unwrap(), 0);
+
+    // lingering_timeout: data keeps being read while it comes; a client
+    // quiet for longer is let go, and what it sends then is refused.
+    let mut s = big("/short/");
+    let (head, _) = read_response(&mut s);
+    assert_eq!(status(&head), 403);
+    for _ in 0..5 {
+        thread::sleep(Duration::from_millis(100));
+        s.write_all(&[b'x'; 16384]).unwrap();
+    }
+    thread::sleep(Duration::from_millis(500));
+    let refused = (0..64).try_for_each(|_| s.write_all(&[b'x'; 16384]));
+    let read = s.read(&mut [0u8; 16]);
+    assert!(
+        refused.is_err() || read.is_err(),
+        "expected a reset: {refused:?} {read:?}"
+    );
+
+    // Off: the socket closes with data unread, which the system answers
+    // with a reset.
+    let mut s = big("/off/");
+    let (head, _) = read_response(&mut s);
+    assert_eq!(status(&head), 403);
+    thread::sleep(Duration::from_millis(100));
+    let sent = (0..64).try_for_each(|_| s.write_all(&[b'x'; 16384]));
+    let read = s.read(&mut [0u8; 16]);
+    assert!(
+        sent.is_err() || read.is_err(),
+        "expected a reset: {sent:?} {read:?}"
+    );
+
+    // 444 with reset_timedout_connection: a reset, not an EOF.
+    let mut s = client(addr);
+    s.write_all(b"GET /reset/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .unwrap();
+    let e = s.read(&mut [0u8; 16]).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+    // Without it: a plain close.
+    let mut s = client(addr);
+    s.write_all(b"GET /close/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .unwrap();
+    assert_eq!(s.read(&mut [0u8; 16]).unwrap(), 0);
+}

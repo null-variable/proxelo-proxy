@@ -303,7 +303,7 @@ async fn request(
         Err(_) => return,
     };
     let (mut ours, theirs) = tokio::io::duplex(PIPE);
-    let mut c = Conn::new(Stream::Pipe(theirs), listener, local, peer);
+    let mut c = Conn::new(Stream::pipe(theirs), listener, local, peer);
     c.x.tls = Some(info);
     c.x.h3 = true;
     let active = move || -> Arc<Active> { server.active() };

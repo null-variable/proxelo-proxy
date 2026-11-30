@@ -114,6 +114,25 @@ pub struct Http {
     pub types_only: bool,
     pub recursive_error_pages: bool,
     pub expires: Expires,
+    pub lingering_close: LingeringClose,
+    pub lingering_time: Duration,
+    pub lingering_timeout: Duration,
+    /// Closes connections the client timed out on, and return 444, with a
+    /// reset (SO_LINGER 0).
+    pub reset_timedout_connection: bool,
+    /// An idle keepalive connection stays at least this long after a
+    /// response, even while draining.
+    pub keepalive_min_timeout: Duration,
+}
+
+/// nginx lingering_close.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LingeringClose {
+    /// When the request body was not read in full or more data is waiting.
+    #[default]
+    On,
+    Always,
+    Off,
 }
 
 /// nginx expires: Expires and Cache-Control on success and redirect
@@ -290,6 +309,11 @@ impl Default for Http {
             types_only: false,
             recursive_error_pages: false,
             expires: Expires::Off,
+            lingering_close: LingeringClose::On,
+            lingering_time: Duration::from_secs(30),
+            lingering_timeout: Duration::from_secs(5),
+            reset_timedout_connection: false,
+            keepalive_min_timeout: Duration::ZERO,
         }
     }
 }
@@ -377,6 +401,15 @@ impl Http {
             types_only: h.types_only,
             recursive_error_pages: h.recursive_error_pages,
             expires,
+            lingering_close: match h.lingering_close() {
+                ir::LingeringClose::Always => LingeringClose::Always,
+                ir::LingeringClose::Off => LingeringClose::Off,
+                ir::LingeringClose::Unspecified | ir::LingeringClose::On => LingeringClose::On,
+            },
+            lingering_time: millis(h.lingering_time_ms, d.lingering_time),
+            lingering_timeout: millis(h.lingering_timeout_ms, d.lingering_timeout),
+            reset_timedout_connection: h.reset_timedout_connection,
+            keepalive_min_timeout: Duration::from_millis(h.keepalive_min_timeout_ms.into()),
         }))
     }
 

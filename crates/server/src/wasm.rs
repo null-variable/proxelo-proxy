@@ -27,7 +27,6 @@ use wasmtime::{
 
 use crate::conn::{BodyLeft, Conn, Fail, Sink};
 use crate::exchange::Exchange;
-use crate::io::write_timeout;
 
 /// Epoch ticks per second; callback timeouts are counted in them.
 const TICK: Duration = Duration::from_millis(10);
@@ -1407,13 +1406,11 @@ impl Conn {
             return Ok(None);
         }
         if self.x.req.expect_continue && self.buf.end == 0 {
-            if write_timeout(
-                &mut self.client,
-                b"HTTP/1.1 100 Continue\r\n\r\n",
-                self.x.http.send_timeout,
-            )
-            .await
-            .is_err()
+            if self
+                .client
+                .send(b"HTTP/1.1 100 Continue\r\n\r\n", self.x.http.send_timeout)
+                .await
+                .is_err()
             {
                 self.x.req.keep_alive = false;
                 return Err(400);

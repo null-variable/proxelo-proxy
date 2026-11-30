@@ -174,7 +174,7 @@ async fn stream(
 ) {
     let is_head = req.method() == http::Method::HEAD;
     let (mut ours, theirs) = tokio::io::duplex(PIPE);
-    let mut c = Conn::new(Stream::Pipe(theirs), from.listener, from.local, from.peer);
+    let mut c = Conn::new(Stream::pipe(theirs), from.listener, from.local, from.peer);
     c.x.tls = Some(from.info);
     c.x.proxy = from.proxy;
     c.x.h2 = true;

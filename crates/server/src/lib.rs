@@ -248,7 +248,7 @@ impl Server {
         let Some(acceptor) = acceptor else {
             drop(active);
             let me = self.clone();
-            let mut c = conn::Conn::new(io::Stream::Tcp(stream), addr, local, peer);
+            let mut c = conn::Conn::new(io::Stream::tcp(stream), addr, local, peer);
             c.x.proxy = proxy;
             c.serve(move || me.active()).await;
             return;
@@ -275,7 +275,7 @@ impl Server {
             Some(b"acme-tls/1") => {}
             _ => {
                 let me = self.clone();
-                let mut c = conn::Conn::new(io::Stream::Tls(Box::new(tls)), addr, local, peer);
+                let mut c = conn::Conn::new(io::Stream::tls(tls), addr, local, peer);
                 c.x.tls = Some(info);
                 c.x.proxy = proxy;
                 c.serve(move || me.active()).await;

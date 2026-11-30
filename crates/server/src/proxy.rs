@@ -423,13 +423,11 @@ impl Conn {
     async fn spool_body(&mut self) -> Option<KeepAlive> {
         self.x.spool.clear();
         if self.x.req.expect_continue && !matches!(self.body, BodyLeft::None) && self.buf.end == 0 {
-            if write_timeout(
-                &mut self.client,
-                b"HTTP/1.1 100 Continue\r\n\r\n",
-                self.x.http.body_timeout,
-            )
-            .await
-            .is_err()
+            if self
+                .client
+                .send(b"HTTP/1.1 100 Continue\r\n\r\n", self.x.http.body_timeout)
+                .await
+                .is_err()
             {
                 return Some(false);
             }
@@ -702,13 +700,10 @@ impl Conn {
             .await
             .map_err(|e| Err(upstream_fail(e)))?;
         if self.x.req.expect_continue && !matches!(self.body, BodyLeft::None) && self.buf.end == 0 {
-            write_timeout(
-                &mut self.client,
-                b"HTTP/1.1 100 Continue\r\n\r\n",
-                self.x.http.send_timeout,
-            )
-            .await
-            .map_err(|_| Err(Fail::Client))?;
+            self.client
+                .send(b"HTTP/1.1 100 Continue\r\n\r\n", self.x.http.send_timeout)
+                .await
+                .map_err(|_| Err(Fail::Client))?;
             self.x.req.expect_continue = false;
         }
         if self.x.spool.active {
@@ -1221,7 +1216,9 @@ impl Conn {
             return Ok(());
         }
         self.x.sent.bytes += self.out.len() as u64;
-        let mut r = write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
+        let mut r = self
+            .client
+            .send(&self.out, self.x.http.send_timeout)
             .await
             .map_err(|_| ());
         if r.is_err() && self.x.ignore_abort {

@@ -13,7 +13,6 @@ use proxelo_snapshot::{Action, Dav};
 
 use crate::conn::{Conn, Fail, KeepAlive, Sink, keeps_alive};
 use crate::exchange::Exchange;
-use crate::io::write_timeout;
 use crate::reply;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -216,13 +215,11 @@ impl Conn {
             .open(&tmp.path)
             .map_err(|e| error(&e, 409))?;
         if self.x.req.expect_continue && self.buf.end == 0 {
-            if write_timeout(
-                &mut self.client,
-                b"HTTP/1.1 100 Continue\r\n\r\n",
-                self.x.http.send_timeout,
-            )
-            .await
-            .is_err()
+            if self
+                .client
+                .send(b"HTTP/1.1 100 Continue\r\n\r\n", self.x.http.send_timeout)
+                .await
+                .is_err()
             {
                 self.x.req.keep_alive = false;
                 return Err(400);

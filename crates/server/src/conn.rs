@@ -13,7 +13,7 @@ use proxelo_http1::{
     Body, ChunkedDecoder, Error as ParseError, HeadRules, Method, Response, parse_request_with,
     push_u64, request_line_complete,
 };
-use proxelo_snapshot::{Action, HeaderOps, MatchError};
+use proxelo_snapshot::{Action, HeaderOps, Http, LingeringClose, MatchError};
 
 use crate::buf::Buf;
 use crate::exchange::Exchange;
@@ -227,16 +227,78 @@ impl Conn {
     /// Serves requests until the connection ends. `active` gives the newest
     /// snapshot, read once per request.
     pub async fn serve(mut self, active: impl Fn() -> std::sync::Arc<Active>) {
-        self.requests(active).await;
+        let answered = self.requests(active).await;
+        let h = std::sync::Arc::clone(&self.x.http);
+        // A client that timed out, or return 444: closed at once, reset
+        // with reset_timedout_connection, and without close_notify.
+        if self.client.timed_out {
+            if h.reset_timedout_connection
+                && let Some(s) = self.client.tcp_ref()
+            {
+                let _ = s.set_zero_linger();
+            }
+            return;
+        }
         // nginx sends close_notify on a normal close. Without it OpenSSL
         // drops the session from the cache, so the client cannot resume.
-        if let Stream::Tls(tls) = &mut self.client {
+        if let crate::io::Io::Tls(tls) = &mut self.client.io {
             use tokio::io::AsyncWriteExt;
             let _ = tokio::time::timeout(Duration::from_secs(1), tls.shutdown()).await;
         }
+        if answered && self.lingers(&h) {
+            self.linger(&h).await;
+        }
     }
 
-    async fn requests(&mut self, active: impl Fn() -> std::sync::Arc<Active>) {
+    /// Whether closing after a response first drains what the client
+    /// still sends (lingering_close): always, or with "on" when the request
+    /// body was not read, more requests are buffered or data is waiting.
+    fn lingers(&self, h: &Http) -> bool {
+        match h.lingering_close {
+            LingeringClose::Off => false,
+            LingeringClose::Always => true,
+            LingeringClose::On => {
+                !matches!(self.body, BodyLeft::None)
+                    || self.buf.end > 0
+                    || self.client.tcp_ref().is_some_and(|s| {
+                        let mut b = [std::mem::MaybeUninit::uninit()];
+                        socket2::SockRef::from(s).peek(&mut b).is_ok()
+                    })
+            }
+        }
+    }
+
+    /// Shuts the sending side, then reads and drops what arrives until the
+    /// client closes, is quiet for lingering_timeout or lingering_time
+    /// passed, so unread data does not turn the close into a reset that
+    /// could destroy the response before the client read it.
+    async fn linger(&mut self, h: &Http) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tcp = match &mut self.client.io {
+            crate::io::Io::Tcp(s) => s,
+            crate::io::Io::Tls(s) => s.get_mut(),
+            crate::io::Io::Pipe(_) => return,
+        };
+        if tcp.shutdown().await.is_err() {
+            return;
+        }
+        let end = Instant::now() + h.lingering_time;
+        let mut b = [0u8; 4096];
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            match tokio::time::timeout(left.min(h.lingering_timeout), tcp.read(&mut b)).await {
+                Ok(Ok(n)) if n > 0 => {}
+                _ => return,
+            }
+        }
+    }
+
+    /// Returns whether the connection ends after a response, rather than
+    /// idle or closed by the client.
+    async fn requests(&mut self, active: impl Fn() -> std::sync::Arc<Active>) -> bool {
         loop {
             // The listener's head limits of the newest snapshot, for the
             // head about to be read.
@@ -246,10 +308,10 @@ impl Conn {
             }
             match self.read_head().await {
                 Ok(true) => {}
-                Ok(false) => return,
+                Ok(false) => return false,
                 Err(e) => {
                     self.error(e.status()).await;
-                    return;
+                    return true;
                 }
             }
             let active = active();
@@ -261,7 +323,7 @@ impl Conn {
             let keep = self.handle(&active).await;
             self.x.active = None;
             if !keep {
-                return;
+                return true;
             }
             self.keepalive_timeout = self
                 .x
@@ -360,17 +422,28 @@ impl Conn {
                 self.buf
                     .fill(&mut self.client, self.head.buffer_size, self.head.max_size),
             );
-            // An idle keepalive connection closes when draining starts.
+            // An idle keepalive connection closes when draining starts, but
+            // not before keepalive_min_timeout after the response.
             let r = if idle {
+                let min = self.x.http.keepalive_min_timeout;
                 tokio::select! {
                     r = read => r,
-                    () = drain::started() => return Ok(false),
+                    () = async {
+                        tokio::time::sleep(min).await;
+                        drain::started().await;
+                    } => return Ok(false),
                 }
             } else {
                 read.await
             };
             match r {
                 Ok(Ok(n)) if n > 0 => {}
+                Err(_) if self.buf.end > 0 => {
+                    // client_header_timeout in a request that began; nginx
+                    // closes a connection that sent nothing without a reset.
+                    self.client.timed_out = true;
+                    return Ok(false);
+                }
                 _ => return Ok(false),
             }
         }
@@ -383,7 +456,7 @@ impl Conn {
         self.out.clear();
         reply::start(&mut self.out, self.x.http.server_tokens, status, b"");
         reply::page(&mut self.out, &self.x, status, false, false, b"");
-        let _ = write_timeout(&mut self.client, &self.out, self.x.http.send_timeout).await;
+        let _ = self.client.send(&self.out, self.x.http.send_timeout).await;
     }
 
     async fn handle(&mut self, active: &Active) -> KeepAlive {
@@ -623,6 +696,7 @@ impl Conn {
                 }
                 Outcome::Flv(f, m, start) => self.send_flv(f, &m, start, ops).await,
                 Outcome::Close => {
+                    self.client.timed_out = true;
                     self.x.sent.status = 444;
                     false
                 }
@@ -755,6 +829,11 @@ impl Conn {
                 .await
                 {
                     Ok(Ok(n)) if n > 0 => {}
+                    Err(_) => {
+                        // client_body_timeout.
+                        self.client.timed_out = true;
+                        return Err(Fail::Client);
+                    }
                     _ => return Err(Fail::Client),
                 }
             }
@@ -838,7 +917,8 @@ impl Conn {
         if keep && self.pump_body(Sink::Drop).await.is_err() {
             return false;
         }
-        write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
+        self.client
+            .send(&self.out, self.x.http.send_timeout)
             .await
             .is_ok()
             && keep

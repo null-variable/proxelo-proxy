@@ -311,13 +311,11 @@ impl Conn {
     pub(crate) async fn read_body(&mut self) -> Option<KeepAlive> {
         self.gw_body.clear();
         if self.x.req.expect_continue && !matches!(self.body, BodyLeft::None) && self.buf.end == 0 {
-            if write_timeout(
-                &mut self.client,
-                b"HTTP/1.1 100 Continue\r\n\r\n",
-                self.x.http.body_timeout,
-            )
-            .await
-            .is_err()
+            if self
+                .client
+                .send(b"HTTP/1.1 100 Continue\r\n\r\n", self.x.http.body_timeout)
+                .await
+                .is_err()
             {
                 return Some(false);
             }
@@ -564,13 +562,10 @@ impl Conn {
         t: Duration,
     ) -> Result<(), Fail> {
         if self.x.req.expect_continue && self.buf.end == 0 {
-            write_timeout(
-                &mut self.client,
-                b"HTTP/1.1 100 Continue\r\n\r\n",
-                self.x.http.send_timeout,
-            )
-            .await
-            .map_err(|_| Fail::Client)?;
+            self.client
+                .send(b"HTTP/1.1 100 Continue\r\n\r\n", self.x.http.send_timeout)
+                .await
+                .map_err(|_| Fail::Client)?;
             self.x.req.expect_continue = false;
         }
         let fcgi = proto == GatewayProtocol::FastCgi;

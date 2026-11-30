@@ -126,7 +126,7 @@ pub(crate) fn run(
         }
         Some(active) => {
             let (ours, theirs) = tokio::io::duplex(PIPE);
-            let mut c = Conn::new(Stream::Pipe(theirs), x.listener, x.local, x.peer);
+            let mut c = Conn::new(Stream::pipe(theirs), x.listener, x.local, x.peer);
             c.x.tls.clone_from(&x.tls);
             c.x.proxy = x.proxy;
             c.x.h2 = x.h2;

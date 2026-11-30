@@ -10,7 +10,6 @@ use crate::Active;
 use crate::cache::{Hash, Locked, Pending, Zone, now, storable};
 use crate::conn::{Conn, KeepAlive};
 use crate::exchange::Sent;
-use crate::io::write_timeout;
 use crate::range::{self, Answer, Span};
 use crate::reply;
 
@@ -586,7 +585,8 @@ impl Conn {
         }
         if !self.out.is_empty() {
             return Some(
-                write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
+                self.client
+                    .send(&self.out, self.x.http.send_timeout)
                     .await
                     .is_ok()
                     && keep,
@@ -755,7 +755,9 @@ impl Conn {
             n += 1;
         }
         if !self.out.is_empty()
-            && write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
+            && self
+                .client
+                .send(&self.out, self.x.http.send_timeout)
                 .await
                 .is_err()
         {

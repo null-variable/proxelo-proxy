@@ -536,7 +536,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         if rejected {
             return 400;
         }
-        Client::Tls(Box::new(tls))
+        Client::tls(tls)
     } else {
         let mut stream = stream;
         if s.ssl_preread {
@@ -556,7 +556,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
             }
             session(x).received = early.len() as u64;
         }
-        Client::Tcp(stream)
+        Client::tcp(stream)
     };
     let upstream = match route(s, x) {
         Ok(u) => u,

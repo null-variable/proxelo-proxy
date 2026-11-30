@@ -10,7 +10,6 @@ use proxelo_snapshot::{Bandwidth, HeaderOps};
 
 use crate::compress;
 use crate::conn::{Conn, KeepAlive, body_len};
-use crate::io::write_timeout;
 use crate::range::{self, Answer, Ranges, Span};
 use crate::reply;
 
@@ -216,7 +215,9 @@ impl Conn {
             range::push_close(&mut self.out, boundary);
         }
         if !self.out.is_empty() {
-            return write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
+            return self
+                .client
+                .send(&self.out, self.x.http.send_timeout)
                 .await
                 .is_ok()
                 && keep;
@@ -326,7 +327,9 @@ impl Conn {
             }
             if (last || self.out.len() >= FILE_CHUNK) && !self.out.is_empty() {
                 self.x.sent.bytes += self.out.len() as u64;
-                if write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
+                if self
+                    .client
+                    .send(&self.out, self.x.http.send_timeout)
                     .await
                     .is_err()
                 {
@@ -404,7 +407,9 @@ impl Conn {
             }
             if (last || self.out.len() >= FILE_CHUNK) && !self.out.is_empty() {
                 self.x.sent.bytes += self.out.len() as u64;
-                if write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
+                if self
+                    .client
+                    .send(&self.out, self.x.http.send_timeout)
                     .await
                     .is_err()
                 {
@@ -454,7 +459,9 @@ impl Conn {
             self.out.truncate(start + n);
             crate::filter::map_bytes(map, &mut self.out[start..]);
             left -= n as u64;
-            if write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
+            if self
+                .client
+                .send(&self.out, self.x.http.send_timeout)
                 .await
                 .is_err()
             {
