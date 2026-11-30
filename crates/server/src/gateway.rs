@@ -4,7 +4,7 @@
 //!
 //! The request body is read in full first, as nginx buffers it for these
 //! modules, so a failed attempt can be replayed and CONTENT_LENGTH is
-//! known. The response is turned into an HTTP/1.1 head in `ubuf` and then
+//! known; with request buffering off it goes on as it arrives instead. The response is turned into an HTTP/1.1 head in `ubuf` and then
 //! sent like a proxied one, so header operations, compression and limits
 //! apply alike.
 
@@ -31,6 +31,7 @@ const FCGI_END_REQUEST: u8 = 3;
 const FCGI_PARAMS: u8 = 4;
 const FCGI_STDIN: u8 = 5;
 const FCGI_STDOUT: u8 = 6;
+const FCGI_STDERR: u8 = 7;
 /// Content bytes per record, as nginx writes them.
 const FCGI_RECORD: usize = 32 * 1024;
 
@@ -42,15 +43,43 @@ enum Up<'a> {
 }
 
 /// Yields the content of FCGI_STDOUT records and ends at FCGI_END_REQUEST;
-/// other records, such as stderr, are skipped.
+/// other records, such as stderr, are skipped. A stderr record holding one
+/// of `catch` fails the read (nginx fastcgi_catch_stderr); the caller
+/// empties `catch` once the response head is in.
 struct Fcgi<'a> {
     s: &'a mut TcpStream,
     hdr: [u8; 8],
     have: usize,
     left: usize,
     pad: usize,
-    stdout: bool,
+    kind: u8,
     done: bool,
+    catch: &'a [Box<[u8]>],
+    /// The stderr record being read, while `catch` is not empty.
+    err: Vec<u8>,
+}
+
+impl<'a> Fcgi<'a> {
+    fn new(s: &'a mut TcpStream, catch: &'a [Box<[u8]>]) -> Self {
+        Fcgi {
+            s,
+            hdr: [0; 8],
+            have: 0,
+            left: 0,
+            pad: 0,
+            kind: 0,
+            done: false,
+            catch,
+            err: Vec::new(),
+        }
+    }
+
+    /// Whether the stderr record read so far holds a caught string.
+    fn caught(&self) -> bool {
+        self.catch
+            .iter()
+            .any(|c| !c.is_empty() && self.err.windows(c.len()).any(|w| w == &c[..]))
+    }
 }
 
 impl AsyncRead for Up<'_> {
@@ -76,7 +105,7 @@ impl Fcgi<'_> {
             if self.done || buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
-            if self.left > 0 && self.stdout {
+            if self.left > 0 && self.kind == FCGI_STDOUT {
                 let n = self.left.min(buf.remaining());
                 let mut part = ReadBuf::new(buf.initialize_unfilled_to(n));
                 ready!(Pin::new(&mut *self.s).poll_read(cx, &mut part))?;
@@ -99,6 +128,12 @@ impl Fcgi<'_> {
                 }
                 if self.left > 0 {
                     self.left -= k;
+                    if self.kind == FCGI_STDERR && !self.catch.is_empty() {
+                        self.err.extend_from_slice(&skip[..k]);
+                        if self.left == 0 && self.caught() {
+                            return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+                        }
+                    }
                 } else {
                     self.pad -= k;
                 }
@@ -119,8 +154,9 @@ impl Fcgi<'_> {
                 }
                 self.left = usize::from(u16::from_be_bytes([h[4], h[5]]));
                 self.pad = usize::from(h[6]);
-                self.stdout = h[1] == FCGI_STDOUT;
+                self.kind = h[1];
                 self.done = h[1] == FCGI_END_REQUEST;
+                self.err.clear();
             }
         }
     }
@@ -141,6 +177,14 @@ fn fcgi_stream(out: &mut Vec<u8>, kind: u8, data: &[u8]) {
         fcgi_record(out, kind, part);
     }
     fcgi_record(out, kind, b"");
+}
+
+/// Request body bytes as FCGI_STDIN records, without the empty record that
+/// ends the stream.
+pub(crate) fn fcgi_stdin(out: &mut Vec<u8>, data: &[u8]) {
+    for part in data.chunks(FCGI_RECORD) {
+        fcgi_record(out, FCGI_STDIN, part);
+    }
 }
 
 fn fcgi_len(out: &mut Vec<u8>, n: usize) {
@@ -367,9 +411,10 @@ impl Conn {
         }
     }
 
-    /// Builds the request for `g` into `gw_buf` from the body in `gw_body`.
-    /// `Err` carries the status to answer.
-    fn gateway_request(&mut self, g: &Gateway) -> Result<(), u16> {
+    /// Builds the request for `g` into `gw_buf` from the body in `gw_body`;
+    /// without the body when `streamed` is its length. `Err` carries the
+    /// status to answer.
+    fn gateway_request(&mut self, g: &Gateway, streamed: Option<u64>) -> Result<(), u16> {
         let proto = g.protocol;
         // $document_root, $fastcgi_script_name and $fastcgi_path_info.
         self.x.doc_root.clear();
@@ -402,7 +447,7 @@ impl Conn {
         if proto == GatewayProtocol::Scgi {
             // SCGI requires CONTENT_LENGTH first.
             let mut n = Vec::with_capacity(20);
-            push_u64(&mut n, self.gw_body.len() as u64);
+            push_u64(&mut n, streamed.unwrap_or(self.gw_body.len() as u64));
             pair(proto, &mut params, b"CONTENT_LENGTH", &n);
         }
         for p in &g.params {
@@ -433,7 +478,11 @@ impl Conn {
                     b'-' => b'_',
                     c => c.to_ascii_uppercase(),
                 }));
-                if g.params.iter().any(|p| *p.name == *name) {
+                // A response being stored is the whole one, unconditional
+                // but for the revalidation below (nginx's cache params).
+                if g.params.iter().any(|p| *p.name == *name)
+                    || (self.fill.is_some() && crate::cache_serve::dropped_on_fill(raw))
+                {
                     continue;
                 }
                 let sep: &[u8] =
@@ -456,6 +505,21 @@ impl Conn {
             self.x.scratch = name;
             self.x.tmpl = value;
         }
+        // Revalidation of a stale entry: "Name: value\r\n" lines.
+        let mut name = std::mem::take(&mut self.x.scratch);
+        for line in self.x.cache_cond.split(|&c| c == b'\n') {
+            let Some(i) = line.iter().position(|&c| c == b':') else {
+                continue;
+            };
+            name.clear();
+            name.extend_from_slice(b"HTTP_");
+            name.extend(line[..i].iter().map(|&c| match c {
+                b'-' => b'_',
+                c => c.to_ascii_uppercase(),
+            }));
+            fits &= pair(proto, &mut params, &name, line[i + 1..].trim_ascii());
+        }
+        self.x.scratch = name;
 
         let out = &mut self.gw_buf;
         out.clear();
@@ -464,7 +528,9 @@ impl Conn {
             GatewayProtocol::FastCgi => {
                 fcgi_record(out, FCGI_BEGIN_REQUEST, &[0, 1, 0, 0, 0, 0, 0, 0]);
                 fcgi_stream(out, FCGI_PARAMS, &params);
-                fcgi_stream(out, FCGI_STDIN, body);
+                if streamed.is_none() {
+                    fcgi_stream(out, FCGI_STDIN, body);
+                }
             }
             GatewayProtocol::Scgi => {
                 push_u64(out, params.len() as u64);
@@ -488,6 +554,37 @@ impl Conn {
         self.out = params;
         // nginx: "uwsgi request is too big".
         if fits { Ok(()) } else { Err(500) }
+    }
+
+    /// Sends the client's body as it arrives, after the request head went.
+    async fn stream_body(
+        &mut self,
+        s: &mut TcpStream,
+        proto: GatewayProtocol,
+        t: Duration,
+    ) -> Result<(), Fail> {
+        if self.x.req.expect_continue && self.buf.end == 0 {
+            write_timeout(
+                &mut self.client,
+                b"HTTP/1.1 100 Continue\r\n\r\n",
+                self.x.http.send_timeout,
+            )
+            .await
+            .map_err(|_| Fail::Client)?;
+            self.x.req.expect_continue = false;
+        }
+        let fcgi = proto == GatewayProtocol::FastCgi;
+        self.gw_buf.clear();
+        self.pump_body(Sink::Gateway(s, t, fcgi)).await?;
+        if fcgi {
+            let mut end = std::mem::take(&mut self.gw_buf);
+            end.clear();
+            fcgi_record(&mut end, FCGI_STDIN, b"");
+            let r = write_timeout(s, &end, t).await.map_err(upstream_fail);
+            self.gw_buf = end;
+            r?;
+        }
+        Ok(())
     }
 
     /// Reads the response head of an attempt and leaves it in `ubuf` and
@@ -524,14 +621,31 @@ impl Conn {
         g: &Gateway,
         route: &Route,
     ) -> Result<KeepAlive, u16> {
-        if let Some(keep) = self.read_body().await {
-            return Ok(keep);
-        }
-        self.gateway_request(g)?;
         let p = &g.proxy;
+        // nginx *_request_buffering off: the body goes on as it arrives;
+        // uwsgi and SCGI carry its length in the head, so only a body of
+        // known length.
+        let streamed = match self.x.req.body {
+            _ if !p.stream_body || matches!(self.body, BodyLeft::None) => None,
+            proxelo_http1::Body::Length(n) => Some(n),
+            proxelo_http1::Body::Chunked if g.protocol == GatewayProtocol::FastCgi => Some(0),
+            _ => None,
+        };
+        if streamed.is_none() {
+            if let Some(keep) = self.read_body().await {
+                return Ok(keep);
+            }
+        } else {
+            self.gw_body.clear();
+        }
+        self.gateway_request(g, streamed)?;
         self.x.ignore_abort = p.ignore_client_abort;
+        self.x.unbuffered = p.unbuffered;
+        // Not while the response is stored: the cache takes the whole body.
+        self.x.force_ranges = p.force_ranges && route.cache.is_none();
         let ups = &active.upstreams[p.upstream as usize];
-        let replayable = p.next.non_idempotent || idempotent(self.x.req.method);
+        let replayable =
+            streamed.is_none() && (p.next.non_idempotent || idempotent(self.x.req.method));
         let mut choice = Choice {
             prefer: self.sticky(active, p.upstream),
             ..Default::default()
@@ -553,25 +667,33 @@ impl Conn {
             let i = picked.index;
             let last =
                 !replayable || !ups.has_next(choice.tried) || (p.tries != 0 && tries >= p.tries);
-            let sent = write_timeout(&mut stream, &self.gw_buf, p.send_timeout)
+            let mut sent = write_timeout(&mut stream, &self.gw_buf, p.send_timeout)
                 .await
                 .map_err(upstream_fail);
+            if sent.is_ok() && streamed.is_some() {
+                sent = self
+                    .stream_body(&mut stream, g.protocol, p.send_timeout)
+                    .await;
+                if matches!(sent, Err(Fail::Client | Fail::BadBody | Fail::TooLarge)) {
+                    self.x.req.keep_alive = false;
+                    return match sent {
+                        Err(Fail::BadBody) => Ok(self.page(400).await),
+                        Err(Fail::TooLarge) => Ok(self.page(413).await),
+                        _ => Ok(false),
+                    };
+                }
+            }
             let mut up = match g.protocol {
-                GatewayProtocol::FastCgi => Up::Fcgi(Fcgi {
-                    s: &mut stream,
-                    hdr: [0; 8],
-                    have: 0,
-                    left: 0,
-                    pad: 0,
-                    stdout: false,
-                    done: false,
-                }),
+                GatewayProtocol::FastCgi => Up::Fcgi(Fcgi::new(&mut stream, &g.catch_stderr)),
                 _ => Up::Plain(&mut stream),
             };
             let head = match sent {
                 Ok(()) => self.gateway_head(&mut up, p.read_timeout).await,
                 Err(f) => Err(f),
             };
+            if let Up::Fcgi(f) = &mut up {
+                f.catch = &[];
+            }
             match head {
                 Ok(()) => {
                     let st = self.resp.status;
@@ -597,9 +719,30 @@ impl Conn {
                         return Err(st);
                     }
                     self.sticky_cookie(active, p.upstream, i);
-                    self.pace_upstream(p.limit_rate);
-                    let (keep, _) = self.relay(&mut up, route, p.read_timeout).await;
-                    self.pace_upstream(0);
+                    let (relay, quiet) = match (route.cache.as_deref(), self.fill.as_deref()) {
+                        (Some(c), Some(f)) => {
+                            let silent = f.silent;
+                            (self.cache_head(c, route), silent)
+                        }
+                        _ => (true, false),
+                    };
+                    if !relay {
+                        // A stored entry answers; the upstream body is left.
+                        self.x.sent.upstream_response = Some(started.elapsed().as_secs_f64());
+                        active
+                            .metrics
+                            .upstream_response(p.upstream, i, st, started.elapsed());
+                        return Ok(self.x.keeps_alive());
+                    }
+                    let keep = if quiet {
+                        self.body_store(&mut up, p.read_timeout).await;
+                        self.x.keeps_alive()
+                    } else {
+                        self.pace_upstream(p.limit_rate);
+                        let (keep, _) = self.relay(&mut up, route, p.read_timeout).await;
+                        self.pace_upstream(0);
+                        keep
+                    };
                     self.x.sent.upstream_response = Some(started.elapsed().as_secs_f64());
                     active
                         .metrics

@@ -54,6 +54,9 @@ pub(crate) enum Sink<'a> {
     Collect(&'a mut Vec<u8>),
     /// The body without framing, into the exchange's spool.
     Spool,
+    /// The body without framing to an application server as it arrives,
+    /// in FastCGI stdin records when the flag is set.
+    Gateway(&'a mut tokio::net::TcpStream, Duration, bool),
 }
 
 /// Bytes of a spooled request body kept in memory; the rest goes to a
@@ -542,7 +545,10 @@ impl Conn {
                     }
                     let route = &site.routes[phases.route.expect("proxy has a route") as usize];
                     let r = match &route.cache {
-                        Some(c) => self.proxy_cached(active, &p, route, c).await,
+                        Some(c) => {
+                            let o = crate::cache_serve::Origin::Proxy(&p);
+                            self.proxy_cached(active, o, route, c).await
+                        }
                         None => self.proxy(active, &p, route).await,
                     };
                     match r {
@@ -556,7 +562,13 @@ impl Conn {
                 Outcome::Pass(_) => {
                     let route = &site.routes[phases.route.expect("pass has a route") as usize];
                     let r = match &route.action {
-                        Action::Gateway(g) => self.gateway(active, g, route).await,
+                        Action::Gateway(g) => match &route.cache {
+                            Some(c) => {
+                                let o = crate::cache_serve::Origin::Gateway(g);
+                                self.proxy_cached(active, o, route, c).await
+                            }
+                            None => self.gateway(active, g, route).await,
+                        },
                         Action::Memcached(m) => self.memcached(active, m, route).await,
                         Action::Grpc(p) => self.grpc(active, p, route).await,
                         _ => unreachable!("pass outcomes come from these actions"),
@@ -762,6 +774,7 @@ impl Conn {
                             match &mut sink {
                                 Sink::Collect(v) => v.extend_from_slice(&filled[r]),
                                 Sink::Spool => spool.push(&filled[r]),
+                                Sink::Gateway(..) => self.gw_buf.extend_from_slice(&filled[r]),
                                 _ => {}
                             }
                         })
@@ -789,6 +802,27 @@ impl Conn {
                     if matches!(self.body, BodyLeft::Length(_)) {
                         spool.push(&self.buf.data[..take]);
                     }
+                }
+                Sink::Gateway(s, t, fcgi) => {
+                    if matches!(self.body, BodyLeft::Length(_)) {
+                        self.gw_buf.extend_from_slice(&self.buf.data[..take]);
+                    }
+                    let data = std::mem::take(&mut self.gw_buf);
+                    let r = if data.is_empty() {
+                        Ok(())
+                    } else if *fcgi {
+                        let mut framed = std::mem::take(&mut self.gw_body);
+                        framed.clear();
+                        crate::gateway::fcgi_stdin(&mut framed, &data);
+                        let r = write_timeout(*s, &framed, *t).await;
+                        self.gw_body = framed;
+                        r
+                    } else {
+                        write_timeout(*s, &data, *t).await
+                    };
+                    self.gw_buf = data;
+                    self.gw_buf.clear();
+                    r.map_err(upstream_fail)?;
                 }
             }
             self.buf.consume(take);

@@ -18,6 +18,8 @@ pub struct ProxyEdits {
     pub cookie_flags: Box<[CookieFlags]>,
     /// Hidden upstream response headers passed on, lowercase.
     pub pass_headers: Box<[Box<[u8]>]>,
+    /// Upstream response headers not passed on, lowercase.
+    pub hide_headers: Box<[Box<[u8]>]>,
     /// The upstream method; `None`: the client's.
     pub method: Option<Template>,
     /// The upstream request body in place of the client's.
@@ -32,6 +34,13 @@ impl ProxyEdits {
     /// Whether the hidden response header `name` is passed on.
     pub fn passes(&self, name: &[u8]) -> bool {
         self.pass_headers
+            .iter()
+            .any(|p| name.eq_ignore_ascii_case(p))
+    }
+
+    /// Whether the upstream response header `name` is hidden by the route.
+    pub fn hides(&self, name: &[u8]) -> bool {
+        self.hide_headers
             .iter()
             .any(|p| name.eq_ignore_ascii_case(p))
     }
@@ -90,6 +99,7 @@ pub(crate) fn build(
         && p.cookie_paths.is_empty()
         && p.cookie_flags.is_empty()
         && p.pass_headers.is_empty()
+        && p.hide_headers.is_empty()
         && p.method.is_empty()
         && p.body.is_none()
         && !p.no_request_headers
@@ -172,6 +182,11 @@ pub(crate) fn build(
         cookie_flags,
         pass_headers: p
             .pass_headers
+            .iter()
+            .map(|h| h.to_ascii_lowercase().into_bytes().into())
+            .collect(),
+        hide_headers: p
+            .hide_headers
             .iter()
             .map(|h| h.to_ascii_lowercase().into_bytes().into())
             .collect(),

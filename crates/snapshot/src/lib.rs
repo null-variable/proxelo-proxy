@@ -183,10 +183,18 @@ impl SiteCheck {
             }
             Some(action::Kind::Return(r)) => check_return(r, format!("{at}.action.return"))?,
             Some(action::Kind::Proxy(_)) => {}
-            _ if route.cache.is_some() => {
-                return Err((format!("{at}.cache"), "only proxy routes are cached"));
+            Some(action::Kind::Gateway(g)) => {
+                if route.cache.as_ref().is_some_and(|c| c.slice != 0) {
+                    return Err((format!("{at}.cache.slice"), "gateway routes are not sliced"));
+                }
+                self.upstream(g.proxy.as_ref(), at, "gateway")?
             }
-            Some(action::Kind::Gateway(g)) => self.upstream(g.proxy.as_ref(), at, "gateway")?,
+            _ if route.cache.is_some() => {
+                return Err((
+                    format!("{at}.cache"),
+                    "only proxy and gateway routes are cached",
+                ));
+            }
             Some(action::Kind::Memcached(m)) => self.upstream(m.proxy.as_ref(), at, "memcached")?,
             Some(action::Kind::Grpc(g)) => self.upstream(g.proxy.as_ref(), at, "grpc")?,
         }

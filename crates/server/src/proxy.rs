@@ -911,6 +911,7 @@ impl Conn {
             if h.kind.is_hop_by_hop()
                 || matches!(h.kind, HeaderKind::Date | HeaderKind::Server)
                 || (h.kind == HeaderKind::Internal && !passed(name))
+                || edits.is_some_and(|e| e.hides(name) && !e.passes(name))
                 || (!ops.is_empty() && ops.drops(name))
                 || (self.x.expires_sent && crate::headers::expires_header(name))
                 || wasm.as_ref().is_some_and(|(_, now)| {
@@ -1371,7 +1372,11 @@ impl Conn {
 
     /// Reads the upstream response body into the cache only: a background
     /// update, whose client was answered from the stale entry.
-    async fn body_store<S: AsyncRead + Unpin>(&mut self, up: &mut S, t: Duration) -> bool {
+    pub(crate) async fn body_store<S: AsyncRead + Unpin>(
+        &mut self,
+        up: &mut S,
+        t: Duration,
+    ) -> bool {
         let mode = match self.resp.body {
             Body::None => Mode::None,
             Body::Length(n) => Mode::Length(n),

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use proxelo_http1::{HeaderKind, Method, push_u64};
-use proxelo_snapshot::{Cache, Facts, Proxy, Route};
+use proxelo_snapshot::{Cache, Facts, Gateway, Proxy, Route};
 
 use crate::Active;
 use crate::cache::{Hash, Locked, Pending, Zone, now, storable};
@@ -88,18 +88,46 @@ fn stored_header(kind: HeaderKind, name: &[u8], route: &Route) -> bool {
             || name.eq_ignore_ascii_case(b"set-cookie"))
 }
 
+/// What a cached route goes to on a miss.
+#[derive(Clone, Copy)]
+pub(crate) enum Origin<'a> {
+    Proxy(&'a Proxy),
+    Gateway(&'a Gateway),
+}
+
+impl Origin<'_> {
+    fn proxy(&self) -> &Proxy {
+        match self {
+            Origin::Proxy(p) => p,
+            Origin::Gateway(g) => &g.proxy,
+        }
+    }
+}
+
 impl Conn {
+    async fn origin(
+        &mut self,
+        active: &Active,
+        o: Origin<'_>,
+        route: &Route,
+    ) -> Result<KeepAlive, u16> {
+        match o {
+            Origin::Proxy(p) => self.proxy(active, p, route).await,
+            Origin::Gateway(g) => self.gateway(active, g, route).await,
+        }
+    }
+
     /// Proxies a route with a cache: answers from the store when it can,
     /// otherwise goes upstream and stores the response.
     pub(crate) async fn proxy_cached(
         &mut self,
         active: &Active,
-        p: &Proxy,
+        o: Origin<'_>,
         route: &Route,
         c: &Cache,
     ) -> Result<KeepAlive, u16> {
         let zone = active.caches[c.zone as usize].clone();
-        let up = &active.rt.upstreams[p.upstream as usize];
+        let up = &active.rt.upstreams[o.proxy().upstream as usize];
         self.x.proxy_host.clear();
         match up.targets.first() {
             _ if !up.host.is_empty() => self.x.proxy_host.extend_from_slice(up.host.as_bytes()),
@@ -109,20 +137,20 @@ impl Conn {
         crate::vars::expand(&mut self.x, &c.key);
         let key: Box<[u8]> = self.x.tmpl.as_slice().into();
         if key.is_empty() || key.contains(&b'\n') || !c.caches_method(self.x.method()) {
-            return self.proxy(active, p, route).await;
+            return self.origin(active, o, route).await;
         }
         let sliced = c.slice != 0
             && (self.x.req.method == Method::Get
                 || (self.x.req.method == Method::Head && !c.keep_head));
         if sliced && !c.bypass(&self.x) {
-            return self.proxy_sliced(active, p, route, c, &zone).await;
+            return self.proxy_sliced(active, o, route, c, &zone).await;
         }
         let main = Zone::key_hash(&key);
         if c.bypass(&self.x) {
             self.x.cache_status = b"BYPASS";
             let store = !c.no_store(&self.x);
             return self
-                .fetch(active, p, route, c, &zone, key, None, store, false)
+                .fetch(active, o, route, c, &zone, key, None, store, false)
                 .await;
         }
         let mut waited = false;
@@ -167,7 +195,7 @@ impl Conn {
                                 // nginx passes it upstream without storing.
                                 self.x.cache_status = b"MISS";
                                 return self
-                                    .fetch(active, p, route, c, &zone, key, None, false, false)
+                                    .fetch(active, o, route, c, &zone, key, None, false, false)
                                     .await;
                             }
                         }
@@ -186,7 +214,7 @@ impl Conn {
                 if let Some(keep) = self.serve_entry(&zone, h, route).await {
                     let sent = self.x.sent.clone();
                     let _ = self
-                        .fetch(active, p, route, c, &zone, key, Some(h), store, true)
+                        .fetch(active, o, route, c, &zone, key, Some(h), store, true)
                         .await;
                     // The log describes what the client got.
                     let u = std::mem::take(&mut self.x.sent);
@@ -205,7 +233,7 @@ impl Conn {
             self.x.cache_status = if stale.is_some() { b"EXPIRED" } else { b"MISS" };
             let stale = stale.map(|(h, _)| h);
             let r = self
-                .fetch(active, p, route, c, &zone, key, stale, store, false)
+                .fetch(active, o, route, c, &zone, key, stale, store, false)
                 .await;
             drop(guard);
             return r;
@@ -217,7 +245,7 @@ impl Conn {
     async fn fetch(
         &mut self,
         active: &Active,
-        p: &Proxy,
+        o: Origin<'_>,
         route: &Route,
         c: &Cache,
         zone: &Arc<Zone>,
@@ -244,7 +272,11 @@ impl Conn {
         }
         // proxy_cache_convert_head: a HEAD goes upstream as GET so the whole
         // response can be stored.
-        let head_only = self.x.req.method == Method::Head && !c.keep_head;
+        let gateway = matches!(o, Origin::Gateway(_));
+        let head_only = self.x.req.method == Method::Head && !c.keep_head && !gateway;
+        // A gateway gets HEAD as HEAD, and its empty answer is not stored
+        // for a GET to find.
+        let store = store && !(gateway && self.x.req.method == Method::Head);
         self.x.as_get_upstream = head_only;
         self.fill = Some(Box::new(Fill {
             zone: zone.clone(),
@@ -256,7 +288,7 @@ impl Conn {
             head_only,
             took: Took::Relayed,
         }));
-        let r = self.proxy(active, p, route).await;
+        let r = self.origin(active, o, route).await;
         if silent {
             // The upstream request head; nothing of it is the client's.
             self.out.clear();
@@ -435,6 +467,10 @@ impl Conn {
         for line in e.head.split_inclusive(|&c| c == b'\n') {
             let name = line.split(|&c| c == b':').next().unwrap_or_default();
             if (!ops.is_empty() && ops.drops(name))
+                || route
+                    .edits
+                    .as_deref()
+                    .is_some_and(|e| e.hides(name) && !e.passes(name))
                 || name.eq_ignore_ascii_case(b"server")
                 || name.eq_ignore_ascii_case(b"date")
                 || (self.x.expires_sent && crate::headers::expires_header(name))
@@ -584,7 +620,7 @@ impl Conn {
     async fn proxy_sliced(
         &mut self,
         active: &Active,
-        p: &Proxy,
+        o: Origin<'_>,
         route: &Route,
         c: &Cache,
         zone: &Arc<Zone>,
@@ -597,7 +633,7 @@ impl Conn {
             .main_header(b"range")
             .and_then(range_start)
             .map_or(0, |s| s / size);
-        let (mut file, e) = self.slice(active, p, route, c, zone, first).await?;
+        let (mut file, e) = self.slice(active, o, route, c, zone, first).await?;
         let Some((at, total)) = e.header(b"content-range").and_then(content_range) else {
             // The upstream ignored the Range: the entry is the whole response.
             drop(file);
@@ -690,7 +726,7 @@ impl Conn {
         while n * size < span.end {
             let (f, e) = match entry.take() {
                 Some(fe) if n == first => fe,
-                _ => match self.slice(active, p, route, c, zone, n).await {
+                _ => match self.slice(active, o, route, c, zone, n).await {
                     Ok(fe) => fe,
                     // The head is out: only closing tells the client.
                     Err(_) => return Ok(false),
@@ -739,7 +775,7 @@ impl Conn {
     async fn slice(
         &mut self,
         active: &Active,
-        p: &Proxy,
+        o: Origin<'_>,
         route: &Route,
         c: &Cache,
         zone: &Arc<Zone>,
@@ -780,7 +816,7 @@ impl Conn {
             }
             self.x.cache_status = b"MISS";
             let store = !c.no_store(&self.x);
-            self.fetch(active, p, route, c, zone, key.clone(), None, store, true)
+            self.fetch(active, o, route, c, zone, key.clone(), None, store, true)
                 .await?;
             drop(guard);
         }

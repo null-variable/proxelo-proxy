@@ -500,6 +500,9 @@ pub struct Gateway {
     pub document_root: Box<[u8]>,
     pub index: Box<[u8]>,
     pub split_path_info: Option<Pattern>,
+    /// FastCGI: stderr holding one of these before the response head ends
+    /// fails the attempt (nginx fastcgi_catch_stderr).
+    pub catch_stderr: Box<[Box<[u8]>]>,
 }
 
 #[derive(Debug)]
@@ -1911,6 +1914,12 @@ impl SiteBuilder<'_> {
             document_root: g.document_root.trim_end_matches('/').as_bytes().into(),
             index: g.index.as_bytes().into(),
             split_path_info,
+            catch_stderr: g
+                .catch_stderr
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.as_bytes().into())
+                .collect(),
         })
     }
 
