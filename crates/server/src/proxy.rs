@@ -104,15 +104,27 @@ impl Conn {
         route: &Route,
     ) -> Result<KeepAlive, u16> {
         let ups = &active.upstreams[p.upstream as usize];
+        let edits = route.edits.as_deref();
+        let client_body = self.x.req.body != Body::None
+            && !self.x.as_get
+            && !edits.is_some_and(ProxyEdits::replaces_body);
+        // nginx proxy_request_buffering on: the body is read in full first,
+        // so a slow client holds no upstream connection and a retry can
+        // send it again.
+        if client_body
+            && !p.stream_body
+            && let Some(keep) = self.spool_body().await
+        {
+            return Ok(keep);
+        }
+        self.x.unbuffered = p.unbuffered;
+        self.x.ignore_abort = p.ignore_client_abort;
+        // Not while the response is stored: the cache takes the whole body.
+        self.x.force_ranges = p.force_ranges && route.cache.is_none();
         // After the request went out, a retry is only safe when it can be
-        // replayed: no body and a method that tolerates repetition, unless
-        // the route allows non_idempotent.
-        let replayable = (self.x.req.body == Body::None
-            || self.x.as_get
-            || route
-                .edits
-                .as_deref()
-                .is_some_and(ProxyEdits::replaces_body))
+        // replayed: a body that is spooled or not sent, and a method that
+        // tolerates repetition, unless the route allows non_idempotent.
+        let replayable = (!client_body || self.x.spool.active)
             && (p.next.non_idempotent || idempotent(self.x.req.method));
         let started = Instant::now();
         let mut choice = Choice {
@@ -125,7 +137,9 @@ impl Conn {
         let mut tries = 0u32;
         let mut status = 502;
         loop {
-            if p.tries != 0 && tries >= p.tries {
+            if p.tries != 0 && tries >= p.tries
+                || tries > 0 && crate::upstream::next_expired(p.next_timeout, started)
+            {
                 break;
             }
             let Some(picked) = ups.pick(&mut choice, &self.x.tmpl) else {
@@ -151,6 +165,7 @@ impl Conn {
                         i,
                         p.connect_timeout,
                         crate::edits::bind(&mut self.x, route.edits.as_deref()),
+                        p.socket_keepalive,
                     )
                     .await
                 {
@@ -186,7 +201,14 @@ impl Conn {
             let last =
                 !replayable || !ups.has_next(choice.tried) || (p.tries != 0 && tries >= p.tries);
             match self
-                .exchange(&mut up.stream, p, route.edits.as_deref(), head, last)
+                .exchange(
+                    &mut up.stream,
+                    p,
+                    route.edits.as_deref(),
+                    head,
+                    last,
+                    started,
+                )
                 .await
             {
                 Ok(()) => {
@@ -294,6 +316,167 @@ impl Conn {
             self.x.req.keep_alive = false;
         }
         Err(status)
+    }
+
+    /// The range nginx proxy_force_ranges answers for a body of `len` bytes:
+    /// `None` without a usable Range (the whole body), `Some(None)` for 416,
+    /// otherwise the one range. Several ranges answer the whole body, as
+    /// nginx's single_range does.
+    fn forced_range(&self, len: u64) -> Option<Option<crate::range::Span>> {
+        use crate::range::Answer;
+        if self.x.http.max_ranges == Some(0) {
+            return None;
+        }
+        let v = self.x.main_header(b"range")?;
+        if !self.upstream_if_range() {
+            return None;
+        }
+        let r = crate::range::parse(v, len, Some(1));
+        match r.answer {
+            Answer::Whole => None,
+            Answer::Unsatisfiable => Some(None),
+            Answer::Partial => Some(r.parts().first().copied()),
+        }
+    }
+
+    /// nginx If-Range against the upstream response: a quoted value must
+    /// equal its ETag, a date its Last-Modified.
+    fn upstream_if_range(&self) -> bool {
+        let Some(want) = self.x.main_header(b"if-range") else {
+            return true;
+        };
+        let data = &self.ubuf.data;
+        let get = |n: &[u8]| {
+            self.resp
+                .headers
+                .iter()
+                .find(|h| h.name.get(data).eq_ignore_ascii_case(n))
+                .map(|h| h.value.get(data))
+        };
+        if want.len() >= 2 && want.ends_with(b"\"") {
+            get(b"etag") == Some(want)
+        } else {
+            get(b"last-modified") == Some(want)
+        }
+    }
+
+    /// 416 for a forced range; the upstream body is left unread.
+    async fn unsatisfiable_upstream(&mut self, len: u64) -> KeepAlive {
+        self.x.req.keep_alive = false;
+        let out = &mut self.out;
+        out.clear();
+        reply::start(out, self.x.http.server_tokens, 416, b"");
+        out.extend_from_slice(b"Content-Range: bytes */");
+        proxelo_http1::push_u64(out, len);
+        out.extend_from_slice(b"\r\n");
+        let head = self.x.req.method == Method::Head;
+        reply::page(out, &self.x, 416, false, head, &self.x.resp_extra);
+        self.x.sent.status = 416;
+        self.x.sent.bytes = out.len() as u64;
+        let _ = self.flush().await;
+        false
+    }
+
+    /// Sends bytes `span` of an upstream body of `Mode::Length`, reading the
+    /// rest so the upstream connection stays at a message boundary.
+    async fn body_window<S: AsyncRead + Unpin>(
+        &mut self,
+        up: &mut S,
+        mode: Mode,
+        t: Duration,
+        span: crate::range::Span,
+    ) -> Result<bool, ()> {
+        let Mode::Length(len) = mode else {
+            return Err(());
+        };
+        let mut at = 0u64;
+        loop {
+            let take = (len - at).min(self.ubuf.end as u64) as usize;
+            let (from, to) = (at.max(span.start), (at + take as u64).min(span.end));
+            if from < to {
+                let (a, b) = ((from - at) as usize, (to - at) as usize);
+                self.out.extend_from_slice(&self.ubuf.data[a..b]);
+            }
+            self.ubuf.consume(take);
+            at += take as u64;
+            if at >= span.end
+                || self.out.len() >= BODY_BUF
+                || self.x.unbuffered && !self.out.is_empty()
+            {
+                self.flush().await?;
+            }
+            if at == len {
+                return Ok(true);
+            }
+            match self.read_upstream(up, BODY_BUF, t).await {
+                Ok(0) | Err(_) => return Err(()),
+                Ok(_) => {}
+            }
+        }
+    }
+
+    /// Reads the request body into `x.spool`. `Some` when the request was
+    /// answered instead: 400 for a bad chunked body, 413 past
+    /// client_max_body_size, 500 when the temporary file fails.
+    async fn spool_body(&mut self) -> Option<KeepAlive> {
+        self.x.spool.clear();
+        if self.x.req.expect_continue && !matches!(self.body, BodyLeft::None) && self.buf.end == 0 {
+            if write_timeout(
+                &mut self.client,
+                b"HTTP/1.1 100 Continue\r\n\r\n",
+                self.x.http.body_timeout,
+            )
+            .await
+            .is_err()
+            {
+                return Some(false);
+            }
+            self.x.req.expect_continue = false;
+        }
+        let r = self.pump_body(crate::conn::Sink::Spool).await;
+        self.x.spool.active = true;
+        if matches!(self.x.req.body, Body::Chunked) {
+            self.x.body_len = Some(self.x.spool.len);
+        }
+        let status = match r {
+            Ok(()) if self.x.spool.failed => 500,
+            Ok(()) => return None,
+            Err(Fail::BadBody) => 400,
+            Err(Fail::TooLarge) => 413,
+            Err(_) => return Some(false),
+        };
+        self.x.req.keep_alive = false;
+        Some(self.page(status).await)
+    }
+
+    /// Sends the spooled request body.
+    async fn send_spool(&mut self, up: &mut UpStream, t: Duration) -> Result<(), Fail> {
+        use std::io::{Read as _, Seek as _};
+        write_timeout(up, &self.x.spool.mem, t)
+            .await
+            .map_err(upstream_fail)?;
+        let Some(mut f) = self.x.spool.file.take() else {
+            return Ok(());
+        };
+        let mut chunk = std::mem::take(&mut self.zin);
+        chunk.resize(BODY_BUF, 0);
+        let r = async {
+            f.rewind().map_err(|_| Fail::Upstream)?;
+            loop {
+                let n = f.read(&mut chunk).map_err(|_| Fail::Upstream)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                write_timeout(up, &chunk[..n], t)
+                    .await
+                    .map_err(upstream_fail)?;
+            }
+        }
+        .await;
+        chunk.clear();
+        self.zin = chunk;
+        self.x.spool.file = Some(f);
+        r
     }
 
     /// nginx proxy_intercept_errors: an upstream status of 300 or more that
@@ -430,7 +613,7 @@ impl Conn {
                     .is_some_and(|(_, now)| !crate::wasm::has(now, name, h.value.get(&self.x.head)))
                 || h.kind == HeaderKind::Host
                 || h.kind == HeaderKind::Expect
-                || (!client_body && h.kind == HeaderKind::ContentLength)
+                || ((!client_body || self.x.spool.active) && h.kind == HeaderKind::ContentLength)
                 || (!ops.is_empty() && ops.drops(name))
                 || (self.fill.is_some() && crate::cache_serve::dropped_on_fill(name))
             {
@@ -464,7 +647,13 @@ impl Conn {
             out.extend_from_slice(&self.x.slice_range);
             out.extend_from_slice(b"\r\n");
         }
-        if client_body {
+        if client_body && self.x.spool.active {
+            // A spooled body goes with its length, as nginx sends a body it
+            // read in full.
+            out.extend_from_slice(b"Content-Length: ");
+            proxelo_http1::push_u64(&mut out, self.x.spool.len);
+            out.extend_from_slice(b"\r\n");
+        } else if client_body {
             match self.x.req.body {
                 Body::Chunked => out.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
                 // Without the client's headers its length still frames the
@@ -505,6 +694,7 @@ impl Conn {
         edits: Option<&ProxyEdits>,
         head: bool,
         last: bool,
+        first: Instant,
     ) -> Result<(), Result<Retry, Fail>> {
         write_timeout(up, &self.out, p.send_timeout)
             .await
@@ -519,13 +709,17 @@ impl Conn {
             .map_err(|_| Err(Fail::Client))?;
             self.x.req.expect_continue = false;
         }
-        // A body the route replaces is read and dropped.
-        let sink = if edits.is_some_and(ProxyEdits::replaces_body) {
-            crate::conn::Sink::Drop
+        if self.x.spool.active {
+            self.send_spool(up, p.send_timeout).await.map_err(Err)?;
         } else {
-            crate::conn::Sink::Upstream(up, p.send_timeout)
-        };
-        self.pump_body(sink).await.map_err(Err)?;
+            // A body the route replaces is read and dropped.
+            let sink = if edits.is_some_and(ProxyEdits::replaces_body) {
+                crate::conn::Sink::Drop
+            } else {
+                crate::conn::Sink::Upstream(up, p.send_timeout)
+            };
+            self.pump_body(sink).await.map_err(Err)?;
+        }
 
         self.ubuf.end = 0;
         loop {
@@ -538,6 +732,9 @@ impl Conn {
                     return Err(Err(Fail::Upstream));
                 }
                 if self.resp.status >= 200 {
+                    // nginx proxy_next_upstream_timeout counts from the first
+                    // try to this answer.
+                    let last = last || crate::upstream::next_expired(p.next_timeout, first);
                     if !last && p.next.on_status(self.resp.status) {
                         return Err(Ok(Retry));
                     }
@@ -614,12 +811,29 @@ impl Conn {
         if reframe && mode != Mode::None && !compress::chunked_for(&self.x) {
             keep = false;
         }
+        // nginx proxy_force_ranges: one range of a whole body answered here.
+        let window = match mode {
+            Mode::Length(len) if self.x.force_ranges && !reframe && status == 200 => {
+                self.forced_range(len)
+            }
+            _ => None,
+        };
+        if window == Some(None) {
+            let len = match mode {
+                Mode::Length(n) => n,
+                _ => 0,
+            };
+            return (self.unsatisfiable_upstream(len).await, false);
+        }
+        let window = window.flatten();
         let etag = plan.etag(coded.is_some());
         let ctype = plan.ctype.take();
         let out = &mut self.out;
         out.clear();
         let status_line = if self.x.err_status != 0 {
             (self.x.err_status, &b""[..])
+        } else if window.is_some() {
+            (206, &b""[..])
         } else {
             (self.resp.status, self.resp.reason.get(&self.ubuf.data))
         };
@@ -643,6 +857,15 @@ impl Conn {
             // nginx hides Date, Server, X-Pad and X-Accel-* by default and
             // sets its own Date and Server.
             let name = h.name.get(&self.ubuf.data);
+            // X-Accel-Buffering: yes or no switches proxy_buffering for this
+            // response.
+            if name.eq_ignore_ascii_case(b"x-accel-buffering") {
+                match h.value.get(&self.ubuf.data) {
+                    v if v.eq_ignore_ascii_case(b"no") => self.x.unbuffered = true,
+                    v if v.eq_ignore_ascii_case(b"yes") => self.x.unbuffered = false,
+                    _ => {}
+                }
+            }
             if h.kind.is_hop_by_hop()
                 || matches!(h.kind, HeaderKind::Date | HeaderKind::Server)
                 || (h.kind == HeaderKind::Internal && !passed(name))
@@ -654,7 +877,7 @@ impl Conn {
                 continue;
             }
             let value = h.value.get(&self.ubuf.data);
-            if reframe
+            if (reframe || window.is_some())
                 && (h.kind == HeaderKind::ContentLength
                     || name.eq_ignore_ascii_case(b"accept-ranges"))
             {
@@ -711,6 +934,19 @@ impl Conn {
         if client_chunked {
             out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
         }
+        if let (Some(span), Mode::Length(len)) = (window, mode) {
+            out.extend_from_slice(b"Content-Length: ");
+            proxelo_http1::push_u64(out, span.end - span.start);
+            out.extend_from_slice(b"\r\nContent-Range: bytes ");
+            crate::range::push_span(out, span, len);
+            out.extend_from_slice(b"\r\nAccept-Ranges: bytes\r\n");
+        } else if self.x.force_ranges
+            && status == 200
+            && !reframe
+            && matches!(mode, Mode::Length(_))
+        {
+            out.extend_from_slice(b"Accept-Ranges: bytes\r\n");
+        }
         out.extend_from_slice(&self.x.sticky_cookie);
         if let Some((before, now)) = &wasm {
             crate::wasm::push_added(out, now, before);
@@ -718,7 +954,7 @@ impl Conn {
         reply::connection(out, keep, &self.x.resp_extra, self.x.http.keepalive_header);
         out.extend_from_slice(b"\r\n");
         self.ubuf.consume(self.resp.head_len);
-        self.x.sent.status = status;
+        self.x.sent.status = if window.is_some() { 206 } else { status };
         // `out` holds the head; flushes count it with the body.
         self.x.sent.bytes = 0;
         let head_bytes = out.len() as u64;
@@ -743,7 +979,10 @@ impl Conn {
                 self.body_coded(up, mode, read_timeout, chain, client_chunked)
                     .await
             }
-            _ => self.body_out(up, mode, read_timeout, plan.table()).await,
+            _ => match window {
+                Some(span) => self.body_window(up, mode, read_timeout, span).await,
+                None => self.body_out(up, mode, read_timeout, plan.table()).await,
+            },
         };
         self.x.sent.body_bytes = self.x.sent.bytes.saturating_sub(head_bytes);
         self.fill_done = complete.is_ok();
@@ -893,7 +1132,9 @@ impl Conn {
             if done {
                 break Ok(true);
             }
-            if self.out.len() >= BODY_BUF && self.flush().await.is_err() {
+            if (self.out.len() >= BODY_BUF || self.x.unbuffered && !self.out.is_empty())
+                && self.flush().await.is_err()
+            {
                 break Err(());
             }
             match self.read_upstream(up, BODY_BUF, t).await {
@@ -927,12 +1168,22 @@ impl Conn {
         result
     }
 
-    /// Writes `out` to the client and counts it.
+    /// Writes `out` to the client and counts it. With proxy_ignore_client_abort
+    /// a client that went away does not stop the caller: what follows is
+    /// read and dropped.
     pub(crate) async fn flush(&mut self) -> Result<(), ()> {
+        if self.x.client_gone {
+            self.out.clear();
+            return Ok(());
+        }
         self.x.sent.bytes += self.out.len() as u64;
-        let r = write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
+        let mut r = write_timeout(&mut self.client, &self.out, self.x.http.send_timeout)
             .await
             .map_err(|_| ());
+        if r.is_err() && self.x.ignore_abort {
+            self.x.client_gone = true;
+            r = Ok(());
+        }
         if let Some(b) = self.x.bandwidth {
             let before = self.x.paced;
             self.x.paced += self.out.len() as u64;
@@ -1015,7 +1266,7 @@ impl Conn {
                     false
                 }
             };
-            if done || self.out.len() >= BODY_BUF {
+            if done || self.out.len() >= BODY_BUF || self.x.unbuffered && !self.out.is_empty() {
                 self.flush().await?;
             }
             if done {

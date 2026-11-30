@@ -517,12 +517,11 @@ fn proxies_and_balances() {
     assert!(String::from_utf8(body).unwrap().ends_with("body=hello"));
     s.write_all(b"POST /api/p HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
         .unwrap();
+    // nginx proxy_request_buffering on: the body goes read in full, with
+    // its length.
     let (_, body) = read_response(&mut s);
-    assert!(
-        String::from_utf8(body)
-            .unwrap()
-            .ends_with("body=3\r\nabc\r\n0\r\n\r\n")
-    );
+    let body = String::from_utf8(body).unwrap();
+    assert!(body.ends_with("body=abc"), "{body}");
 
     // Index file found by the static route is proxied with the new URI,
     // over a non-keepalive upstream.
@@ -1627,4 +1626,315 @@ fn rewrite_if_set_break_return() {
     let mut bad = snap.clone();
     bad.variables.clear();
     assert!(Runtime::build(&bad).is_err());
+}
+
+/// An upstream that reads one request head and body (by Content-Length or
+/// chunked), sends it on `tx` and answers with `reply(request)`.
+fn scripted(
+    reply: impl Fn(&str, &mut TcpStream) + Send + Sync + 'static,
+) -> (SocketAddr, std::sync::mpsc::Receiver<String>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reply = Arc::new(reply);
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let (tx, reply) = (tx.clone(), Arc::clone(&reply));
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 65536];
+                let end = loop {
+                    if let Some(e) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break e + 4;
+                    }
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                        _ => return,
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                if head.contains("transfer-encoding: chunked") {
+                    while !buf[end..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                        match s.read(&mut b) {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                            _ => return,
+                        }
+                    }
+                } else {
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .map_or(0, |v| v.parse().unwrap());
+                    while buf.len() < end + len {
+                        match s.read(&mut b) {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                            _ => return,
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf).into_owned();
+                let _ = tx.send(req.clone());
+                reply(&req, &mut s);
+            });
+        }
+    });
+    (addr, rx)
+}
+
+#[test]
+fn upstream_buffering_ranges_and_timeouts() {
+    use path_match::Kind::Prefix;
+    let ok = |body: &'static str| {
+        move |_: &str, s: &mut TcpStream| {
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    };
+    let (good, seen) = scripted(ok("0123456789"));
+    // Answers the head, then the body after a pause.
+    let (slow, _) = scripted(|_, s| {
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nab");
+        thread::sleep(Duration::from_millis(600));
+        let _ = s.write_all(b"cd");
+    });
+    // Takes a while to refuse: a 502 after the next_upstream_timeout.
+    let (refuse, refused) = scripted(|_, s| {
+        thread::sleep(Duration::from_millis(300));
+        let _ = s.write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    });
+    let (late, late_seen) = scripted(ok("late"));
+    let (refuse2, refused2) = scripted(|_, s| {
+        thread::sleep(Duration::from_millis(300));
+        let _ = s.write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    });
+    let (late2, late2_seen) = scripted(ok("late"));
+    let with = |path: &str, up: u32, f: &dyn Fn(&mut ProxyAction)| {
+        let mut r = route(Prefix, path, proxy(up));
+        if let Some(Action {
+            kind: Some(action::Kind::Proxy(p)),
+        }) = &mut r.action
+        {
+            f(p);
+        }
+        r
+    };
+    let http502 = |p: &mut ProxyAction| {
+        p.next_upstream = vec![
+            ir::NextUpstream::Error.into(),
+            ir::NextUpstream::Http502.into(),
+            ir::NextUpstream::NonIdempotent.into(),
+        ];
+    };
+    let routes = vec![
+        with("/buf/", 0, &|_| {}),
+        with("/stream/", 0, &|p| p.no_request_buffering = true),
+        with("/ranges/", 0, &|p| p.force_ranges = true),
+        with("/plain/", 0, &|_| {}),
+        with("/unbuffered/", 1, &|p| p.no_buffering = true),
+        with("/buffered/", 1, &|_| {}),
+        with("/retry/", 2, &|p| http502(p)),
+        with("/expire/", 3, &|p| {
+            http502(p);
+            p.next_upstream_timeout_ms = 100;
+        }),
+        with("/keepalive/", 0, &|p| p.socket_keepalive = true),
+    ];
+    let (_, addr) = start(&snapshot(
+        routes,
+        vec![
+            upstream(&[good], 0),
+            upstream(&[slow], 0),
+            upstream(&[refuse, late], 0),
+            upstream(&[refuse2, late2], 0),
+        ],
+    ));
+    let host = "Host: example.com\r\n";
+    let recv =
+        |rx: &std::sync::mpsc::Receiver<String>| rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // proxy_request_buffering on (the default): a chunked body goes with
+    // its length; large ones spill to a file and still arrive whole.
+    let (h, _) = get(
+        addr,
+        &format!(
+            "POST /buf/x HTTP/1.1\r\n{host}Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+        ),
+    );
+    assert_eq!(status(&h), 200, "{h}");
+    let r = recv(&seen);
+    assert!(
+        r.contains("Content-Length: 5\r\n") && r.ends_with("\r\n\r\nabcde"),
+        "{r}"
+    );
+    assert!(!r.to_ascii_lowercase().contains("transfer-encoding"), "{r}");
+    let big = "y".repeat(100_000);
+    let (h, _) = get(
+        addr,
+        &format!(
+            "POST /buf/x HTTP/1.1\r\n{host}Content-Length: {}\r\n\r\n{big}",
+            big.len()
+        ),
+    );
+    assert_eq!(status(&h), 200, "{h}");
+    let r = recv(&seen);
+    assert!(
+        r.ends_with(&big) && r.contains("Content-Length: 100000\r\n"),
+        "{}",
+        &r[..200]
+    );
+
+    // off: the client's framing goes through.
+    let (h, _) = get(
+        addr,
+        &format!(
+            "POST /stream/x HTTP/1.1\r\n{host}Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+        ),
+    );
+    assert_eq!(status(&h), 200, "{h}");
+    let r = recv(&seen);
+    assert!(
+        r.contains("Transfer-Encoding: chunked\r\n") && r.ends_with("3\r\nabc\r\n0\r\n\r\n"),
+        "{r}"
+    );
+
+    // proxy_force_ranges: one range answered here; several get the whole
+    // body; a mismatched If-Range too; past the end is 416.
+    let range =
+        |path: &str, extra: &str| get(addr, &format!("GET {path} HTTP/1.1\r\n{host}{extra}\r\n"));
+    let (h, b) = range("/ranges/a", "Range: bytes=2-4\r\n");
+    assert_eq!(status(&h), 206, "{h}");
+    assert!(
+        h.contains("Content-Range: bytes 2-4/10\r\n") && h.contains("Content-Length: 3\r\n"),
+        "{h}"
+    );
+    assert_eq!(b, b"234");
+    recv(&seen);
+    let (h, b) = range("/ranges/a", "Range: bytes=-3\r\nIf-Range: \"v1\"\r\n");
+    assert_eq!((status(&h), &b[..]), (206, &b"789"[..]), "{h}");
+    recv(&seen);
+    let (h, b) = range("/ranges/a", "Range: bytes=0-1,4-5\r\n");
+    assert_eq!((status(&h), &b[..]), (200, &b"0123456789"[..]), "{h}");
+    assert!(h.contains("Accept-Ranges: bytes\r\n"), "{h}");
+    recv(&seen);
+    let (h, b) = range("/ranges/a", "Range: bytes=2-4\r\nIf-Range: \"v0\"\r\n");
+    assert_eq!((status(&h), b.len()), (200, 10), "{h}");
+    recv(&seen);
+    let (h, _) = range("/ranges/a", "Range: bytes=20-\r\n");
+    assert_eq!(status(&h), 416, "{h}");
+    assert!(h.contains("Content-Range: bytes */10\r\n"), "{h}");
+    recv(&seen);
+    // Without it the upstream's answer is passed on.
+    let (h, b) = range("/plain/a", "Range: bytes=2-4\r\n");
+    assert_eq!((status(&h), b.len()), (200, 10), "{h}");
+    recv(&seen);
+
+    // proxy_buffering off: the first part reaches the client before the
+    // upstream sends the rest.
+    let first_part = |path: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\n{host}\r\n").as_bytes())
+            .unwrap();
+        let mut got = Vec::new();
+        let mut b = [0u8; 4096];
+        while let Ok(n) = s.read(&mut b) {
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&b[..n]);
+            if got.ends_with(b"ab") || got.ends_with(b"abcd") {
+                break;
+            }
+        }
+        String::from_utf8(got).unwrap()
+    };
+    assert!(first_part("/unbuffered/").ends_with("\r\n\r\nab"));
+    // Buffered, the head and the first bytes wait for the 64 KiB or the end.
+    assert!(!first_part("/buffered/").ends_with("ab"));
+
+    // A spooled POST can go to the next target; next_upstream_timeout stops
+    // that once it has passed.
+    let (h, b) = get(
+        addr,
+        &format!("POST /retry/x HTTP/1.1\r\n{host}Content-Length: 3\r\n\r\nabc"),
+    );
+    assert_eq!((status(&h), &b[..]), (200, &b"late"[..]), "{h}");
+    assert!(recv(&refused).ends_with("abc"));
+    assert!(recv(&late_seen).ends_with("abc"));
+    let (h, _) = get(
+        addr,
+        &format!("POST /expire/x HTTP/1.1\r\n{host}Content-Length: 3\r\n\r\nabc"),
+    );
+    assert_eq!(status(&h), 502, "{h}");
+    recv(&refused2);
+    assert!(late2_seen.recv_timeout(Duration::from_millis(300)).is_err());
+
+    // SO_KEEPALIVE does not change the exchange.
+    let (h, _) = get(addr, &format!("GET /keepalive/ HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 200, "{h}");
+    recv(&seen);
+}
+
+#[test]
+fn ignore_client_abort() {
+    use path_match::Kind::Prefix;
+    // 8 MiB in pieces, far past socket buffers; reports whether every write
+    // went through.
+    let (tx, done) = std::sync::mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let (up, _) = scripted(move |_, s| {
+        const N: usize = 128;
+        let piece = vec![b'z'; 65536];
+        let mut ok = s
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    N * piece.len()
+                )
+                .as_bytes(),
+            )
+            .is_ok();
+        for _ in 0..N {
+            ok = ok && s.write_all(&piece).is_ok();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let _ = tx.lock().unwrap().send(ok);
+    });
+    let mut keep = route(Prefix, "/keep/", proxy(0));
+    if let Some(Action {
+        kind: Some(action::Kind::Proxy(p)),
+    }) = &mut keep.action
+    {
+        p.ignore_client_abort = true;
+    }
+    let (_, addr) = start(&snapshot(
+        vec![route(Prefix, "/drop/", proxy(0)), keep],
+        vec![upstream(&[up], 0)],
+    ));
+    let hang_up = |path: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: example.com\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut b = [0u8; 1024];
+        let _ = s.read(&mut b);
+        drop(s);
+        done.recv_timeout(Duration::from_secs(10)).unwrap()
+    };
+    assert!(
+        !hang_up("/drop/"),
+        "the upstream is cut off with the client"
+    );
+    assert!(
+        hang_up("/keep/"),
+        "the upstream response is read to its end"
+    );
 }

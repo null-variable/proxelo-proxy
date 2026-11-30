@@ -18,7 +18,6 @@ use http::{HeaderMap, HeaderName, HeaderValue, Request};
 use proxelo_http1::{HeaderKind, Method, parse_response, push_hex, push_u64};
 use proxelo_snapshot::{Proxy, Route};
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::conn::{Conn, KeepAlive};
@@ -100,7 +99,8 @@ async fn sender(pool: &Pool, p: &Proxy) -> Result<SendRequest<Bytes>, u16> {
         }
         *slot = None;
     }
-    let tcp = match timeout(p.connect_timeout, TcpStream::connect(pool.addr)).await {
+    let connect = crate::upstream::tcp_connect(pool.addr, None, p.socket_keepalive);
+    let tcp = match timeout(p.connect_timeout, connect).await {
         Ok(Ok(s)) => s,
         Ok(Err(_)) => return Err(502),
         Err(_) => return Err(504),
@@ -138,8 +138,11 @@ impl Conn {
         self.balancing_key(active, p.upstream);
         let mut tries = 0u32;
         let mut status = 502;
+        let first = Instant::now();
         loop {
-            if p.tries != 0 && tries >= p.tries {
+            if p.tries != 0 && tries >= p.tries
+                || tries > 0 && crate::upstream::next_expired(p.next_timeout, first)
+            {
                 return Err(status);
             }
             let Some(picked) = ups.pick(&mut choice, &self.x.tmpl) else {

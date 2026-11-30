@@ -283,8 +283,11 @@ async fn connect<'a>(
     crate::proxy::balancing_key(x, &active.rt.upstreams[upstream as usize]);
     let mut choice = Choice::default();
     let mut tries = 0;
+    let first = Instant::now();
     loop {
-        if s.tries != 0 && tries >= s.tries {
+        if s.tries != 0 && tries >= s.tries
+            || tries > 0 && crate::upstream::next_expired(s.next_timeout, first)
+        {
             return Err(502);
         }
         let Some(picked) = ups.pick(&mut choice, &x.tmpl) else {
@@ -294,7 +297,10 @@ async fn connect<'a>(
         let i = picked.index;
         x.sent.upstream_addr = Some(ups.pools()[i].addr);
         let started = Instant::now();
-        match ups.connect(i, s.connect_timeout, None).await {
+        match ups
+            .connect(i, s.connect_timeout, None, s.socket_keepalive)
+            .await
+        {
             Ok(up) => {
                 x.sent.upstream_connect = Some(started.elapsed().as_secs_f64());
                 ups.succeeded(i);

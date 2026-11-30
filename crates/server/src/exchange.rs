@@ -118,6 +118,20 @@ pub(crate) struct Exchange {
     /// $document_root, $fastcgi_script_name and $fastcgi_path_info of a
     /// gateway request.
     pub doc_root: Vec<u8>,
+    /// Each upstream read goes to the client at once (nginx proxy_buffering
+    /// off, or X-Accel-Buffering: no).
+    pub unbuffered: bool,
+    /// nginx proxy_ignore_client_abort: the upstream response is read to its
+    /// end after the client went away.
+    pub ignore_abort: bool,
+    /// The client went away while `ignore_abort` held; writes are dropped.
+    pub client_gone: bool,
+    /// nginx proxy_force_ranges: a single byte range of a 200 of known
+    /// length is answered here.
+    pub force_ranges: bool,
+    /// The request body read in full before going upstream (nginx
+    /// proxy_request_buffering on).
+    pub spool: crate::conn::Spool,
     pub script_name: Vec<u8>,
     pub path_info: Vec<u8>,
     /// The request body was read in full with this length.
@@ -241,6 +255,11 @@ impl Exchange {
             compression: None,
             vary: false,
             doc_root: Vec::new(),
+            unbuffered: false,
+            ignore_abort: false,
+            client_gone: false,
+            force_ranges: false,
+            spool: crate::conn::Spool::default(),
             script_name: Vec::new(),
             path_info: Vec::new(),
             body_len: None,
@@ -332,6 +351,11 @@ impl Exchange {
         self.compression = None;
         self.vary = false;
         self.doc_root.clear();
+        self.unbuffered = false;
+        self.ignore_abort = false;
+        self.client_gone = false;
+        self.force_ranges = false;
+        self.spool.clear();
         self.script_name.clear();
         self.path_info.clear();
         self.body_len = None;

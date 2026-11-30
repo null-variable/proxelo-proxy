@@ -52,6 +52,79 @@ pub(crate) enum Sink<'a> {
     Upstream(&'a mut crate::upstream::UpStream, Duration),
     /// The body without framing, at most `client_max_body_size` bytes.
     Collect(&'a mut Vec<u8>),
+    /// The body without framing, into the exchange's spool.
+    Spool,
+}
+
+/// Bytes of a spooled request body kept in memory; the rest goes to a
+/// temporary file (nginx client_body_buffer_size on 64-bit systems).
+const SPOOL_MEM: usize = 16 * 1024;
+
+/// A request body read in full: the first `SPOOL_MEM` bytes in memory, the
+/// rest in an unlinked temporary file.
+#[derive(Debug, Default)]
+pub(crate) struct Spool {
+    /// The request body is spooled rather than streamed.
+    pub active: bool,
+    pub mem: Vec<u8>,
+    pub file: Option<std::fs::File>,
+    pub len: u64,
+    /// Writing the file failed.
+    pub failed: bool,
+}
+
+impl Spool {
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.mem.clear();
+        self.file = None;
+        self.len = 0;
+        self.failed = false;
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        use std::io::Write as _;
+        self.len += data.len() as u64;
+        if self.file.is_none() && self.mem.len() + data.len() <= SPOOL_MEM {
+            self.mem.extend_from_slice(data);
+            return;
+        }
+        if self.file.is_none() {
+            match spool_file() {
+                Ok(f) => self.file = Some(f),
+                Err(_) => {
+                    self.failed = true;
+                    return;
+                }
+            }
+        }
+        if let Some(f) = &mut self.file
+            && f.write_all(data).is_err()
+        {
+            self.failed = true;
+        }
+    }
+}
+
+/// A new temporary file, removed from its directory at once so it goes away
+/// with the handle.
+fn spool_file() -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "proxelo-body-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    std::fs::remove_file(&path)?;
+    Ok(f)
 }
 
 /// Whether the client connection stays open for another request.
@@ -642,7 +715,14 @@ impl Conn {
     /// Reads the rest of the request body. With `up` the bytes are forwarded
     /// as framed and `client_max_body_size` applies; without it they are
     /// discarded.
-    pub async fn pump_body(&mut self, mut sink: Sink<'_>) -> Result<(), Fail> {
+    pub async fn pump_body(&mut self, sink: Sink<'_>) -> Result<(), Fail> {
+        let mut spool = std::mem::take(&mut self.x.spool);
+        let r = self.pump_body_into(sink, &mut spool).await;
+        self.x.spool = spool;
+        r
+    }
+
+    async fn pump_body_into(&mut self, mut sink: Sink<'_>, spool: &mut Spool) -> Result<(), Fail> {
         loop {
             if matches!(self.body, BodyLeft::None) {
                 return Ok(());
@@ -672,8 +752,10 @@ impl Conn {
                     let take = dec
                         .advance_with(filled, |r| {
                             data += r.len() as u64;
-                            if let Sink::Collect(v) = &mut sink {
-                                v.extend_from_slice(&filled[r]);
+                            match &mut sink {
+                                Sink::Collect(v) => v.extend_from_slice(&filled[r]),
+                                Sink::Spool => spool.push(&filled[r]),
+                                _ => {}
                             }
                         })
                         .map_err(|_| Fail::BadBody)?;
@@ -694,6 +776,11 @@ impl Conn {
                 Sink::Collect(v) => {
                     if matches!(self.body, BodyLeft::Length(_)) {
                         v.extend_from_slice(&self.buf.data[..take]);
+                    }
+                }
+                Sink::Spool => {
+                    if matches!(self.body, BodyLeft::Length(_)) {
+                        spool.push(&self.buf.data[..take]);
                     }
                 }
             }

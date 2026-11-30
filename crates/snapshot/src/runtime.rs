@@ -481,6 +481,16 @@ pub struct Proxy {
     pub intercept: bool,
     /// Upstream bytes read per second for one request. Zero: no limit.
     pub limit_rate: u64,
+    /// No other target after this long since the first (nginx
+    /// proxy_next_upstream_timeout).
+    pub next_timeout: Option<Duration>,
+    pub socket_keepalive: bool,
+    pub force_ranges: bool,
+    pub ignore_client_abort: bool,
+    /// The request body streams with the client's framing.
+    pub stream_body: bool,
+    /// proxy_buffering off.
+    pub unbuffered: bool,
 }
 
 /// proxy_next_upstream conditions.
@@ -951,7 +961,18 @@ fn proxy(p: &ir::ProxyAction) -> Proxy {
         tries: p.next_upstream_tries,
         intercept: p.intercept_errors,
         limit_rate: p.limit_rate,
+        next_timeout: opt_ms(p.next_upstream_timeout_ms),
+        socket_keepalive: p.socket_keepalive,
+        force_ranges: p.force_ranges,
+        ignore_client_abort: p.ignore_client_abort,
+        stream_body: p.no_request_buffering,
+        unbuffered: p.no_buffering,
     }
+}
+
+/// Zero is none.
+fn opt_ms(v: u32) -> Option<Duration> {
+    (v != 0).then(|| Duration::from_millis(u64::from(v)))
 }
 
 fn ms(v: u32, default: Duration) -> Duration {
@@ -1027,6 +1048,8 @@ pub struct Stream {
     pub next_upstream: bool,
     /// 0: every target.
     pub tries: u32,
+    pub next_timeout: Option<Duration>,
+    pub socket_keepalive: bool,
 }
 
 #[derive(Debug)]
@@ -1097,6 +1120,8 @@ fn stream(s: &ir::Stream, at: &str) -> Result<Stream, BuildError> {
         responses: s.responses,
         next_upstream: !s.no_next_upstream,
         tries: s.tries,
+        next_timeout: opt_ms(s.next_upstream_timeout_ms),
+        socket_keepalive: s.socket_keepalive,
     })
 }
 

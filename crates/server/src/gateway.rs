@@ -314,8 +314,11 @@ impl Conn {
     ) -> Result<(Picked<'a>, TcpStream, Instant), u16> {
         let ups = &active.upstreams[p.upstream as usize];
         let mut queue_deadline = None;
+        let first = Instant::now();
         loop {
-            if p.tries != 0 && *tries >= p.tries {
+            if p.tries != 0 && *tries >= p.tries
+                || *tries > 0 && crate::upstream::next_expired(p.next_timeout, first)
+            {
                 return Err(status);
             }
             let Some(picked) = ups.pick(choice, &self.x.tmpl) else {
@@ -333,7 +336,12 @@ impl Conn {
             self.x.sent.upstream_addr = Some(addr);
             let started = Instant::now();
             let local = crate::edits::bind(&mut self.x, edits);
-            match timeout(p.connect_timeout, tcp_connect(addr, local)).await {
+            match timeout(
+                p.connect_timeout,
+                tcp_connect(addr, local, p.socket_keepalive),
+            )
+            .await
+            {
                 Ok(Ok(s)) => {
                     let _ = s.set_nodelay(true);
                     self.x.sent.upstream_connect = Some(started.elapsed().as_secs_f64());

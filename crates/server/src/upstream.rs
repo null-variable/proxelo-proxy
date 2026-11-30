@@ -921,10 +921,11 @@ impl State {
         i: usize,
         limit: Duration,
         local: Option<SocketAddr>,
+        keepalive: bool,
     ) -> Result<UpStream, ConnectError> {
         let addr = self.pools[i].addr;
         let run = async {
-            let s = tcp_connect(addr, local)
+            let s = tcp_connect(addr, local, keepalive)
                 .await
                 .map_err(|_| ConnectError::Failed)?;
             let _ = s.set_nodelay(true);
@@ -955,25 +956,38 @@ impl State {
 }
 
 /// Connects to `addr` from `local` (nginx proxy_bind), or from an address
-/// the system chooses.
+/// the system chooses, with SO_KEEPALIVE when `keepalive` (nginx
+/// proxy_socket_keepalive).
 pub(crate) async fn tcp_connect(
     addr: SocketAddr,
     local: Option<SocketAddr>,
+    keepalive: bool,
 ) -> std::io::Result<TcpStream> {
-    let Some(local) = local else {
+    if local.is_none() && !keepalive {
         return TcpStream::connect(addr).await;
-    };
+    }
     let s = if addr.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
     } else {
         tokio::net::TcpSocket::new_v6()?
     };
-    // A fixed port is shared by connections to different targets.
-    if local.port() != 0 {
-        s.set_reuseaddr(true)?;
+    if keepalive {
+        s.set_keepalive(true)?;
     }
-    s.bind(local)?;
+    if let Some(local) = local {
+        // A fixed port is shared by connections to different targets.
+        if local.port() != 0 {
+            s.set_reuseaddr(true)?;
+        }
+        s.bind(local)?;
+    }
     s.connect(addr).await
+}
+
+/// Whether nginx's next_upstream_timeout forbids another target after
+/// trying began at `started`.
+pub(crate) fn next_expired(limit: Option<Duration>, started: std::time::Instant) -> bool {
+    limit.is_some_and(|l| started.elapsed() >= l)
 }
 
 /// An idle connection has nothing to read. EOF means the upstream closed it,
