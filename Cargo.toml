@@ -10,7 +10,7 @@ repository = "https://github.com/null-variable/proxelo-proxy"
 publish = false
 
 [workspace.dependencies]
-proxelo-api = { git = "https://github.com/null-variable/proxelo-api", tag = "v0.37.0" }
+proxelo-api = { git = "https://github.com/null-variable/proxelo-api", tag = "v0.38.0" }
 prost = "0.14"
 arc-swap = "1.9"
 cel = { version = "0.16", default-features = false }
@@ -39,6 +39,7 @@ rustix = { version = "1.1", features = ["net"] }
 stats_alloc = "0.1"
 tikv-jemallocator = "0.7"
 tokio-stream = "0.1"
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio"] }
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
 tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "signal", "macros"] }

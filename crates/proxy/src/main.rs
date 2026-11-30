@@ -539,19 +539,20 @@ struct Node {
     /// of a `resolve` target changes addresses.
     snap: Option<Snapshot>,
     resolved: proxelo_snapshot::Resolved,
-    /// Names to re-resolve, their interval and when they are next due.
-    names: Vec<(String, std::time::Duration, std::time::Instant)>,
+    /// Names to re-resolve and when each is next due.
+    names: Vec<(proxelo_server::ResolveName, std::time::Instant)>,
 }
 
 impl Node {
     /// Serves `snap`, resolving its `resolve` names now.
     fn install(&mut self, snap: Snapshot) -> Result<(), String> {
         let names = proxelo_server::resolve_names(&snap);
-        let mut resolved = if names.is_empty() {
-            proxelo_snapshot::Resolved::new()
+        let answers = if names.is_empty() {
+            Vec::new()
         } else {
             block_in_place(proxelo_server::resolve_all(&names))
         };
+        let mut resolved = proxelo_server::resolved_map(&names, &answers);
         // Discovered targets outlive snapshots: they come apart from them.
         for (k, v) in &self.resolved {
             if k.starts_with("discovered:") {
@@ -563,7 +564,11 @@ impl Node {
             .apply(&self.server, rt)
             .map_err(|e| e.to_string())?;
         let now = std::time::Instant::now();
-        self.names = names.into_iter().map(|(n, d)| (n, d, now + d)).collect();
+        self.names = names
+            .into_iter()
+            .zip(answers)
+            .map(|(n, a)| (n, now + a.every()))
+            .collect();
         self.resolved = resolved;
         self.revision = snap.revision;
         self.hash = snap.hash.clone();
@@ -682,28 +687,29 @@ impl Apply for Node {
     /// rebuilds the snapshot with the new addresses (nginx resolve).
     async fn tick(&mut self) {
         let now = std::time::Instant::now();
-        let due: Vec<(String, std::time::Duration)> = self
-            .names
-            .iter()
-            .filter(|(_, _, at)| *at <= now)
-            .map(|(n, d, _)| (n.clone(), *d))
+        let due: Vec<usize> = (0..self.names.len())
+            .filter(|&i| self.names[i].1 <= now)
             .collect();
         if due.is_empty() {
             return;
         }
-        for (_, d, at) in &mut self.names {
-            if *at <= now {
-                *at = now + *d;
-            }
-        }
-        let fresh = proxelo_server::resolve_all(&due).await;
+        let names: Vec<_> = due.iter().map(|&i| self.names[i].0.clone()).collect();
+        let answers = proxelo_server::resolve_all(&names).await;
+        let now = std::time::Instant::now();
         let mut changed = false;
-        for (name, _) in &due {
-            // A failed lookup keeps the last addresses, as nginx does.
-            if let Some(a) = fresh.get(name)
-                && self.resolved.get(name) != Some(a)
-            {
-                self.resolved.insert(name.clone(), a.clone());
+        for (&i, a) in due.iter().zip(answers) {
+            let (n, at) = &mut self.names[i];
+            *at = now + a.every();
+            // A failed lookup keeps the last addresses, as nginx does; a
+            // name that is gone loses its targets.
+            let addrs = match a {
+                proxelo_server::Answer::Found(v, _) => v,
+                proxelo_server::Answer::Gone(_) => Box::default(),
+                proxelo_server::Answer::Failed(_) => continue,
+            };
+            let key = n.key();
+            if self.resolved.get(&key) != Some(&addrs) {
+                self.resolved.insert(key, addrs);
                 changed = true;
             }
         }

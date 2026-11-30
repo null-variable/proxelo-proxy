@@ -66,7 +66,7 @@ pub use handoff::{
     Handoff, Inherited, Predecessor, Successor, UpgradeListener, listen as listen_upgrade,
     take_over,
 };
-pub use health::{resolve_all, resolve_names};
+pub use health::{Answer, ResolveName, resolve, resolve_all, resolve_names, resolved_map};
 pub use listeners::{BindError, Listeners};
 pub use log::reopen as reopen_logs;
 pub use sim::simulate;

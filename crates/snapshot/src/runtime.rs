@@ -864,6 +864,22 @@ pub struct StickyCookie {
 /// found, under [`discovered_key`] of the upstream ID.
 pub type Resolved = HashMap<String, Box<[SocketAddr]>>;
 
+/// The [`Resolved`] key of a `resolve` target's address looked up with an
+/// upstream's resolver, so the same name through two resolvers stays apart.
+pub fn resolve_key(address: &str, resolver: Option<&ir::Resolver>) -> String {
+    match resolver {
+        None => address.to_owned(),
+        Some(r) => format!(
+            "{address}@{};{};{};{};{}",
+            r.servers.join(","),
+            r.valid_ms,
+            r.no_ipv4,
+            r.no_ipv6,
+            r.timeout_ms
+        ),
+    }
+}
+
 /// The [`Resolved`] key of an upstream's discovered targets.
 pub fn discovered_key(upstream_id: &str) -> String {
     format!("discovered:{upstream_id}")
@@ -1357,8 +1373,12 @@ impl Runtime {
         for (u, up) in snap.upstreams.iter().enumerate() {
             let mut targets = Vec::new();
             for (t, target) in up.targets.iter().enumerate() {
-                let addrs = match resolved.get(&target.address) {
+                let key = resolve_key(&target.address, up.resolver.as_ref());
+                let addrs = match resolved.get(&key) {
                     Some(a) if target.resolve => a.clone(),
+                    // Not looked up yet with its own resolver: no peers
+                    // until it is, rather than the system's answer.
+                    None if target.resolve && up.resolver.is_some() => Box::default(),
                     _ => match resolve(&target.address) {
                         Ok(a) => a,
                         Err(_) if target.resolve => Box::default(),
@@ -2681,6 +2701,26 @@ mod tests {
         );
         let rt = Runtime::build_with(&snap, &resolved).unwrap();
         assert_eq!(rt.upstreams[0].targets[0].addr.to_string(), "10.0.0.7:80");
+        // With its own resolver the upstream takes only that resolver's
+        // answer, not the system's or another resolver's.
+        snap.upstreams[0].targets[0].address = "localhost:80".into();
+        let r = ir::Resolver {
+            servers: vec!["10.0.0.53".into()],
+            ..Default::default()
+        };
+        snap.upstreams[0].resolver = Some(r.clone());
+        resolved.insert(
+            "localhost:80".into(),
+            vec!["10.0.0.8:80".parse().unwrap()].into(),
+        );
+        let rt = Runtime::build_with(&snap, &resolved).unwrap();
+        assert!(rt.upstreams[0].targets.is_empty());
+        resolved.insert(
+            resolve_key("localhost:80", Some(&r)),
+            vec!["10.0.0.9:80".parse().unwrap()].into(),
+        );
+        let rt = Runtime::build_with(&snap, &resolved).unwrap();
+        assert_eq!(rt.upstreams[0].targets[0].addr.to_string(), "10.0.0.9:80");
     }
 
     #[test]

@@ -43,7 +43,7 @@ pub use runtime::{
     ListenerTls, MatchError, Memcached, Mp4, NextOn, Pattern, Proxy, Resolved, Return, Rewrite,
     RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime, Site, SocketOpts,
     StaticHandlers, Sticky, StickyCookie, Stream, StreamRoute, Target, TryFiles, Upstream,
-    UpstreamTls, discovered_key,
+    UpstreamTls, discovered_key, resolve_key,
 };
 pub use template::{Part, Template, Var, variable};
 pub use wasm::{WasmFilter, WasmModule, hex};
@@ -369,6 +369,27 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
                 "no such certificate",
             );
         }
+        if let Some(r) = &u.resolver {
+            if r.servers.is_empty() {
+                return field(format!("upstreams[{i}].resolver.servers"), "required");
+            }
+            for (j, s) in r.servers.iter().enumerate() {
+                if s.parse::<std::net::SocketAddr>().is_err()
+                    && s.parse::<std::net::IpAddr>().is_err()
+                {
+                    return field(
+                        format!("upstreams[{i}].resolver.servers[{j}]"),
+                        "must be an ip or ip:port",
+                    );
+                }
+            }
+            if r.no_ipv4 && r.no_ipv6 {
+                return field(
+                    format!("upstreams[{i}].resolver"),
+                    "ipv4 and ipv6 cannot both be off",
+                );
+            }
+        }
     }
 
     for (i, st) in snap.streams.iter().enumerate() {
@@ -529,6 +550,41 @@ mod tests {
     fn accepts_valid_snapshot() {
         let bytes = valid().encode_to_vec();
         assert_eq!(load(&bytes).map(|s| s.revision), Ok(1));
+    }
+
+    #[test]
+    fn checks_resolvers() {
+        let with = |servers: &[&str], no_ipv4: bool| {
+            let mut s = valid();
+            s.upstreams.push(proxelo_api::snapshot::v1::Upstream {
+                resolver: Some(proxelo_api::snapshot::v1::Resolver {
+                    servers: servers.iter().map(|&x| x.into()).collect(),
+                    no_ipv4,
+                    no_ipv6: true,
+                    ..Default::default()
+                }),
+                targets: vec![proxelo_api::snapshot::v1::Target {
+                    address: "app:80".into(),
+                    resolve: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            validate(&s).map_err(|e| e.to_string())
+        };
+        assert_eq!(with(&["10.0.0.53", "[::1]:5353"], false), Ok(()));
+        assert_eq!(
+            with(&["dns.local"], false),
+            Err("upstreams[1].resolver.servers[0]: must be an ip or ip:port".into())
+        );
+        assert_eq!(
+            with(&[], false),
+            Err("upstreams[1].resolver.servers: required".into())
+        );
+        assert_eq!(
+            with(&["10.0.0.53"], true),
+            Err("upstreams[1].resolver: ipv4 and ipv6 cannot both be off".into())
+        );
     }
 
     #[test]
