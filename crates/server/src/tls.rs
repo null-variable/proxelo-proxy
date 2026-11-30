@@ -16,11 +16,12 @@ use openssl::dh::Dh;
 use openssl::error::ErrorStack;
 use openssl::pkey::{PKey, Private};
 use openssl::ssl::{
-    AlpnError, NameType, SniError, SslConnector, SslContext, SslContextBuilder, SslMethod,
-    SslOptions, SslRef, SslSessionCacheMode, SslVerifyMode, SslVersion,
+    AlpnError, NameType, SniError, SslAlert, SslConnector, SslContext, SslContextBuilder,
+    SslMethod, SslOptions, SslRef, SslSessionCacheMode, SslVerifyMode, SslVersion,
 };
-use openssl::x509::store::X509StoreBuilder;
-use openssl::x509::{X509, X509VerifyResult};
+use openssl::x509::store::{X509StoreBuilder, X509StoreBuilderRef};
+use openssl::x509::verify::X509VerifyFlags;
+use openssl::x509::{X509, X509Crl, X509VerifyResult};
 use proxelo_snapshot::{Certificate, ClientAuthMode, ListenerTls, Runtime, UpstreamTls};
 
 /// The ACME protocol of TLS-ALPN-01 (RFC 8737).
@@ -80,15 +81,40 @@ fn version(v: u16) -> SslVersion {
     }
 }
 
-/// Adds the PEM certificates in `pem` to the context's trust store.
-fn trust(b: &mut SslContextBuilder, pem: &str) -> Result<Vec<X509>, ErrorStack> {
+/// Makes the PEM certificates in `pem` the context's trust store, with the
+/// revocation lists in `crl`.
+fn trust(b: &mut SslContextBuilder, pem: &str, crl: &str) -> Result<Vec<X509>, ErrorStack> {
     let certs = X509::stack_from_pem(pem.as_bytes())?;
     let mut store = X509StoreBuilder::new()?;
     for c in &certs {
         store.add_cert(c.clone())?;
     }
+    add_crls(&mut store, crl)?;
     b.set_verify_cert_store(store.build())?;
     Ok(certs)
+}
+
+/// Adds the PEM revocation lists in `pem` to `store` and checks the whole
+/// chain against them, as nginx ssl_crl does. Nothing when empty.
+fn add_crls(store: &mut X509StoreBuilderRef, pem: &str) -> Result<(), ErrorStack> {
+    const BEGIN: &str = "-----BEGIN X509 CRL-----";
+    if pem.trim().is_empty() {
+        return Ok(());
+    }
+    let mut rest = pem;
+    let mut any = false;
+    while let Some(at) = rest.find(BEGIN) {
+        let block = &rest[at..];
+        let crl = X509Crl::from_pem(block.as_bytes())?;
+        proxelo_ossl::add_crl(store, &crl)?;
+        any = true;
+        rest = &block[BEGIN.len()..];
+    }
+    if !any {
+        // Not PEM: let OpenSSL report it.
+        X509Crl::from_pem(pem.as_bytes())?;
+    }
+    store.set_flags(X509VerifyFlags::CRL_CHECK | X509VerifyFlags::CRL_CHECK_ALL)
 }
 
 fn context(
@@ -127,13 +153,17 @@ fn context(
     }
     // Session IDs and tickets are bound to the listener's settings.
     b.set_session_id_context(b"proxelo")?;
+    proxelo_ossl::set_session_timeout(&mut b, t.session_timeout.as_secs() as u32);
+    if t.session_tickets {
+        proxelo_ossl::set_ticket_keys(&mut b, &t.ticket_keys).map_err(|_| ErrorStack::get())?;
+    }
     if let Some(ca) = &t.client_auth {
         // The verdict is read after the handshake: a missing or bad
         // certificate is answered with 400, as nginx does.
         b.set_verify_callback(SslVerifyMode::PEER, |_, _| true);
         b.set_verify_depth(ca.depth);
         if !ca.ca.is_empty() {
-            for c in trust(&mut b, &ca.ca)? {
+            for c in trust(&mut b, &ca.ca, &ca.crl)? {
                 b.add_client_ca(&c)?;
             }
         }
@@ -145,6 +175,15 @@ fn context(
         }
         b.set_private_key(&c.key)?;
         b.check_private_key()?;
+        if !c.ocsp.is_empty() {
+            // ssl_stapling with ssl_stapling_file. OpenSSL asks the context
+            // SNI chose, so each certificate's context staples its own.
+            let der = c.ocsp.clone();
+            b.set_status_callback(move |ssl| {
+                ssl.set_ocsp_status(&der)?;
+                Ok(true)
+            })?;
+        }
     }
     b.set_alpn_select_callback(move |ssl, client| alpn(ssl, client, http2));
     Ok(b)
@@ -216,10 +255,28 @@ pub(crate) fn build(rt: &Arc<Runtime>) -> Result<Box<[Option<Acceptor>]>, String
             }
             let default = t.default_certificate.map(|c| &rt.certificates[c as usize]);
             let mut base = context(t, l.http2, default).map_err(err)?;
+            // OpenSSL reads the client's status request only when the
+            // context the handshake starts on has a status callback, which
+            // is before SNI picks the certificate's.
+            let stapled = default.is_some_and(|c| !c.ocsp.is_empty())
+                || by_cert
+                    .keys()
+                    .any(|&c| !rt.certificates[c as usize].ocsp.is_empty());
+            if stapled && !default.is_some_and(|c| !c.ocsp.is_empty()) {
+                base.set_status_callback(|_| Ok(false)).map_err(err)?;
+            }
             let rt = Arc::clone(rt);
             let has_default = default.is_some();
-            base.set_servername_callback(move |ssl, _alert| {
+            base.set_servername_callback(move |ssl, alert| {
+                // nginx ssl_reject_handshake: the site for the name, or the
+                // default site without one, refuses the handshake.
+                let rejected =
+                    |s: Option<u32>| s.is_some_and(|s| rt.sites[s as usize].reject_handshake);
                 let Some(name) = ssl.servername(NameType::HOST_NAME) else {
+                    if rejected(rt.listeners[li].site(None).ok().flatten()) {
+                        *alert = SslAlert::UNRECOGNIZED_NAME;
+                        return Err(SniError::ALERT_FATAL);
+                    }
                     return if has_default {
                         Ok(())
                     } else {
@@ -227,10 +284,12 @@ pub(crate) fn build(rt: &Arc<Runtime>) -> Result<Box<[Option<Acceptor>]>, String
                     };
                 };
                 let name = name.trim_end_matches('.').to_ascii_lowercase();
-                let cert = match rt.listeners[li].site(Some(name.as_bytes())) {
-                    Ok(Some(s)) => rt.sites[s as usize].certificates.first().copied(),
-                    _ => None,
-                };
+                let site = rt.listeners[li].site(Some(name.as_bytes())).ok().flatten();
+                if rejected(site) {
+                    *alert = SslAlert::UNRECOGNIZED_NAME;
+                    return Err(SniError::ALERT_FATAL);
+                }
+                let cert = site.and_then(|s| rt.sites[s as usize].certificates.first().copied());
                 match cert.and_then(|c| by_cert.get(&c)) {
                     Some(ctx) => ssl.set_ssl_context(ctx).map_err(|_| SniError::ALERT_FATAL),
                     // A challenge-only name has no site certificate yet.
@@ -386,6 +445,13 @@ impl TlsInfo {
     }
 }
 
+/// Where a client connection keeps the session it gets (DER), for the next
+/// connection to the same target (proxy_ssl_session_reuse).
+pub(crate) type SessionSlot = Arc<std::sync::Mutex<Option<Box<[u8]>>>>;
+
+pub(crate) static SESSION_SLOT: LazyLock<openssl::ex_data::Index<openssl::ssl::Ssl, SessionSlot>> =
+    LazyLock::new(|| openssl::ssl::Ssl::new_ex_index().expect("SSL ex_data index"));
+
 /// The connector of an upstream with TLS: its settings, trust store and
 /// client certificate.
 pub(crate) fn connector(
@@ -403,11 +469,25 @@ pub(crate) fn connector(
         b.set_verify(SslVerifyMode::PEER);
         b.set_verify_depth(t.depth);
         if !t.ca.is_empty() {
-            trust(&mut b, &t.ca)?;
+            trust(&mut b, &t.ca, &t.crl)?;
+        } else {
+            add_crls(b.cert_store_mut(), &t.crl)?;
         }
     } else {
         // nginx proxy_ssl_verify off.
         b.set_verify(SslVerifyMode::NONE);
+    }
+    if t.session_reuse {
+        // The new session callback keeps each target's last session.
+        b.set_session_cache_mode(SslSessionCacheMode::CLIENT);
+        // A copy, not the connection's session: OpenSSL marks that one not
+        // resumable when the connection ends without close_notify, where
+        // nginx shuts down quietly and keeps it.
+        b.set_new_session_callback(|ssl, session| {
+            if let (Some(slot), Ok(der)) = (ssl.ex_data(*SESSION_SLOT), session.to_der()) {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(der.into());
+            }
+        });
     }
     if let Some(c) = cert {
         b.set_certificate(&c.chain[0])?;

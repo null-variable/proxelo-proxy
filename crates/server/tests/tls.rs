@@ -1,0 +1,536 @@
+//! TLS settings: OCSP stapling, ssl_reject_handshake, client certificate
+//! revocation, session timeout and ticket keys, and upstream session reuse.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+use openssl::pkey::PKey;
+use openssl::ssl::{
+    HandshakeError, Ssl, SslAcceptor, SslConnector, SslFiletype, SslMethod, SslSession,
+    SslSessionCacheMode, SslStream, SslVerifyMode, SslVersion, StatusType,
+};
+use openssl::x509::X509;
+use proxelo_api::snapshot::v1::{
+    self as ir, Action, Certificate, ClientAuth, HostMatch, Listener, ListenerTls, PathMatch,
+    ProxyAction, ReturnAction, Route, Site, Target, Upstream, UpstreamTls, action, client_auth,
+    host_match, listener_tls, path_match,
+};
+use proxelo_server::{Listeners, Server};
+use proxelo_snapshot::Runtime;
+
+const CERT: &str = include_str!("data/example.com.crt");
+const KEY: &str = include_str!("data/example.com.key");
+// A leaf signed by a CA: OpenSSL staples nothing for a self-signed one.
+const STAPLED_CERT: &str = include_str!("data/stapled.crt");
+const STAPLED_KEY: &str = include_str!("data/stapled.key");
+const OCSP: &[u8] = include_bytes!("data/stapled.ocsp");
+const CLIENT_CA: &str = include_str!("data/client-ca.crt");
+const CLIENT_CRL: &str = include_str!("data/client-ca.crl");
+
+fn free_addr() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+fn hosts(names: &[&str]) -> Vec<HostMatch> {
+    names
+        .iter()
+        .map(|n| HostMatch {
+            kind: host_match::Kind::Exact as i32,
+            value: (*n).into(),
+        })
+        .collect()
+}
+
+fn ret(text: &str) -> Route {
+    Route {
+        path: Some(PathMatch {
+            kind: path_match::Kind::Prefix as i32,
+            value: "/".into(),
+        }),
+        action: Some(Action {
+            kind: Some(action::Kind::Return(ReturnAction {
+                status: 200,
+                text: text.into(),
+            })),
+        }),
+        ..Default::default()
+    }
+}
+
+fn certificate() -> Certificate {
+    Certificate {
+        id: "cert".into(),
+        chain_pem: CERT.into(),
+        key_pem: KEY.into(),
+        ..Default::default()
+    }
+}
+
+fn stapled() -> Certificate {
+    Certificate {
+        id: "stapled".into(),
+        chain_pem: STAPLED_CERT.into(),
+        key_pem: STAPLED_KEY.into(),
+        ocsp_response: OCSP.to_vec(),
+    }
+}
+
+fn start(snap: &ir::Snapshot) {
+    proxelo_snapshot::validate(snap).unwrap();
+    let rt = Runtime::build(snap).unwrap();
+    let server = Server::new(Runtime::empty(), 1);
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut listeners = Listeners::new(vec![workers.handle().clone()], false);
+    listeners.apply(&server, rt).unwrap();
+    std::mem::forget(listeners);
+    std::mem::forget(workers);
+}
+
+/// A listener with `tls`, a default site "example.com" and the sites in
+/// `more`, each answering with its name.
+fn tls_listener(tls: ListenerTls, more: Vec<Site>) -> SocketAddr {
+    let addr = free_addr();
+    let mut sites = vec![Site {
+        listeners: vec![0],
+        hostnames: hosts(&["example.com"]),
+        certificates: vec![0],
+        routes: vec![ret("example")],
+        ..Default::default()
+    }];
+    sites.extend(more);
+    start(&ir::Snapshot {
+        revision: 1,
+        listeners: vec![Listener {
+            address: addr.to_string(),
+            tls: Some(tls),
+            ..Default::default()
+        }],
+        certificates: vec![certificate(), stapled()],
+        sites,
+        ..Default::default()
+    });
+    addr
+}
+
+fn connector() -> openssl::ssl::SslConnectorBuilder {
+    let mut c = SslConnector::builder(SslMethod::tls_client()).unwrap();
+    c.set_verify(SslVerifyMode::NONE);
+    c
+}
+
+/// Handshakes with `ssl`, sends a GET and returns the body.
+fn get(addr: SocketAddr, ssl: Ssl, host: &str) -> Result<String, String> {
+    let tcp = TcpStream::connect(addr).unwrap();
+    let mut s = ssl.connect(tcp).map_err(|e| match e {
+        HandshakeError::Failure(m) => m.error().to_string(),
+        e => e.to_string(),
+    })?;
+    write!(
+        s,
+        "GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    Ok(out.rsplit("\r\n\r\n").next().unwrap_or("").to_string())
+}
+
+fn ssl_for(c: &SslConnector, sni: Option<&str>) -> Ssl {
+    let mut cfg = c.configure().unwrap();
+    cfg.set_verify_hostname(false);
+    match sni {
+        Some(n) => cfg.into_ssl(n).unwrap(),
+        None => {
+            cfg.set_use_server_name_indication(false);
+            cfg.into_ssl("x").unwrap()
+        }
+    }
+}
+
+#[test]
+fn stapling_and_reject_handshake() {
+    let addr = tls_listener(
+        ListenerTls {
+            default_certificate: Some(0),
+            ..Default::default()
+        },
+        vec![
+            Site {
+                listeners: vec![0],
+                hostnames: hosts(&["closed.example.com"]),
+                reject_handshake: true,
+                ..Default::default()
+            },
+            Site {
+                listeners: vec![0],
+                hostnames: hosts(&["stapled.example.com"]),
+                certificates: vec![1],
+                routes: vec![ret("stapled")],
+                ..Default::default()
+            },
+        ],
+    );
+
+    // A client asking for status gets the stapled response.
+    let mut b = connector();
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let got = seen.clone();
+    b.set_status_callback(move |ssl| {
+        *got.lock().unwrap() = ssl.ocsp_status().map(<[u8]>::to_vec);
+        Ok(true)
+    })
+    .unwrap();
+    let c = b.build();
+    let staple = |name: &str| {
+        let mut ssl = ssl_for(&c, Some(name));
+        ssl.set_status_type(StatusType::OCSP).unwrap();
+        *seen.lock().unwrap() = None;
+        let tcp = TcpStream::connect(addr).unwrap();
+        let _s = ssl.connect(tcp).unwrap();
+        seen.lock().unwrap().clone()
+    };
+    assert_eq!(staple("stapled.example.com").as_deref(), Some(OCSP));
+    // A certificate without a response staples nothing.
+    assert_eq!(staple("example.com"), None);
+
+    // The rejecting site's name fails with unrecognized_name; the others
+    // still work.
+    let c = connector().build();
+    let err = get(addr, ssl_for(&c, Some("closed.example.com")), "x").unwrap_err();
+    assert!(err.contains("unrecognized name"), "{err}");
+    assert_eq!(
+        get(addr, ssl_for(&c, Some("example.com")), "example.com").unwrap(),
+        "example"
+    );
+}
+
+#[test]
+fn reject_handshake_default_site_without_sni() {
+    let addr = free_addr();
+    start(&ir::Snapshot {
+        revision: 1,
+        listeners: vec![Listener {
+            address: addr.to_string(),
+            tls: Some(ListenerTls {
+                ..Default::default()
+            }),
+            default_site: Some(0),
+            ..Default::default()
+        }],
+        certificates: vec![certificate()],
+        sites: vec![
+            Site {
+                listeners: vec![0],
+                reject_handshake: true,
+                ..Default::default()
+            },
+            Site {
+                listeners: vec![0],
+                hostnames: hosts(&["example.com"]),
+                certificates: vec![0],
+                routes: vec![ret("example")],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let c = connector().build();
+    let err = get(addr, ssl_for(&c, None), "x").unwrap_err();
+    assert!(err.contains("unrecognized name"), "{err}");
+    let err = get(addr, ssl_for(&c, Some("other.test")), "x").unwrap_err();
+    assert!(err.contains("unrecognized name"), "{err}");
+    assert_eq!(
+        get(addr, ssl_for(&c, Some("example.com")), "example.com").unwrap(),
+        "example"
+    );
+}
+
+#[test]
+fn client_certificate_revoked_by_crl() {
+    let addr = tls_listener(
+        ListenerTls {
+            default_certificate: Some(0),
+            client_auth: Some(ClientAuth {
+                mode: client_auth::Mode::Require as i32,
+                ca: CLIENT_CA.into(),
+                depth: 2,
+                crl: CLIENT_CRL.into(),
+            }),
+            ..Default::default()
+        },
+        vec![],
+    );
+    let as_client = |name: &str| {
+        let mut b = connector();
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+        b.set_certificate_file(format!("{dir}/client-{name}.crt"), SslFiletype::PEM)
+            .unwrap();
+        b.set_private_key_file(format!("{dir}/client-{name}.key"), SslFiletype::PEM)
+            .unwrap();
+        // The proxy answers after the handshake, so read the status line.
+        let c = b.build();
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut s = ssl_for(&c, Some("example.com")).connect(tcp).unwrap();
+        write!(
+            s,
+            "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    };
+    assert!(as_client("good").starts_with("HTTP/1.1 200"));
+    let bad = as_client("bad");
+    assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+}
+
+#[test]
+fn bad_crl_fails_the_snapshot() {
+    let snap = ir::Snapshot {
+        revision: 1,
+        listeners: vec![Listener {
+            address: free_addr().to_string(),
+            tls: Some(ListenerTls {
+                default_certificate: Some(0),
+                client_auth: Some(ClientAuth {
+                    mode: client_auth::Mode::Require as i32,
+                    ca: CLIENT_CA.into(),
+                    crl: "not a crl".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        certificates: vec![certificate()],
+        ..Default::default()
+    };
+    let rt = Runtime::build(&snap).unwrap();
+    let server = Server::new(Runtime::empty(), 1);
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut listeners = Listeners::new(vec![workers.handle().clone()], false);
+    assert!(listeners.apply(&server, rt).is_err());
+
+    // A ticket key of the wrong size is refused when the snapshot is built.
+    let mut snap = snap;
+    let t = snap.listeners[0].tls.as_mut().unwrap();
+    t.client_auth = None;
+    t.session_ticket_keys = vec![vec![0; 32]];
+    let err = Runtime::build(&snap).unwrap_err().to_string();
+    assert!(err.contains("48 or 80"), "{err}");
+}
+
+/// Connects with TLS 1.2 and returns the session and whether it was a
+/// resumption.
+fn session_of(addr: SocketAddr, resume: Option<&SslSession>) -> (SslSession, bool) {
+    let mut b = connector();
+    b.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+    b.set_session_cache_mode(SslSessionCacheMode::CLIENT);
+    let c = b.build();
+    let mut ssl = ssl_for(&c, Some("example.com"));
+    if let Some(s) = resume {
+        // A copy each time: a failed resumption spoils the session it used.
+        let s = SslSession::from_der(&s.to_der().unwrap()).unwrap();
+        proxelo_ossl::set_session(&mut ssl, &s).unwrap();
+    }
+    let tcp = TcpStream::connect(addr).unwrap();
+    let mut s = ssl.connect(tcp).unwrap();
+    write!(
+        s,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    let reused = s.ssl().session_reused();
+    // A copy: the connection ends without close_notify, which marks its own
+    // session not resumable.
+    let der = s.ssl().session().unwrap().to_der().unwrap();
+    (SslSession::from_der(&der).unwrap(), reused)
+}
+
+#[test]
+fn ticket_keys_are_shared_across_listeners() {
+    // Two listeners with the same ticket key resume each other's sessions,
+    // as nginx workers sharing an ssl_session_ticket_key file do.
+    let key: Vec<u8> = (0..80u8).collect();
+    let tls = ListenerTls {
+        default_certificate: Some(0),
+        session_ticket_keys: vec![key.clone()],
+        ..Default::default()
+    };
+    let a = tls_listener(tls.clone(), vec![]);
+    let b = tls_listener(tls, vec![]);
+    let (s, reused) = session_of(a, None);
+    assert!(!reused);
+    assert!(
+        session_of(b, Some(&s)).1,
+        "the shared key decrypts the ticket"
+    );
+
+    // A listener with another key cannot.
+    let other = tls_listener(
+        ListenerTls {
+            default_certificate: Some(0),
+            session_ticket_keys: vec![vec![7; 48]],
+            ..Default::default()
+        },
+        vec![],
+    );
+    assert!(!session_of(other, Some(&s)).1);
+
+    // An old key after the current one still decrypts.
+    let rotated = tls_listener(
+        ListenerTls {
+            default_certificate: Some(0),
+            session_ticket_keys: vec![vec![9; 80], key],
+            ..Default::default()
+        },
+        vec![],
+    );
+    assert!(session_of(rotated, Some(&s)).1);
+}
+
+#[test]
+fn session_timeout_ends_resumption() {
+    let addr = tls_listener(
+        ListenerTls {
+            default_certificate: Some(0),
+            session_timeout_s: 1,
+            no_session_tickets: true,
+            session_cache_size: 100,
+            min_version: listener_tls::Version::Tls12 as i32,
+            ..Default::default()
+        },
+        vec![],
+    );
+    let (s, _) = session_of(addr, None);
+    assert!(session_of(addr, Some(&s)).1);
+    thread::sleep(std::time::Duration::from_millis(2100));
+    assert!(!session_of(addr, Some(&s)).1, "expired");
+}
+
+/// A TLS 1.2 upstream that answers with whether the connection resumed a
+/// session; counts handshakes.
+fn tls_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let mut a = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+    a.set_certificate(&X509::from_pem(CERT.as_bytes()).unwrap())
+        .unwrap();
+    a.set_private_key(&PKey::private_key_from_pem(KEY.as_bytes()).unwrap())
+        .unwrap();
+    a.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+    a.set_session_id_context(b"up").unwrap();
+    a.set_session_cache_mode(SslSessionCacheMode::SERVER);
+    let a = a.build();
+    let full = Arc::new(AtomicUsize::new(0));
+    let count = full.clone();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = a.accept(s.unwrap()) else {
+                continue;
+            };
+            if !s.ssl().session_reused() {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b);
+            let body = if s.ssl().session_reused() {
+                "reused"
+            } else {
+                "full"
+            };
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.shutdown();
+            drop::<SslStream<_>>(s);
+        }
+    });
+    (addr, full)
+}
+
+fn proxy_to(up: SocketAddr, reuse: bool) -> SocketAddr {
+    let addr = free_addr();
+    start(&ir::Snapshot {
+        revision: 1,
+        listeners: vec![Listener {
+            address: addr.to_string(),
+            ..Default::default()
+        }],
+        sites: vec![Site {
+            listeners: vec![0],
+            routes: vec![Route {
+                path: Some(PathMatch {
+                    kind: path_match::Kind::Prefix as i32,
+                    value: "/".into(),
+                }),
+                action: Some(Action {
+                    kind: Some(action::Kind::Proxy(ProxyAction {
+                        upstream: 0,
+                        ..Default::default()
+                    })),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        upstreams: vec![Upstream {
+            targets: vec![Target {
+                address: up.to_string(),
+                weight: 1,
+                ..Default::default()
+            }],
+            tls: Some(UpstreamTls {
+                no_session_reuse: !reuse,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    addr
+}
+
+fn plain_get(addr: SocketAddr) -> String {
+    let mut s = TcpStream::connect(addr).unwrap();
+    write!(s, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out.rsplit("\r\n\r\n").next().unwrap_or("").to_string()
+}
+
+#[test]
+fn upstream_session_reuse() {
+    let (up, full) = tls_upstream();
+    let addr = proxy_to(up, true);
+    assert_eq!(plain_get(addr), "full");
+    assert_eq!(plain_get(addr), "reused");
+    assert_eq!(plain_get(addr), "reused");
+    assert_eq!(full.load(Ordering::SeqCst), 1);
+
+    let (up, full) = tls_upstream();
+    let addr = proxy_to(up, false);
+    assert_eq!(plain_get(addr), "full");
+    assert_eq!(plain_get(addr), "full");
+    assert_eq!(full.load(Ordering::SeqCst), 2);
+}

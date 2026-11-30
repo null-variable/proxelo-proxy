@@ -83,6 +83,10 @@ pub(crate) struct State {
     /// TLS to the targets: the connector, the name for SNI and verification,
     /// and whether SNI is sent.
     tls: Option<(openssl::ssl::SslConnector, Box<str>, bool)>,
+    /// Each target's last TLS session, resumed by the next connection
+    /// (proxy_ssl_session_reuse); empty when reuse is off. Sessions belong
+    /// to this upstream's connector, so they go with the snapshot.
+    sessions: Box<[crate::tls::SessionSlot]>,
 }
 
 /// State from the previous snapshot, so warm connections and health survive
@@ -256,6 +260,10 @@ impl State {
                 Some((c, name, t.sni))
             }
         };
+        let sessions = match &up.tls {
+            Some(t) if t.session_reuse => up.targets.iter().map(|_| Arc::default()).collect(),
+            _ => Box::default(),
+        };
         let pools = up
             .targets
             .iter()
@@ -319,6 +327,7 @@ impl State {
         let single = up.targets.len() == 1;
         Ok(Self {
             id: up.id.clone(),
+            sessions,
             pools,
             peers,
             total: up
@@ -939,7 +948,17 @@ impl State {
             } else {
                 name.to_string()
             };
-            let ssl = cfg.into_ssl(&name).map_err(|_| ConnectError::Failed)?;
+            let mut ssl = cfg.into_ssl(&name).map_err(|_| ConnectError::Failed)?;
+            if let Some(slot) = self.sessions.get(i) {
+                let last = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(session) =
+                    last.and_then(|d| openssl::ssl::SslSession::from_der(&d).ok())
+                {
+                    proxelo_ossl::set_session(&mut ssl, &session)
+                        .map_err(|_| ConnectError::Failed)?;
+                }
+                ssl.set_ex_data(*crate::tls::SESSION_SLOT, Arc::clone(slot));
+            }
             let mut tls =
                 tokio_openssl::SslStream::new(ssl, s).map_err(|_| ConnectError::Failed)?;
             std::pin::Pin::new(&mut tls)

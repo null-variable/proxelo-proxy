@@ -64,6 +64,7 @@ fn start(upstream: SocketAddr) -> SocketAddr {
             id: "cert".into(),
             chain_pem: include_str!("data/example.com.crt").into(),
             key_pem: include_str!("data/example.com.key").into(),
+            ..Default::default()
         }],
         sites: vec![Site {
             listeners: vec![0],

@@ -224,6 +224,16 @@ impl Conn {
     /// Serves requests until the connection ends. `active` gives the newest
     /// snapshot, read once per request.
     pub async fn serve(mut self, active: impl Fn() -> std::sync::Arc<Active>) {
+        self.requests(active).await;
+        // nginx sends close_notify on a normal close. Without it OpenSSL
+        // drops the session from the cache, so the client cannot resume.
+        if let Stream::Tls(tls) = &mut self.client {
+            use tokio::io::AsyncWriteExt;
+            let _ = tokio::time::timeout(Duration::from_secs(1), tls.shutdown()).await;
+        }
+    }
+
+    async fn requests(&mut self, active: impl Fn() -> std::sync::Arc<Active>) {
         loop {
             // The listener's head limits of the newest snapshot, for the
             // head about to be read.

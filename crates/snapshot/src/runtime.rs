@@ -54,6 +54,8 @@ pub struct Certificate {
     /// Leaf first.
     pub chain: Box<[X509]>,
     pub key: PKey<Private>,
+    /// DER OCSP response to staple; empty: none.
+    pub ocsp: Box<[u8]>,
 }
 
 impl Certificate {
@@ -72,6 +74,7 @@ impl Certificate {
             id: id.into(),
             chain: chain.into(),
             key,
+            ocsp: Box::default(),
         })
     }
 }
@@ -103,6 +106,10 @@ pub struct ListenerTls {
     pub dh_params: Box<str>,
     pub client_auth: Option<ClientAuth>,
     pub default_certificate: Option<u32>,
+    /// ssl_session_timeout.
+    pub session_timeout: Duration,
+    /// 48 or 80 bytes each; the first encrypts. Empty: OpenSSL's key.
+    pub ticket_keys: Box<[Box<[u8]>]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +126,8 @@ pub struct ClientAuth {
     /// PEM CA certificates.
     pub ca: Box<str>,
     pub depth: u32,
+    /// PEM CRLs; empty: none.
+    pub crl: Box<str>,
 }
 
 /// proxy_ssl_* settings of an upstream.
@@ -136,6 +145,10 @@ pub struct UpstreamTls {
     pub max_version: u16,
     pub ciphers: Box<str>,
     pub ciphersuites: Box<str>,
+    /// PEM CRLs; empty: none.
+    pub crl: Box<str>,
+    /// Resume each target's last session (proxy_ssl_session_reuse).
+    pub session_reuse: bool,
 }
 
 fn tls_version(v: listener_tls::Version, default: u16) -> u16 {
@@ -164,6 +177,8 @@ fn upstream_tls(t: &ir::UpstreamTls) -> UpstreamTls {
             t.ciphers.as_str().into()
         },
         ciphersuites: t.ciphersuites.as_str().into(),
+        crl: t.crl.as_str().into(),
+        session_reuse: !t.no_session_reuse,
     }
 }
 
@@ -420,6 +435,8 @@ pub struct Site {
     /// The first hostname, for server_name_in_redirect; nginx uses the
     /// first server_name. Empty for a site with none or a wildcard first.
     pub server_name: Box<[u8]>,
+    /// ssl_reject_handshake: TLS handshakes for this site fail.
+    pub reject_handshake: bool,
 }
 
 #[derive(Debug)]
@@ -1029,8 +1046,21 @@ fn resolve(addr: &str) -> Result<Box<[SocketAddr]>, String> {
     Ok(addrs.into())
 }
 
-fn listener_tls(t: &ir::ListenerTls) -> ListenerTls {
-    ListenerTls {
+/// Checks nginx's ticket key sizes: 48 bytes for AES-128, 80 for AES-256.
+fn ticket_keys(keys: &[Vec<u8>]) -> Result<Box<[Box<[u8]>]>, String> {
+    keys.iter()
+        .enumerate()
+        .map(|(i, k)| match k.len() {
+            48 | 80 => Ok(k.as_slice().into()),
+            n => Err(format!(
+                "session_ticket_keys[{i}]: {n} bytes, want 48 or 80"
+            )),
+        })
+        .collect()
+}
+
+fn listener_tls(t: &ir::ListenerTls) -> Result<ListenerTls, String> {
+    Ok(ListenerTls {
         min_version: tls_version(t.min_version(), 0x0303),
         max_version: tls_version(t.max_version(), 0x0304),
         ciphers: if t.ciphers.is_empty() {
@@ -1056,10 +1086,17 @@ fn listener_tls(t: &ir::ListenerTls) -> ListenerTls {
                 mode,
                 ca: c.ca.as_str().into(),
                 depth: c.depth.max(1),
+                crl: c.crl.as_str().into(),
             })
         }),
         default_certificate: t.default_certificate,
-    }
+        session_timeout: Duration::from_secs(if t.session_timeout_s == 0 {
+            300
+        } else {
+            u64::from(t.session_timeout_s)
+        }),
+        ticket_keys: ticket_keys(&t.session_ticket_keys)?,
+    })
 }
 
 /// An L4 proxy (nginx stream server).
@@ -1161,7 +1198,12 @@ fn stream(s: &ir::Stream, at: &str) -> Result<Stream, BuildError> {
                 crate::Cidr::parse(c).map_err(|e| err(format!("{at}.real_ip_from[{i}]"), e))
             })
             .collect::<Result<_, _>>()?,
-        tls: s.tls.as_ref().map(listener_tls),
+        tls: s
+            .tls
+            .as_ref()
+            .map(listener_tls)
+            .transpose()
+            .map_err(|e| err(format!("{at}.tls"), e))?,
         ssl_preread: s.ssl_preread,
         routes,
         rules: access::rules(&s.rules).map_err(|(f, e)| err(format!("{at}.{f}"), e))?,
@@ -1199,7 +1241,15 @@ impl Runtime {
         for (i, l) in snap.listeners.iter().enumerate() {
             let addrs = resolve(&l.address)
                 .map_err(|error| BuildError::ListenerAddress { listener: i, error })?;
-            let tls = l.tls.as_ref().map(listener_tls);
+            let tls = l
+                .tls
+                .as_ref()
+                .map(listener_tls)
+                .transpose()
+                .map_err(|error| BuildError::Field {
+                    field: format!("listeners[{i}].tls"),
+                    error,
+                })?;
             listeners.push(Listener {
                 id: l.id.as_str().into(),
                 addrs,
@@ -1287,6 +1337,7 @@ impl Runtime {
                     .map(|h| h.value.as_bytes().into())
                     .unwrap_or_default(),
                 routes: b.routes.into(),
+                reject_handshake: site.reject_handshake,
             });
         }
 
@@ -1390,12 +1441,22 @@ impl Runtime {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                Certificate::parse(&c.id, c.chain_pem.as_bytes(), c.key_pem.as_bytes()).map_err(
-                    |error| BuildError::Field {
-                        field: format!("certificates[{i}]"),
-                        error,
-                    },
-                )
+                let mut cert =
+                    Certificate::parse(&c.id, c.chain_pem.as_bytes(), c.key_pem.as_bytes())
+                        .map_err(|error| BuildError::Field {
+                            field: format!("certificates[{i}]"),
+                            error,
+                        })?;
+                if !c.ocsp_response.is_empty() {
+                    openssl::ocsp::OcspResponse::from_der(&c.ocsp_response).map_err(|e| {
+                        BuildError::Field {
+                            field: format!("certificates[{i}].ocsp_response"),
+                            error: e.to_string(),
+                        }
+                    })?;
+                    cert.ocsp = c.ocsp_response.as_slice().into();
+                }
+                Ok(cert)
             })
             .collect::<Result<_, _>>()?;
         let access_logs = snap

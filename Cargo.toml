@@ -10,7 +10,7 @@ repository = "https://github.com/null-variable/proxelo-proxy"
 publish = false
 
 [workspace.dependencies]
-proxelo-api = { git = "https://github.com/null-variable/proxelo-api", tag = "v0.30.0" }
+proxelo-api = { git = "https://github.com/null-variable/proxelo-api", tag = "v0.31.0" }
 prost = "0.14"
 arc-swap = "1.9"
 cel = { version = "0.16", default-features = false }
@@ -23,6 +23,9 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 http = "1"
 openssl = "0.10"
+openssl-sys = "0.9"
+foreign-types = "0.3"
+libc = "0.2"
 base64 = "0.22"
 serde_json = "1"
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "parallel-compilation", "cache", "std"] }
@@ -40,6 +43,7 @@ tonic = { version = "0.14", default-features = false, features = ["channel", "co
 tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "signal", "macros"] }
 proxelo-http1 = { path = "crates/http1" }
+proxelo-ossl = { path = "crates/ossl" }
 proxelo-server = { path = "crates/server" }
 proxelo-snapshot = { path = "crates/snapshot" }
 proxelo-sync = { path = "crates/sync" }

@@ -23,6 +23,7 @@ wasmtime.workspace = true
 tokio-openssl.workspace = true
 proxelo-api.workspace = true
 proxelo-http1.workspace = true
+proxelo-ossl.workspace = true
 proxelo-snapshot.workspace = true
 socket2.workspace = true
 rustix.workspace = true
@@ -36,6 +37,7 @@ brotli = { version = "9", default-features = false, features = ["std"] }
 zstd = { version = "0.14", default-features = false }
 
 [dev-dependencies]
+proxelo-ossl.workspace = true
 base64.workspace = true
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 http.workspace = true
