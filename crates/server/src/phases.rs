@@ -280,13 +280,22 @@ impl<'s> Phases<'s> {
                 if !matches!(x.req.method, Method::Get | Method::Head) {
                     // POST to a directory: nginx index takes it; with no
                     // index file every handler declines and the answer is
-                    // 403. Other methods get static's 405.
+                    // 403. POST to a file is 405 only when it exists, as
+                    // nginx's static handler opens it first; other methods
+                    // are 405 at once.
                     if x.req.method == Method::Post && x.path.ends_with(b"/") {
                         if let Static::Index = resolve_static(x, root, index) {
                             x.uri_changed = true;
                             return Err(Next::Server);
                         }
                         return Err(Next::Error(403));
+                    }
+                    if x.req.method == Method::Post && try_files.is_none() {
+                        match resolve_static(x, root, index) {
+                            Static::Status(s) => return Err(Next::Error(s)),
+                            Static::Directory => return Ok(Outcome::Directory),
+                            _ => {}
+                        }
                     }
                     return Err(Next::Error(405));
                 }

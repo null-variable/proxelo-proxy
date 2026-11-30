@@ -374,6 +374,20 @@ fn static_files() {
         status(&get(addr, &format!("DELETE / HTTP/1.1\r\n{host}\r\n")).0),
         405
     );
+    // POST is 405 only for a file that exists: nginx's static handler
+    // opens the file first.
+    let post = |path: &str| {
+        status(
+            &get(
+                addr,
+                &format!("POST {path} HTTP/1.1\r\n{host}Content-Length: 1\r\n\r\nx"),
+            )
+            .0,
+        )
+    };
+    assert_eq!(post("/index.html"), 405);
+    assert_eq!(post("/nope"), 404);
+    assert_eq!(post("/docs"), 301);
 
     let (h, b) = get(
         addr,
