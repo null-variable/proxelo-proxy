@@ -637,6 +637,9 @@ pub struct RewriteIf {
     pub cond: RewriteCond,
     pub negate: bool,
     pub then: Box<[Rewrite]>,
+    /// Index into `Site::routes` of the if block's settings, which take
+    /// over when the condition holds.
+    pub route: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -2009,6 +2012,7 @@ impl SiteBuilder<'_> {
                     cond,
                     negate: c.negate,
                     then: self.rewrites(&c.then, &format!("{at}.then"))?,
+                    route: c.route.map(|n| self.named_base + n),
                 })
             }
         })

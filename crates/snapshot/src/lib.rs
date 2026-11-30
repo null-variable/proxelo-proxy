@@ -191,12 +191,31 @@ impl SiteCheck {
             Some(action::Kind::Grpc(g)) => self.upstream(g.proxy.as_ref(), at, "grpc")?,
         }
         check_rewrites(&route.rewrites, &format!("{at}.rewrites"))?;
+        self.if_routes(&route.rewrites, &format!("{at}.rewrites"))?;
         self.error_pages(&route.error_pages, &format!("{at}.error_pages"))?;
         if route.access_log.is_some_and(|l| l as usize >= self.logs) {
             return Err((format!("{at}.access_log"), "no such access log"));
         }
         if matched {
             self.routes(&route.children, &format!("{at}.children"), true)?;
+        }
+        Ok(())
+    }
+
+    /// The if blocks' settings (`RewriteIf.route`) name named routes.
+    fn if_routes(
+        &self,
+        rs: &[proxelo_api::snapshot::v1::Rewrite],
+        at: &str,
+    ) -> Result<(), Invalid> {
+        use proxelo_api::snapshot::v1::rewrite::Step;
+        for (i, r) in rs.iter().enumerate() {
+            if let Some(Step::If(c)) = &r.step {
+                if c.route.is_some_and(|n| n as usize >= self.named) {
+                    return Err((format!("{at}[{i}].if.route"), "no such named route"));
+                }
+                self.if_routes(&c.then, &format!("{at}[{i}].if.then"))?;
+            }
         }
         Ok(())
     }

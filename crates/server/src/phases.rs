@@ -212,7 +212,9 @@ impl<'s> Phases<'s> {
         }
     }
 
-    fn route(&mut self, x: &mut Exchange, r: u32, named: bool) -> Step {
+    /// Makes route `r`'s settings the request's: its error pages, response
+    /// filters and document root.
+    fn enter(&mut self, x: &mut Exchange, r: u32) {
         let route = &self.site.routes[r as usize];
         self.route = Some(r);
         self.pages = &route.error_pages;
@@ -223,6 +225,11 @@ impl<'s> Phases<'s> {
         }
         x.compression = route.compression;
         x.filters.clone_from(&route.filters);
+    }
+
+    fn route(&mut self, x: &mut Exchange, r: u32, named: bool) -> Step {
+        let route = &self.site.routes[r as usize];
+        self.enter(x, r);
         self.note(|| {
             let kind = if named { "named route" } else { "route" };
             format!("{kind} {}", route.id)
@@ -233,7 +240,11 @@ impl<'s> Phases<'s> {
             self.note(|| "internal route".into());
             return Err(Next::Error(404));
         }
-        match self.rewrite(x, &route.rewrites) {
+        let rw = self.rewrite(x, &route.rewrites);
+        // An if block that held may have switched to its own settings.
+        let r = self.route.expect("entered");
+        let route = &self.site.routes[r as usize];
+        match rw {
             // A named route is never searched for, so `last` cannot leave it.
             Ok(Rw::Last | Rw::Changed) if !named => {
                 if self.too_many_changes() {
@@ -442,6 +453,11 @@ impl<'s> Phases<'s> {
                 Rewrite::If(c) => {
                     let holds = self.cond(x, &c.cond)? != c.negate;
                     self.note(|| format!("if: {holds}"));
+                    if holds && let Some(r) = c.route {
+                        // nginx swaps in the if block's location settings.
+                        self.enter(x, r);
+                        self.note(|| format!("if settings {}", self.site.routes[r as usize].id));
+                    }
                     if holds {
                         match self.steps(x, &c.then, changed)? {
                             Rw::Continue => {}

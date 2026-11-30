@@ -1625,6 +1625,71 @@ fn error_page_recursion_and_conditionals() {
 }
 
 #[test]
+fn if_block_settings() {
+    use ir::rewrite::Step;
+    use ir::rewrite_if::Op;
+    use path_match::Kind::Prefix;
+    let root = www();
+    let up = echo("up");
+    // location / { root www; if ($arg_p) { add_header X-If yes; proxy_pass
+    // up; } }: when the if holds its settings answer, with its header.
+    let mut r = route(Prefix, "/", static_root(&root));
+    r.rewrites = vec![ir::Rewrite {
+        step: Some(Step::If(ir::RewriteIf {
+            op: Op::Unspecified.into(),
+            value: "$arg_p".into(),
+            route: Some(0),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }];
+    r.response_headers = Some(ir::HeaderOps {
+        set: vec![ir::HeaderValue {
+            name: "X-Loc".into(),
+            value: "outer".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut inner = route(Prefix, "/", proxy(0));
+    inner.id = "rt_if".into();
+    inner.response_headers = Some(ir::HeaderOps {
+        set: vec![ir::HeaderValue {
+            name: "X-If".into(),
+            value: "yes".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut snap = snapshot(vec![r], vec![upstream(&[up.addr], 0)]);
+    snap.sites[0].named_routes = vec![inner];
+    let (_, addr) = start(&snap);
+    let host = "Host: example.com\r\n";
+
+    let (h, b) = get(addr, &format!("GET /index.html HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 200, "{h}");
+    assert!(h.contains("X-Loc: outer\r\n") && !h.contains("X-If"), "{h}");
+    assert!(!String::from_utf8_lossy(&b).starts_with("up "), "{h}");
+
+    let (h, b) = get(addr, &format!("GET /index.html?p=1 HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 200, "{h}");
+    assert!(h.contains("X-If: yes\r\n") && !h.contains("X-Loc"), "{h}");
+    let b = String::from_utf8_lossy(&b);
+    assert!(b.starts_with("up GET /index.html?p=1 "), "{b}");
+
+    // "0" is false.
+    let (h, _) = get(addr, &format!("GET /index.html?p=0 HTTP/1.1\r\n{host}\r\n"));
+    assert!(h.contains("X-Loc: outer\r\n"), "{h}");
+
+    // An if route that is not a named route is refused.
+    let mut bad = snap.clone();
+    if let Some(Step::If(c)) = &mut bad.sites[0].routes[0].rewrites[0].step {
+        c.route = Some(1);
+    }
+    assert!(proxelo_snapshot::validate(&bad).is_err());
+}
+
+#[test]
 fn rewrite_if_set_break_return() {
     use ir::rewrite::Step;
     use ir::rewrite_if::Op;
@@ -1646,6 +1711,7 @@ fn rewrite_if_set_break_return() {
                 negate,
                 caseless,
                 then,
+                ..Default::default()
             })),
             ..Default::default()
         };
