@@ -24,10 +24,15 @@ pub(crate) enum Escape {
     Default,
     /// JSON string escapes.
     Json,
+    /// As they are (escape=none).
+    None,
 }
 
 /// Escapes `buf[start..]` in place.
 pub(crate) fn escape(buf: &mut Vec<u8>, start: usize, mode: Escape) {
+    if mode == Escape::None {
+        return;
+    }
     let json = mode == Escape::Json;
     let needs = buf[start..]
         .iter()

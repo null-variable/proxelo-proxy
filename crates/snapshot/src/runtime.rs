@@ -85,6 +85,11 @@ pub struct AccessLog {
     pub path: Box<str>,
     pub format: Template,
     pub escape_json: bool,
+    /// Values as they are (log_format escape=none).
+    pub escape_none: bool,
+    /// A request this expands to "" or "0" for is not logged (access_log
+    /// if=).
+    pub condition: Option<Template>,
 }
 
 /// TLS settings of a listener.
@@ -1487,6 +1492,17 @@ impl Runtime {
                         }
                     })?,
                     escape_json: l.escape_json,
+                    escape_none: l.escape_none && !l.escape_json,
+                    condition: if l.condition.is_empty() {
+                        None
+                    } else {
+                        Some(Template::parse_in(&l.condition, &names).map_err(|error| {
+                            BuildError::Field {
+                                field: format!("{at}.condition"),
+                                error,
+                            }
+                        })?)
+                    },
                 })
             })
             .collect::<Result<_, _>>()?;

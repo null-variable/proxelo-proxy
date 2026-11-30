@@ -97,6 +97,12 @@ pub(crate) fn write(logs: &Logs, cfg: &[AccessLog], index: u32, x: &mut Exchange
     let Some(log) = cfg.get(index as usize) else {
         return;
     };
+    if let Some(c) = &log.condition {
+        crate::vars::expand(x, c);
+        if x.tmpl.is_empty() || x.tmpl == b"0" {
+            return;
+        }
+    }
     let mut bytes = RECYCLE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -107,11 +113,11 @@ pub(crate) fn write(logs: &Logs, cfg: &[AccessLog], index: u32, x: &mut Exchange
         x,
         &log.format,
         &mut bytes,
-        Some(if log.escape_json {
-            Escape::Json
-        } else {
-            Escape::Default
-        }),
+        match () {
+            _ if log.escape_json => Some(Escape::Json),
+            _ if log.escape_none => Some(Escape::None),
+            _ => Some(Escape::Default),
+        },
     );
     bytes.push(b'\n');
     match WRITER.try_send(Line {
@@ -135,5 +141,8 @@ mod tests {
         let mut b = b"a\"b\\\n\xc3\xa9".to_vec();
         escape(&mut b, 0, Escape::Json);
         assert_eq!(b, b"a\\\"b\\\\\\n\xc3\xa9");
+        let mut b = b"a\"b\x01".to_vec();
+        escape(&mut b, 0, Escape::None);
+        assert_eq!(b, b"a\"b\x01");
     }
 }

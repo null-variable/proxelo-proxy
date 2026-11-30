@@ -2421,3 +2421,68 @@ fn alias_limit_except_satisfy() {
         started.elapsed()
     );
 }
+
+#[test]
+fn access_log_condition_and_escape() {
+    let dir = std::env::temp_dir().join(format!("pxlog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    let text = |s: &str| {
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: s.into(),
+        })
+    };
+    let with_log = |p: &str, log: u32| Route {
+        access_log: Some(log),
+        ..route(path_match::Kind::Prefix, p, text("ok"))
+    };
+    let mut snap = snapshot(vec![with_log("/if/", 0), with_log("/raw/", 1)], vec![]);
+    snap.access_logs = vec![
+        ir::AccessLog {
+            path: path("if.log"),
+            format: "$uri $arg_v".into(),
+            condition: "$arg_log".into(),
+            ..Default::default()
+        },
+        ir::AccessLog {
+            path: path("raw.log"),
+            format: "$arg_v|$arg_none".into(),
+            escape_none: true,
+            ..Default::default()
+        },
+    ];
+    let (_server, addr) = start(&snap);
+    for t in [
+        "/if/a?log=1&v=x",
+        "/if/b?log=0",
+        "/if/c",
+        "/if/d?log=yes",
+        "/raw/a?v=\"q\"",
+    ] {
+        let (head, _) = get(
+            addr,
+            &format!("GET {t} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
+        );
+        assert_eq!(status(&head), 200, "{t}: {head}");
+    }
+    // The writer thread appends asynchronously.
+    let read = |n: &str| {
+        for _ in 0..50 {
+            if let Ok(s) = std::fs::read_to_string(dir.join(n))
+                && s.lines().count() >= 1
+                && (n != "if.log" || s.lines().count() >= 2)
+            {
+                return s;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("{n} not written");
+    };
+    // if=: "" and "0" are not logged.
+    assert_eq!(read("if.log"), "/if/a x\n/if/d -\n");
+    // escape=none: the value as it is; an empty one is still "-".
+    assert_eq!(read("raw.log"), "\"q\"|-\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -174,18 +174,48 @@ impl Conn {
             let req = self
                 .grpc_request(&ups.host, pool, route)
                 .map_err(|()| 500u16)?;
+            // The body was read in full, so the request can go again; once it
+            // went out only when the method allows (grpc_next_upstream
+            // non_idempotent).
+            let replayable = p.next.non_idempotent || crate::proxy::idempotent(self.x.req.method);
+            let last = !replayable
+                || !ups.has_next(choice.tried)
+                || (p.tries != 0 && tries >= p.tries)
+                || crate::upstream::next_expired(p.next_timeout, first);
             let resp = match self.grpc_exchange(send, req, p).await {
                 Ok(r) => r,
                 Err(st) => {
-                    // The request went out: it is not replayed.
                     ups.failed(i);
                     active.metrics.upstream_failure(p.upstream, i);
-                    return Err(st);
+                    status = st;
+                    let allowed = if st == 504 {
+                        p.next.timeout
+                    } else {
+                        p.next.error
+                    };
+                    if last || !allowed {
+                        return Err(st);
+                    }
+                    continue;
                 }
             };
-            ups.succeeded(i);
+            let st = resp.status().as_u16();
+            if p.next.on_status(st) {
+                if !matches!(st, 403 | 404) {
+                    ups.failed(i);
+                }
+                if !last {
+                    active
+                        .metrics
+                        .upstream_response(p.upstream, i, st, started.elapsed());
+                    self.x.sent.upstream_status = st;
+                    status = 502;
+                    continue;
+                }
+            } else {
+                ups.succeeded(i);
+            }
             let (parts, body) = resp.into_parts();
-            let st = parts.status.as_u16();
             self.x.sent.upstream_status = st;
             self.x.sent.upstream_header = Some(started.elapsed().as_secs_f64());
             self.sticky_cookie(active, p.upstream, i);
