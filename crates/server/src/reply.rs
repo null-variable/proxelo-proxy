@@ -134,8 +134,9 @@ pub(crate) fn page(
     const MID: &[u8] = b"</title></head>\r\n<body>\r\n<center><h1>";
     const POST: &[u8] = b"</h1></center>\r\n<hr><center>";
     const END: &[u8] = b"</center>\r\n</body>\r\n</html>\r\n";
-    // nginx's page titles follow the status line except for 401.
+    // nginx's page titles follow the status line except for 302 and 401.
     let reason = match status {
+        302 => &b"Found"[..],
         401 => b"Authorization Required",
         _ => reason(status).as_bytes(),
     };
@@ -316,7 +317,13 @@ mod tests {
     #[test]
     fn page_length_matches_body() {
         let x = exchange(None);
-        for status in [301, 400, 404, 502] {
+        for (status, title) in [
+            (301, "Moved Permanently"),
+            (302, "Found"),
+            (400, "Bad Request"),
+            (404, "Not Found"),
+            (502, "Bad Gateway"),
+        ] {
             let mut out = Vec::new();
             page(&mut out, &x, status, true, false, b"");
             let text = String::from_utf8(out).unwrap();
@@ -325,7 +332,12 @@ mod tests {
                 head.contains(&format!("Content-Length: {}", body.len())),
                 "{head}"
             );
-            assert!(body.contains(&format!("<title>{status} {}</title>", reason(status))));
+            // The status line keeps reason() ("302 Moved Temporarily");
+            // nginx's 302 page says Found.
+            assert!(
+                body.contains(&format!("<title>{status} {title}</title>")),
+                "{body}"
+            );
             assert!(body.contains(&format!(
                 "<center>proxelo/{}</center>",
                 env!("CARGO_PKG_VERSION")

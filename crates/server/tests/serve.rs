@@ -1551,11 +1551,13 @@ fn expires() {
     // sends nothing, and the response's own headers stay.
     let (h, _) = get(addr, &format!("GET /var?e=max HTTP/1.1\r\n{host}\r\n"));
     assert!(h.contains("Cache-Control: max-age=315360000\r\n"), "{h}");
-    let (h, _) = get(addr, &format!("GET /var?e=soon HTTP/1.1\r\n{host}\r\n"));
+    let (h, b) = get(addr, &format!("GET /var?e=soon HTTP/1.1\r\n{host}\r\n"));
     assert!(
         !h.contains("Expires") && !h.contains("Cache-Control"),
         "{h}"
     );
+    // Expanding the value leaves the return's text alone.
+    assert_eq!(b, b"v", "{h}");
 }
 
 #[test]

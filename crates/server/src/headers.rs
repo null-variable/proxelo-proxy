@@ -11,7 +11,7 @@ use proxelo_snapshot::{Expires, ExpiresTime, HeaderOps, HeaderValue};
 
 use crate::exchange::Exchange;
 use crate::reply;
-use crate::vars::expand;
+use crate::vars::expand_into;
 
 /// Statuses nginx's add_header applies to without `always`.
 fn add_header_status(status: u16) -> bool {
@@ -21,15 +21,23 @@ fn add_header_status(status: u16) -> bool {
     )
 }
 
+/// Expands `t` without touching `x.tmpl`, which may hold the response
+/// body (a return's text).
+fn value(x: &mut Exchange, t: &proxelo_snapshot::Template) -> Vec<u8> {
+    let mut v = Vec::new();
+    expand_into(x, t, &mut v, None);
+    v
+}
+
 fn push(x: &mut Exchange, out: &mut Vec<u8>, h: &HeaderValue) {
-    expand(x, &h.value);
+    let v = value(x, &h.value);
     // nginx skips a header whose value is empty.
-    if x.tmpl.is_empty() {
+    if v.is_empty() {
         return;
     }
     out.extend_from_slice(&h.name);
     out.extend_from_slice(b": ");
-    reply::push_header_value_lenient(out, &x.tmpl);
+    reply::push_header_value_lenient(out, &v);
     out.extend_from_slice(b"\r\n");
 }
 
@@ -67,9 +75,12 @@ fn expires(x: &mut Exchange, modified: Option<u64>, out: &mut Vec<u8>) -> bool {
     let (time, fixed) = match &http.expires {
         Expires::Off => return false,
         Expires::Set(t) => (*t, true),
-        Expires::Dynamic { modified: m, value } => {
-            expand(x, value);
-            match std::str::from_utf8(&x.tmpl).map(|v| ExpiresTime::parse(v, *m)) {
+        Expires::Dynamic {
+            modified: m,
+            value: t,
+        } => {
+            let v = value(x, t);
+            match std::str::from_utf8(&v).map(|v| ExpiresTime::parse(v, *m)) {
                 Ok(Ok(Some(t))) => (t, false),
                 _ => return false,
             }
