@@ -420,6 +420,10 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
             }
         }
         Var::DocumentRoot => out.extend_from_slice(&x.doc_root),
+        Var::RequestFilename => {
+            out.extend_from_slice(&x.doc_root);
+            out.extend_from_slice(&x.path);
+        }
         Var::ContentLength => match x.request_header(b"content-length") {
             Some(v) => out.extend_from_slice(v),
             None => {

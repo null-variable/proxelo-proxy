@@ -79,8 +79,10 @@ pub enum Var {
     SslClientCert,
     /// `$ssl_client_escaped_cert`: PEM, URL-encoded.
     SslClientEscapedCert,
-    /// `$document_root`: the gateway's document root.
+    /// `$document_root`: the root of the static or gateway route.
     DocumentRoot,
+    /// `$request_filename`: `$document_root$uri`.
+    RequestFilename,
     /// `$content_length`: the Content-Length header, or the length of a
     /// body read in full.
     ContentLength,
@@ -290,6 +292,7 @@ fn var(name: &str) -> Option<Part> {
         "ssl_client_cert" => Var::SslClientCert,
         "ssl_client_escaped_cert" => Var::SslClientEscapedCert,
         "document_root" => Var::DocumentRoot,
+        "request_filename" => Var::RequestFilename,
         "content_length" => Var::ContentLength,
         "content_type" => Var::ContentType,
         "fastcgi_script_name" => Var::FastcgiScriptName,

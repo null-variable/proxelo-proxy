@@ -1543,6 +1543,15 @@ fn rewrite_if_set_break_return() {
             text: "end $who $uri".into(),
         }),
     );
+    // try_files the nginx 0.6 way.
+    let mut files = route(Prefix, "/f/", static_root(&root));
+    files.rewrites = vec![cond(
+        Op::Exists,
+        "$request_filename",
+        "",
+        true,
+        vec![ret(200, "no $request_filename")],
+    )];
     let file = format!("{}/index.html", root.display());
     r.rewrites = vec![
         set("who", "anon"),
@@ -1583,11 +1592,19 @@ fn rewrite_if_set_break_return() {
         ),
         ret(200, "fell through $who $uri"),
     ];
-    let mut snap = snapshot(vec![r], vec![]);
+    let mut snap = snapshot(vec![r, files], vec![]);
     snap.variables = vec!["who".into()];
     let (_, addr) = start(&snap);
     let host = "Host: example.com\r\n";
     let body = |req: &str| get(addr, &format!("{req}\r\n{host}\r\n")).1;
+
+    std::fs::create_dir_all(root.join("f")).unwrap();
+    std::fs::write(root.join("f/here.txt"), "here").unwrap();
+    assert_eq!(body("GET /f/here.txt HTTP/1.1"), b"here");
+    assert_eq!(
+        String::from_utf8(body("GET /f/gone HTTP/1.1")).unwrap(),
+        format!("no {}/f/gone", root.display())
+    );
 
     assert_eq!(body("GET /x HTTP/1.1"), b"fell through anon+file /x");
     assert_eq!(body("GET /x?user=bo HTTP/1.1"), b"fell through bo+file /x");

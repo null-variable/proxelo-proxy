@@ -216,6 +216,10 @@ impl<'s> Phases<'s> {
         let route = &self.site.routes[r as usize];
         self.route = Some(r);
         self.pages = &route.error_pages;
+        if let Action::Static { root, .. } = &route.action {
+            x.doc_root.clear();
+            x.doc_root.extend_from_slice(root);
+        }
         x.compression = route.compression;
         x.filters.clone_from(&route.filters);
         self.note(|| {
