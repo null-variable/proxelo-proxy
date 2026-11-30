@@ -1689,7 +1689,7 @@ fn upstream_buffering_ranges_and_timeouts() {
         move |_: &str, s: &mut TcpStream| {
             let _ = write!(
                 s,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nX-Up: 1\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
         }
@@ -1812,7 +1812,9 @@ fn upstream_buffering_ranges_and_timeouts() {
     let (h, b) = range("/ranges/a", "Range: bytes=2-4\r\n");
     assert_eq!(status(&h), 206, "{h}");
     assert!(
-        h.contains("Content-Range: bytes 2-4/10\r\n") && h.contains("Content-Length: 3\r\n"),
+        h.contains("Content-Range: bytes 2-4/10\r\n")
+            && h.contains("Content-Length: 3\r\n")
+            && !h.contains("Accept-Ranges"),
         "{h}"
     );
     assert_eq!(b, b"234");
@@ -1830,6 +1832,11 @@ fn upstream_buffering_ranges_and_timeouts() {
     let (h, _) = range("/ranges/a", "Range: bytes=20-\r\n");
     assert_eq!(status(&h), 416, "{h}");
     assert!(h.contains("Content-Range: bytes */10\r\n"), "{h}");
+    // nginx's error page keeps the other upstream headers, not the ETag.
+    assert!(
+        h.contains("X-Up: 1\r\n") && !h.contains("ETag") && !h.contains("Accept-Ranges"),
+        "{h}"
+    );
     recv(&seen);
     // Without it the upstream's answer is passed on.
     let (h, b) = range("/plain/a", "Range: bytes=2-4\r\n");

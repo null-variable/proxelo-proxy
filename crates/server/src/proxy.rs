@@ -360,12 +360,14 @@ impl Conn {
         }
     }
 
-    /// 416 for a forced range; the upstream body is left unread.
-    async fn unsatisfiable_upstream(&mut self, len: u64) -> KeepAlive {
+    /// 416 for a forced range with the upstream's `kept` header lines; the
+    /// upstream body is left unread.
+    async fn unsatisfiable_upstream(&mut self, len: u64, kept: &[u8]) -> KeepAlive {
         self.x.req.keep_alive = false;
         let out = &mut self.out;
         out.clear();
         reply::start(out, self.x.http.server_tokens, 416, b"");
+        out.extend_from_slice(kept);
         out.extend_from_slice(b"Content-Range: bytes */");
         proxelo_http1::push_u64(out, len);
         out.extend_from_slice(b"\r\n");
@@ -823,7 +825,41 @@ impl Conn {
                 Mode::Length(n) => n,
                 _ => 0,
             };
-            return (self.unsatisfiable_upstream(len).await, false);
+            // nginx's error page keeps the upstream headers, less the body
+            // and validator ones.
+            let mut kept = Vec::new();
+            for h in self.resp.headers.iter() {
+                let name = h.name.get(&self.ubuf.data);
+                if h.kind.is_hop_by_hop()
+                    || matches!(
+                        h.kind,
+                        HeaderKind::Date
+                            | HeaderKind::Server
+                            | HeaderKind::ContentLength
+                            | HeaderKind::Internal
+                    )
+                    || (!ops.is_empty() && ops.drops(name))
+                    || [
+                        &b"content-type"[..],
+                        b"accept-ranges",
+                        b"last-modified",
+                        b"etag",
+                        b"content-range",
+                    ]
+                    .iter()
+                    .any(|n| name.eq_ignore_ascii_case(n))
+                {
+                    continue;
+                }
+                crate::edits::push_line(
+                    &mut self.x,
+                    edits,
+                    name,
+                    h.value.get(&self.ubuf.data),
+                    &mut kept,
+                );
+            }
+            return (self.unsatisfiable_upstream(len, &kept).await, false);
         }
         let window = window.flatten();
         let etag = plan.etag(coded.is_some());
@@ -939,7 +975,7 @@ impl Conn {
             proxelo_http1::push_u64(out, span.end - span.start);
             out.extend_from_slice(b"\r\nContent-Range: bytes ");
             crate::range::push_span(out, span, len);
-            out.extend_from_slice(b"\r\nAccept-Ranges: bytes\r\n");
+            out.extend_from_slice(b"\r\n");
         } else if self.x.force_ranges
             && status == 200
             && !reframe

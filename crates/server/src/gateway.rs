@@ -529,6 +529,7 @@ impl Conn {
         }
         self.gateway_request(g)?;
         let p = &g.proxy;
+        self.x.ignore_abort = p.ignore_client_abort;
         let ups = &active.upstreams[p.upstream as usize];
         let replayable = p.next.non_idempotent || idempotent(self.x.req.method);
         let mut choice = Choice {
