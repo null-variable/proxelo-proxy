@@ -1431,6 +1431,134 @@ fn core_http_settings() {
 }
 
 #[test]
+fn expires() {
+    use path_match::Kind::{Exact, Prefix};
+    let root = www();
+    let with = |kind, path: &str, action, expires: &str| {
+        let mut r = route(kind, path, action);
+        r.http = Some(ir::Http {
+            expires: expires.into(),
+            ..Default::default()
+        });
+        r
+    };
+    let text = |s: &str| {
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: s.into(),
+        })
+    };
+    // Last-Modified is 2030-01-01; the upstream's own Expires and
+    // Cache-Control are replaced.
+    let up = canned(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nLast-Modified: Tue, 01 Jan 2030 00:00:00 GMT\r\nExpires: x\r\nCache-Control: private\r\nConnection: close\r\n\r\nok",
+    );
+    let routes = vec![
+        with(Prefix, "/", static_root(&root), "1h"),
+        with(Exact, "/epoch", text("e"), "epoch"),
+        with(Exact, "/max", text("m"), "max"),
+        with(Exact, "/past", text("p"), "-1"),
+        with(Exact, "/zero", text("z"), "0"),
+        with(Exact, "/missing", static_root(&root), "1h"),
+        with(Prefix, "/up/", proxy(0), "modified 1d"),
+        with(Exact, "/var", text("v"), "$arg_e"),
+    ];
+    let mut snap = snapshot(routes, vec![upstream(&[up], 0)]);
+    snap.sites[0].routes[5].action = Some(Action {
+        kind: Some(static_root(&root.join("none"))),
+    });
+    let (_, addr) = start(&snap);
+    let host = "Host: example.com\r\n";
+    let header = |h: &str, n: &str| {
+        h.lines()
+            .find_map(|l| l.strip_prefix(&format!("{n}: ")))
+            .map(str::to_owned)
+    };
+    let secs = |v: &str| {
+        jiff::fmt::strtime::parse("%a, %d %b %Y %H:%M:%S GMT", v)
+            .unwrap()
+            .to_datetime()
+            .unwrap()
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+            .as_second()
+    };
+    let now = jiff::Timestamp::now().as_second();
+
+    let (h, _) = get(addr, &format!("GET /index.html HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 200, "{h}");
+    assert_eq!(
+        header(&h, "Cache-Control").as_deref(),
+        Some("max-age=3600"),
+        "{h}"
+    );
+    let at = secs(&header(&h, "Expires").unwrap());
+    assert!((at - now - 3600).abs() <= 2, "{h}");
+
+    let (h, _) = get(addr, &format!("GET /epoch HTTP/1.1\r\n{host}\r\n"));
+    assert!(
+        h.contains("Expires: Thu, 01 Jan 1970 00:00:01 GMT\r\nCache-Control: no-cache\r\n"),
+        "{h}"
+    );
+    let (h, _) = get(addr, &format!("GET /max HTTP/1.1\r\n{host}\r\n"));
+    assert!(
+        h.contains(
+            "Expires: Thu, 31 Dec 2037 23:55:55 GMT\r\nCache-Control: max-age=315360000\r\n"
+        ),
+        "{h}"
+    );
+    let (h, _) = get(addr, &format!("GET /past HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(
+        header(&h, "Cache-Control").as_deref(),
+        Some("no-cache"),
+        "{h}"
+    );
+    assert!(
+        (secs(&header(&h, "Expires").unwrap()) - now + 1).abs() <= 2,
+        "{h}"
+    );
+    let (h, _) = get(addr, &format!("GET /zero HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(
+        header(&h, "Cache-Control").as_deref(),
+        Some("max-age=0"),
+        "{h}"
+    );
+    // Not on a 404.
+    let (h, _) = get(addr, &format!("GET /missing HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 404, "{h}");
+    assert!(
+        !h.contains("Expires") && !h.contains("Cache-Control"),
+        "{h}"
+    );
+
+    // modified 1d: one day after the upstream's Last-Modified, which
+    // replaces its Expires and Cache-Control.
+    let (h, b) = get(addr, &format!("GET /up/a HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!((status(&h), &b[..]), (200, &b"ok"[..]), "{h}");
+    assert_eq!(h.matches("Expires: ").count(), 1, "{h}");
+    assert_eq!(h.matches("Cache-Control: ").count(), 1, "{h}");
+    assert!(
+        h.contains("Expires: Wed, 02 Jan 2030 00:00:00 GMT\r\n"),
+        "{h}"
+    );
+    let age: i64 = header(&h, "Cache-Control").unwrap()["max-age=".len()..]
+        .parse()
+        .unwrap();
+    assert!((age - (1_893_456_000 + 86_400 - now)).abs() <= 2, "{h}");
+
+    // A variable value is parsed per response; one that does not parse
+    // sends nothing, and the response's own headers stay.
+    let (h, _) = get(addr, &format!("GET /var?e=max HTTP/1.1\r\n{host}\r\n"));
+    assert!(h.contains("Cache-Control: max-age=315360000\r\n"), "{h}");
+    let (h, _) = get(addr, &format!("GET /var?e=soon HTTP/1.1\r\n{host}\r\n"));
+    assert!(
+        !h.contains("Expires") && !h.contains("Cache-Control"),
+        "{h}"
+    );
+}
+
+#[test]
 fn error_page_recursion_and_conditionals() {
     use path_match::Kind::Prefix;
     let root = www();

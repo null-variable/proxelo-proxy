@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use proxelo_api::snapshot::v1 as ir;
 
+use crate::template::Template;
+
 /// How a request head is read before a site is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestHead {
@@ -111,6 +113,154 @@ pub struct Http {
     pub types: Box<[TypeEntry]>,
     pub types_only: bool,
     pub recursive_error_pages: bool,
+    pub expires: Expires,
+}
+
+/// nginx expires: Expires and Cache-Control on success and redirect
+/// responses.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Expires {
+    #[default]
+    Off,
+    Set(ExpiresTime),
+    /// A value with variables, parsed for each response; `modified` is the
+    /// "modified" prefix. A value that does not parse sends nothing.
+    Dynamic {
+        modified: bool,
+        value: Template,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpiresTime {
+    /// Expires in 1970, Cache-Control no-cache.
+    Epoch,
+    /// Expires in 2037, Cache-Control ten years.
+    Max,
+    /// Seconds after the response; negative means in the past.
+    Access(i64),
+    /// Seconds after Last-Modified, or after the response without one.
+    Modified(i64),
+    /// The next local time of day this many seconds after midnight.
+    Daily(i64),
+}
+
+impl ExpiresTime {
+    /// Parses an nginx expires time (`ngx_http_parse_expires`); `None` is
+    /// off. After "modified" only an offset is allowed.
+    pub fn parse(v: &str, modified: bool) -> Result<Option<Self>, &'static str> {
+        if !modified {
+            match v {
+                "epoch" => return Ok(Some(Self::Epoch)),
+                "max" => return Ok(Some(Self::Max)),
+                "off" => return Ok(None),
+                _ => {}
+            }
+        }
+        let (daily, minus, rest) = match v.as_bytes().first() {
+            Some(b'@') if modified => {
+                return Err("daily time cannot be used with \"modified\"");
+            }
+            Some(b'@') => (true, false, &v[1..]),
+            Some(b'+') => (false, false, &v[1..]),
+            Some(b'-') => (false, true, &v[1..]),
+            _ => (false, false, v),
+        };
+        let mut t = parse_secs(rest).ok_or("invalid value")?;
+        if daily {
+            if t > 24 * 60 * 60 {
+                return Err("daily time value must be less than 24 hours");
+            }
+            return Ok(Some(Self::Daily(t)));
+        }
+        if minus {
+            t = -t;
+        }
+        Ok(Some(if modified {
+            Self::Modified(t)
+        } else {
+            Self::Access(t)
+        }))
+    }
+}
+
+impl Expires {
+    /// The runtime form of an expires setting such as "modified 1d"; a
+    /// value with `$` is parsed per response.
+    pub fn build(v: &str, lookups: &[Box<str>]) -> Result<Self, String> {
+        if v.is_empty() {
+            return Ok(Self::Off);
+        }
+        let (modified, value) = match v.strip_prefix("modified ") {
+            Some(rest) => (true, rest),
+            None => (false, v),
+        };
+        if value.contains('$') {
+            return Ok(Self::Dynamic {
+                modified,
+                value: Template::parse_in(value, lookups)?,
+            });
+        }
+        Ok(ExpiresTime::parse(value, modified)?.map_or(Self::Off, Self::Set))
+    }
+}
+
+/// Seconds in nginx time syntax such as "1d 12h", "30m" or "90"
+/// (`ngx_parse_time` with seconds): units y, M, w, d, h, m and s in that
+/// order, each at most once; a bare number is seconds.
+fn parse_secs(v: &str) -> Option<i64> {
+    // Units from largest, by the order nginx requires.
+    const UNITS: [(u8, i64); 7] = [
+        (b'y', 365 * 86_400),
+        (b'M', 30 * 86_400),
+        (b'w', 7 * 86_400),
+        (b'd', 86_400),
+        (b'h', 3_600),
+        (b'm', 60),
+        (b's', 1),
+    ];
+    let b = v.as_bytes();
+    let (mut total, mut value) = (0i64, 0i64);
+    // Index into UNITS of the last unit; 7 after a space (nothing may follow
+    // but a number).
+    let mut step: Option<usize> = None;
+    let mut valid = false;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        i += 1;
+        if c.is_ascii_digit() {
+            value = value.checked_mul(10)?.checked_add(i64::from(c - b'0'))?;
+            valid = true;
+            continue;
+        }
+        let (at, scale) = if c == b' ' {
+            if step.is_some_and(|s| s >= 6) {
+                return None;
+            }
+            (7, 1)
+        } else {
+            // "ms" is not allowed for seconds.
+            if c == b'm' && b.get(i) == Some(&b's') {
+                return None;
+            }
+            let at = UNITS.iter().position(|&(u, _)| u == c)?;
+            if step.is_some_and(|s| s >= at) {
+                return None;
+            }
+            (at, UNITS[at].1)
+        };
+        step = Some(at);
+        total = total.checked_add(value.checked_mul(scale)?)?;
+        value = 0;
+        while b.get(i) == Some(&b' ') {
+            i += 1;
+        }
+    }
+    if !valid {
+        return None;
+    }
+    total.checked_add(value)
 }
 
 impl Default for Http {
@@ -139,6 +289,7 @@ impl Default for Http {
             types: Box::default(),
             types_only: false,
             recursive_error_pages: false,
+            expires: Expires::Off,
         }
     }
 }
@@ -148,11 +299,17 @@ pub type TypeEntry = (Box<[u8]>, Box<[u8]>);
 
 impl Http {
     /// The runtime form of `h`; `None` when it is unset, so routes share
-    /// one default. `shared` is the default to hand out then.
-    pub fn build(h: Option<&ir::Http>, shared: &Arc<Http>) -> Arc<Http> {
+    /// one default. `shared` is the default to hand out then; `lookups`
+    /// are the lookup variables templates may use.
+    pub fn build(
+        h: Option<&ir::Http>,
+        shared: &Arc<Http>,
+        lookups: &[Box<str>],
+    ) -> Result<Arc<Http>, (&'static str, String)> {
         let Some(h) = h else {
-            return Arc::clone(shared);
+            return Ok(Arc::clone(shared));
         };
+        let expires = Expires::build(&h.expires, lookups).map_err(|e| ("expires", e))?;
         let d = Http::default();
         let mut types: Vec<TypeEntry> = h
             .types
@@ -165,7 +322,7 @@ impl Http {
             })
             .collect();
         types.sort();
-        Arc::new(Http {
+        Ok(Arc::new(Http {
             max_body: if h.max_body == 0 {
                 d.max_body
             } else {
@@ -219,7 +376,8 @@ impl Http {
             types: types.into(),
             types_only: h.types_only,
             recursive_error_pages: h.recursive_error_pages,
-        })
+            expires,
+        }))
     }
 
     /// The configured type of `ext` (any case), if there is one; `Some(None)`
@@ -263,7 +421,9 @@ mod tests {
                 ..Default::default()
             }),
             &shared,
-        );
+            &[],
+        )
+        .unwrap();
         assert_eq!(h.max_body, 10);
         assert_eq!(h.body_timeout, Duration::from_secs(60));
         assert_eq!(h.keepalive_timeout, Some(Duration::from_secs(75)));
@@ -273,7 +433,10 @@ mod tests {
         assert!(!h.absolute_redirect);
         assert_eq!(h.type_of(b"html"), Some(Some(&b"text/x-html"[..])));
         assert_eq!(h.type_of(b"css"), None);
-        assert!(Arc::ptr_eq(&Http::build(None, &shared), &shared));
+        assert!(Arc::ptr_eq(
+            &Http::build(None, &shared, &[]).unwrap(),
+            &shared
+        ));
     }
 
     #[test]
@@ -285,9 +448,49 @@ mod tests {
                 ..Default::default()
             }),
             &Arc::new(Http::default()),
-        );
+            &[],
+        )
+        .unwrap();
         assert_eq!(h.keepalive_timeout, None);
         assert_eq!(h.type_of(b"css"), Some(None));
+    }
+
+    #[test]
+    fn expires_times() {
+        let p = |v| ExpiresTime::parse(v, false);
+        assert_eq!(p("epoch"), Ok(Some(ExpiresTime::Epoch)));
+        assert_eq!(p("max"), Ok(Some(ExpiresTime::Max)));
+        assert_eq!(p("off"), Ok(None));
+        assert_eq!(p("30"), Ok(Some(ExpiresTime::Access(30))));
+        assert_eq!(p("-1"), Ok(Some(ExpiresTime::Access(-1))));
+        assert_eq!(p("+1h"), Ok(Some(ExpiresTime::Access(3600))));
+        assert_eq!(p("1d 12h"), Ok(Some(ExpiresTime::Access(129_600))));
+        assert_eq!(
+            p("1y2M3w"),
+            Ok(Some(ExpiresTime::Access((365 + 60 + 21) * 86_400)))
+        );
+        assert_eq!(p("@15h30m"), Ok(Some(ExpiresTime::Daily(55_800))));
+        assert_eq!(
+            ExpiresTime::parse("1d", true),
+            Ok(Some(ExpiresTime::Modified(86_400)))
+        );
+        for bad in ["", "1h1d", "1d1d", "5ms", "1x", "h", "1 2 3", "@25h"] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+        assert!(ExpiresTime::parse("epoch", true).is_err());
+        assert!(ExpiresTime::parse("@1h", true).is_err());
+        assert_eq!(p("90 5"), Ok(Some(ExpiresTime::Access(95))));
+        assert_eq!(p("1s 2"), Ok(Some(ExpiresTime::Access(3))));
+        assert_eq!(Expires::build("", &[]), Ok(Expires::Off));
+        assert_eq!(Expires::build("off", &[]), Ok(Expires::Off));
+        assert_eq!(
+            Expires::build("modified -1h", &[]),
+            Ok(Expires::Set(ExpiresTime::Modified(-3600)))
+        );
+        assert!(matches!(
+            Expires::build("modified $arg_e", &[]),
+            Ok(Expires::Dynamic { modified: true, .. })
+        ));
     }
 
     #[test]

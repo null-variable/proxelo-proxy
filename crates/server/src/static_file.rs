@@ -124,7 +124,7 @@ impl Conn {
             (Answer::Partial, _) => 206,
             (Answer::Whole, _) => self.x.status(200),
         };
-        self.extra(ops, status);
+        self.extra(ops, status, Some(mtime));
         let keep = self.x.keeps_alive();
         if status == 416 {
             return self.unsatisfiable(len, keep).await;
@@ -513,7 +513,7 @@ impl Conn {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
         let status = self.x.status(200);
-        self.extra(ops, status);
+        self.extra(ops, status, Some(mtime));
         let keep = self.x.keeps_alive();
         let body_len = HEADER.len() as u64 + len - start;
         let out = &mut self.out;

@@ -1329,7 +1329,8 @@ impl Runtime {
                     .map_err(|(f, e)| b.err(format!("real_ip.{f}"), e))?,
                 compression: b.compression(site.compression.as_ref(), "compression")?,
                 filters: b.filters(site.filters.as_ref(), "filters")?,
-                http: Http::build(site.http.as_ref(), &default_http),
+                http: Http::build(site.http.as_ref(), &default_http, b.names)
+                    .map_err(|(f, e)| b.err(format!("http.{f}"), e))?,
                 server_name: site
                     .hostnames
                     .first()
@@ -1831,7 +1832,8 @@ impl SiteBuilder<'_> {
             .transpose()?
             .flatten()
             .map(Box::new),
-            http: Http::build(route.http.as_ref(), self.default_http),
+            http: Http::build(route.http.as_ref(), self.default_http, self.names)
+                .map_err(|(f, e)| self.err(format!("{at}.http.{f}"), e))?,
             children: None,
         })
     }

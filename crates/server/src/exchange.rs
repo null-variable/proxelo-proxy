@@ -169,6 +169,9 @@ pub(crate) struct Exchange {
     /// WWW-Authenticate lines of an upstream 401 that an error page
     /// intercepted, which the page keeps (nginx proxy_intercept_errors).
     pub err_lines: Vec<u8>,
+    /// The extra lines hold expires' Expires and Cache-Control, which
+    /// replace any the response already has.
+    pub expires_sent: bool,
     /// Address of the socket that accepted the connection.
     pub listener: SocketAddr,
     /// Subrequest nesting: 0 for a client's request.
@@ -282,6 +285,7 @@ impl Exchange {
             uid: crate::filter::Uid::default(),
             uid_lines: Vec::new(),
             err_lines: Vec::new(),
+            expires_sent: false,
             listener: local,
             depth: 0,
             http: std::sync::Arc::new(Http::default()),
@@ -324,6 +328,7 @@ impl Exchange {
     /// the root.
     /// Empties the extra response header lines down to the connection's.
     pub fn reset_extra(&mut self) {
+        self.expires_sent = false;
         self.resp_extra.clear();
         self.resp_extra.extend_from_slice(&self.alt_svc);
         self.resp_extra.extend_from_slice(&self.uid_lines);

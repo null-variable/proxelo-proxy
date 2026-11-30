@@ -798,11 +798,17 @@ impl Conn {
         let ops = &route.response_headers;
         let edits = route.edits.as_deref();
         let passed = |name: &[u8]| edits.is_some_and(|e| e.passes(name));
-        if ops.is_empty() {
-            self.x.reset_extra();
-        } else {
-            headers::response(&mut self.x, ops, status);
-        }
+        let modified = self
+            .resp
+            .headers
+            .iter()
+            .find(|h| {
+                h.name
+                    .get(&self.ubuf.data)
+                    .eq_ignore_ascii_case(b"last-modified")
+            })
+            .and_then(|h| crate::headers::http_secs(h.value.get(&self.ubuf.data)));
+        headers::response(&mut self.x, ops, status, modified);
         let mut plan = self.filter_plan(status, mode);
         // Compression, gunzip or a filter that changes the body changes its
         // framing: it goes out chunked to HTTP/1.1 clients and ends with the
@@ -906,6 +912,7 @@ impl Conn {
                 || matches!(h.kind, HeaderKind::Date | HeaderKind::Server)
                 || (h.kind == HeaderKind::Internal && !passed(name))
                 || (!ops.is_empty() && ops.drops(name))
+                || (self.x.expires_sent && crate::headers::expires_header(name))
                 || wasm.as_ref().is_some_and(|(_, now)| {
                     !crate::wasm::has(now, name, h.value.get(&self.ubuf.data))
                 })

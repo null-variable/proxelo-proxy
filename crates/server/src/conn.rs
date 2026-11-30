@@ -571,25 +571,25 @@ impl Conn {
                 }
                 Outcome::Text(status) => {
                     let st = self.x.status(status);
-                    self.extra(ops, st);
+                    self.extra(ops, st, None);
                     self.send_text(status).await
                 }
                 Outcome::Redirect(status) => {
                     let st = self.x.status(status);
-                    self.extra(ops, st);
+                    self.extra(ops, st, None);
                     self.send_redirect(status).await
                 }
                 Outcome::Page(status) => {
-                    self.extra(ops, status);
+                    self.extra(ops, status, None);
                     self.page(status).await
                 }
                 Outcome::File(f, m, gz) => self.send_file(f, &m, gz, ops).await,
                 Outcome::Directory => {
-                    self.extra(ops, 301);
+                    self.extra(ops, 301, None);
                     self.redirect_dir().await
                 }
                 Outcome::Autoindex(ai) => {
-                    self.extra(ops, 200);
+                    self.extra(ops, 200, None);
                     match self.send_autoindex(ai).await {
                         Ok(keep) => keep,
                         Err(status) => {
@@ -600,7 +600,7 @@ impl Conn {
                 }
                 Outcome::Dav => {
                     let route = &site.routes[phases.route.expect("dav has a route") as usize];
-                    self.extra(ops, 204);
+                    self.extra(ops, 204, None);
                     match self.dav(&route.action).await {
                         Ok(keep) => keep,
                         Err(status) => {
@@ -628,13 +628,10 @@ impl Conn {
         }
     }
 
-    /// Expands the configured response headers for `status`.
-    pub(crate) fn extra(&mut self, ops: &HeaderOps, status: u16) {
-        if ops.is_empty() {
-            self.x.reset_extra();
-        } else {
-            headers::response(&mut self.x, ops, status);
-        }
+    /// Expands the configured response headers for `status`, for a
+    /// response last modified at `modified` (seconds since the epoch).
+    pub(crate) fn extra(&mut self, ops: &HeaderOps, status: u16, modified: Option<u64>) {
+        headers::response(&mut self.x, ops, status, modified);
     }
 
     /// Writes `out` and records what was sent, encoded when the response

@@ -31,7 +31,9 @@ pub use edits::{CookieFlags, CookieName, HeaderRewrite, ProxyEdits, RewriteMatch
 pub use filters::{
     Addition, Charset, Filters, Mirror, Recode, Ssi, SubFilter, Types, Userid, UseridMode,
 };
-pub use http::{Http, IfModifiedSince, KeepaliveDisable, RequestHead, ServerTokens};
+pub use http::{
+    Expires, ExpiresTime, Http, IfModifiedSince, KeepaliveDisable, RequestHead, ServerTokens,
+};
 pub use lookup::{GeoTable, Lookup, MapTable, SplitTable, Table, murmur2};
 pub use runtime::{
     AccessLog, Action, Autoindex, AutoindexFormat, Balancing, BuildError, Captures, Certificate,

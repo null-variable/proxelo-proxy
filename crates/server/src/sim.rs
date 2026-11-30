@@ -219,7 +219,7 @@ pub fn simulate(rt: &Runtime, r: &HttpRequest) -> SimResult {
         } else {
             out.status as u16
         };
-        crate::headers::response(&mut x, ops, status);
+        crate::headers::response(&mut x, ops, status, None);
         out.response_headers = hdr(&x.resp_extra);
     }
     if out.kind == Kind::Proxy as i32

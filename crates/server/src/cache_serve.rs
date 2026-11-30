@@ -418,7 +418,7 @@ impl Conn {
         let keep = self.x.keeps_alive() && (!plan.reframe || chunked || head_only);
         let etag_mode = plan.etag(false);
         let ctype = plan.ctype.take();
-        self.extra(ops, status);
+        self.extra(ops, status, modified.and_then(crate::headers::http_secs));
         let ops_extra = std::mem::take(&mut self.x.resp_extra);
         let out = &mut self.out;
         out.clear();
@@ -437,6 +437,7 @@ impl Conn {
             if (!ops.is_empty() && ops.drops(name))
                 || name.eq_ignore_ascii_case(b"server")
                 || name.eq_ignore_ascii_case(b"date")
+                || (self.x.expires_sent && crate::headers::expires_header(name))
             {
                 continue;
             }
@@ -630,14 +631,20 @@ impl Conn {
         };
         let ops = &route.response_headers;
         let keep = self.x.keeps_alive();
-        self.extra(ops, status);
+        let modified = e
+            .header(b"last-modified")
+            .and_then(crate::headers::http_secs);
+        self.extra(ops, status, modified);
         let ops_extra = std::mem::take(&mut self.x.resp_extra);
         let out = &mut self.out;
         out.clear();
         reply::start(out, self.x.http.server_tokens, status, b"");
         for line in e.head.split_inclusive(|&c| c == b'\n') {
             let name = line.split(|&c| c == b':').next().unwrap_or_default();
-            if name.eq_ignore_ascii_case(b"content-range") || (!ops.is_empty() && ops.drops(name)) {
+            if name.eq_ignore_ascii_case(b"content-range")
+                || (!ops.is_empty() && ops.drops(name))
+                || (self.x.expires_sent && crate::headers::expires_header(name))
+            {
                 continue;
             }
             out.extend_from_slice(line);
