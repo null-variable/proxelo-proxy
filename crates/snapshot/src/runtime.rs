@@ -202,6 +202,10 @@ pub struct Listener {
     pub addrs: Box<[SocketAddr]>,
     pub reuse_port: bool,
     pub backlog: u32,
+    /// Socket options set on accepted connections and the listening socket.
+    pub socket: SocketOpts,
+    /// Connections start with a PROXY protocol header.
+    pub proxy_protocol: bool,
     pub tls: Option<ListenerTls>,
     pub http2: bool,
     /// HTTP/3 over QUIC on the same addresses (UDP).
@@ -212,6 +216,34 @@ pub struct Listener {
     /// The site answering requests whose host matches no site. nginx uses the
     /// first server of a listen socket when none is marked default.
     default_site: Option<u32>,
+}
+
+/// Options of a listening socket and the connections it accepts (nginx
+/// listen so_keepalive and ipv6only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SocketOpts {
+    /// `Some(false)` turns SO_KEEPALIVE off; `None` keeps the system's.
+    pub keepalive: Option<bool>,
+    /// TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT; `None` keeps the
+    /// system's.
+    pub keep_idle: Option<Duration>,
+    pub keep_interval: Option<Duration>,
+    pub keep_count: Option<u32>,
+    /// An IPv6 wildcard also accepts IPv4 (ipv6only=off).
+    pub dual_stack: bool,
+}
+
+impl SocketOpts {
+    fn build(k: Option<&ir::SoKeepalive>, dual_stack: bool) -> Self {
+        let secs = |s: u32| (s != 0).then(|| Duration::from_secs(u64::from(s)));
+        SocketOpts {
+            keepalive: k.map(|k| k.on),
+            keep_idle: k.and_then(|k| secs(k.idle_s)),
+            keep_interval: k.and_then(|k| secs(k.interval_s)),
+            keep_count: k.and_then(|k| (k.count != 0).then_some(k.count)),
+            dual_stack,
+        }
+    }
 }
 
 /// The server names of one listener, in nginx server_name lookup order.
@@ -1035,6 +1067,13 @@ pub struct Stream {
     pub udp: bool,
     pub reuse_port: bool,
     pub backlog: u32,
+    pub socket: SocketOpts,
+    /// Sessions start with a PROXY protocol header, read within
+    /// `proxy_protocol_timeout`.
+    pub accept_proxy_protocol: bool,
+    pub proxy_protocol_timeout: Duration,
+    /// Trusted proxies whose PROXY protocol source becomes the client.
+    pub real_ip_from: Box<[crate::Cidr]>,
     pub tls: Option<ListenerTls>,
     pub ssl_preread: bool,
     pub routes: Box<[StreamRoute]>,
@@ -1108,6 +1147,17 @@ fn stream(s: &ir::Stream, at: &str) -> Result<Stream, BuildError> {
         udp: s.udp,
         reuse_port: s.reuse_port,
         backlog: s.backlog,
+        socket: SocketOpts::build(s.so_keepalive.as_ref(), s.dual_stack),
+        accept_proxy_protocol: s.accept_proxy_protocol,
+        proxy_protocol_timeout: ms(s.proxy_protocol_timeout_ms, Duration::from_secs(30)),
+        real_ip_from: s
+            .real_ip_from
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                crate::Cidr::parse(c).map_err(|e| err(format!("{at}.real_ip_from[{i}]"), e))
+            })
+            .collect::<Result<_, _>>()?,
         tls: s.tls.as_ref().map(listener_tls),
         ssl_preread: s.ssl_preread,
         routes,
@@ -1152,6 +1202,8 @@ impl Runtime {
                 addrs,
                 reuse_port: l.reuse_port,
                 backlog: l.backlog,
+                socket: SocketOpts::build(l.so_keepalive.as_ref(), l.dual_stack),
+                proxy_protocol: l.proxy_protocol,
                 tls,
                 http2: l.http2,
                 http3: l.http3,

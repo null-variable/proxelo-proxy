@@ -274,12 +274,12 @@ mod tests {
         let mut all = Vec::new();
         let mut addrs = Vec::new();
         for _ in 0..(BATCH + 3) {
-            let l = crate::bind("127.0.0.1:0".parse().unwrap(), false, 0).unwrap();
+            let l = crate::bind("127.0.0.1:0".parse().unwrap(), false, 0, false).unwrap();
             let addr = l.local_addr().unwrap();
             addrs.push(addr);
             all.push(((addr, Kind::Http), OwnedFd::from(l)));
         }
-        let u = crate::bind_udp("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let u = crate::bind_udp("127.0.0.1:0".parse().unwrap(), false, false).unwrap();
         let uaddr = u.local_addr().unwrap();
         all.push(((uaddr, Kind::Udp), OwnedFd::from(u)));
         let sender = std::thread::spawn(move || send_sockets(&a, &all));

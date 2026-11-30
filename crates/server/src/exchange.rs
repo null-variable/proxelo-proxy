@@ -32,6 +32,8 @@ pub(crate) struct Exchange {
     pub peer: SocketAddr,
     /// The connection's client address.
     pub conn_peer: SocketAddr,
+    /// The connection's PROXY protocol header, when the listener reads one.
+    pub proxy: Option<crate::pp::Header>,
     /// The current request head, copied out of the read buffer so pipelined
     /// bytes can move up while the request is handled.
     pub head: Vec<u8>,
@@ -211,6 +213,7 @@ impl Exchange {
             local,
             peer,
             conn_peer: peer,
+            proxy: None,
             head: Vec::new(),
             req: Request::default(),
             host: Vec::new(),

@@ -38,8 +38,9 @@ pub use runtime::{
     CheckKind, ClientAuth, ClientAuthMode, Dav, ErrorPage, ErrorTarget, Fallback, FileTest,
     Gateway, GatewayParam, GatewayProtocol, HeaderOps, HeaderValue, HealthCheck, Listener,
     ListenerTls, MatchError, Memcached, Mp4, NextOn, Pattern, Proxy, Resolved, Return, Rewrite,
-    RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime, Site, StaticHandlers, Sticky,
-    StickyCookie, Stream, StreamRoute, Target, TryFiles, Upstream, UpstreamTls, discovered_key,
+    RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime, Site, SocketOpts,
+    StaticHandlers, Sticky, StickyCookie, Stream, StreamRoute, Target, TryFiles, Upstream,
+    UpstreamTls, discovered_key,
 };
 pub use template::{Part, Template, Var, variable};
 pub use wasm::{WasmFilter, WasmModule, hex};
@@ -367,11 +368,16 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
         if st.access_log.is_some_and(|l| l as usize >= logs) {
             return field(format!("{at}.access_log"), "no such access log");
         }
-        if st.udp && (st.tls.is_some() || st.ssl_preread || st.proxy_protocol) {
+        if st.udp
+            && (st.tls.is_some() || st.ssl_preread || st.proxy_protocol || st.accept_proxy_protocol)
+        {
             return field(
                 format!("{at}.udp"),
                 "tls, ssl_preread and proxy_protocol need TCP",
             );
+        }
+        if !st.real_ip_from.is_empty() && !st.accept_proxy_protocol {
+            return field(format!("{at}.real_ip_from"), "needs accept_proxy_protocol");
         }
         if st.tls.is_some() && st.ssl_preread {
             return field(format!("{at}.ssl_preread"), "conflicts with tls");

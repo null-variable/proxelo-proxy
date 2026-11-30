@@ -67,7 +67,17 @@ fn forwarded_in(addr: &mut SocketAddr, value: &[u8], ri: &RealIp) -> Found {
 /// in front reported. X-Forwarded-For headers are read from the last.
 pub(crate) fn real_ip(x: &mut Exchange, ri: &RealIp) {
     let mut addr = x.peer;
-    let changed = if &*ri.header == b"x-forwarded-for" {
+    let changed = if &*ri.header == b"proxy_protocol" {
+        // nginx real_ip_header proxy_protocol: the header's source, port
+        // included, when the connection comes from a trusted address.
+        match x.proxy {
+            Some(h) if ri.trusted(addr.ip()) => {
+                addr = h.src;
+                true
+            }
+            _ => false,
+        }
+    } else if &*ri.header == b"x-forwarded-for" {
         let mut rc = Found::Declined;
         let mut found = false;
         for h in x.req.headers.iter().rev() {
@@ -430,6 +440,26 @@ mod tests {
         assert_eq!(x.peer, "[2001:db8::1]:443".parse().unwrap());
         // begin() restores the connection's address for the next request.
         x.begin().unwrap();
+        assert_eq!(x.peer, "10.0.0.1:5000".parse().unwrap());
+    }
+
+    #[test]
+    fn real_ip_from_proxy_protocol() {
+        let header = crate::pp::Header {
+            src: "203.0.113.7:4000".parse().unwrap(),
+            dst: "10.0.0.9:443".parse().unwrap(),
+        };
+        let mut x = exchange("10.0.0.1:5000", &[("X-Real-IP", "1.1.1.1")]);
+        x.proxy = Some(header);
+        real_ip(&mut x, &ri(&["10.0.0.0/8"], "proxy_protocol", false));
+        assert_eq!(x.peer, header.src);
+        // Untrusted, or no header read: kept.
+        let mut x = exchange("192.0.2.1:5000", &[]);
+        x.proxy = Some(header);
+        real_ip(&mut x, &ri(&["10.0.0.0/8"], "proxy_protocol", false));
+        assert_eq!(x.peer, "192.0.2.1:5000".parse().unwrap());
+        let mut x = exchange("10.0.0.1:5000", &[]);
+        real_ip(&mut x, &ri(&["10.0.0.0/8"], "proxy_protocol", false));
         assert_eq!(x.peer, "10.0.0.1:5000".parse().unwrap());
     }
 

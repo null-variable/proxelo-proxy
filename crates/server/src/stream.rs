@@ -405,6 +405,23 @@ impl Server {
         };
         let s = &active.rt.streams[si];
         let mut x = exchange(&active, local, peer, false);
+        let mut stream = stream;
+        crate::set_keepalive(&stream, &s.socket);
+        if s.accept_proxy_protocol {
+            match crate::pp::read(&mut stream, s.proxy_protocol_timeout).await {
+                Ok(h) => x.proxy = h,
+                Err(()) => {
+                    finish(&active, s, &mut x, 400);
+                    return;
+                }
+            }
+            // nginx stream realip.
+            if let Some(h) = x.proxy
+                && s.real_ip_from.iter().any(|c| c.contains(peer.ip()))
+            {
+                x.peer = h.src;
+            }
+        }
         let status = tcp_session(&active, si, stream, &mut x).await;
         finish(&active, s, &mut x, status);
     }

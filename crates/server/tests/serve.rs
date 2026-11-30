@@ -1945,3 +1945,135 @@ fn ignore_client_abort() {
         "the upstream response is read to its end"
     );
 }
+
+#[test]
+fn listen_proxy_protocol() {
+    use path_match::Kind::Prefix;
+    let vars = "$remote_addr:$remote_port $realip_remote_addr pp=$proxy_protocol_addr:$proxy_protocol_port \
+                $proxy_protocol_server_addr:$proxy_protocol_server_port";
+    let ret = action::Kind::Return(ir::ReturnAction {
+        status: 200,
+        text: vars.into(),
+    });
+    let mut snap = snapshot(vec![route(Prefix, "/", ret)], vec![]);
+    snap.listeners[0].proxy_protocol = true;
+    snap.listeners[0].so_keepalive = Some(ir::SoKeepalive {
+        on: true,
+        idle_s: 30,
+        interval_s: 5,
+        count: 3,
+    });
+    snap.sites[0].real_ip = Some(ir::RealIp {
+        from: vec!["127.0.0.0/8".into()],
+        header: "proxy_protocol".into(),
+        ..Default::default()
+    });
+    let (_, addr) = start(&snap);
+    let host = "Host: example.com\r\n";
+
+    let (h, b) = get(
+        addr,
+        &format!("PROXY TCP4 203.0.113.7 198.51.100.2 4000 443\r\nGET / HTTP/1.1\r\n{host}\r\n"),
+    );
+    assert_eq!(status(&h), 200, "{h}");
+    assert_eq!(
+        String::from_utf8_lossy(&b),
+        "203.0.113.7:4000 127.0.0.1 pp=203.0.113.7:4000 198.51.100.2:443"
+    );
+
+    // Version 2, the binary form, sent in two writes.
+    let mut v2 = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\x00\x0c".to_vec();
+    v2.extend_from_slice(&[192, 0, 2, 9, 10, 0, 0, 1]);
+    v2.extend_from_slice(&7000u16.to_be_bytes());
+    v2.extend_from_slice(&80u16.to_be_bytes());
+    let mut s = client(addr);
+    s.write_all(&v2[..10]).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    s.write_all(&v2[10..]).unwrap();
+    write!(s, "GET / HTTP/1.1\r\n{host}Connection: close\r\n\r\n").unwrap();
+    let (h, b) = read_response(&mut s);
+    assert_eq!(status(&h), 200, "{h}");
+    assert_eq!(
+        String::from_utf8_lossy(&b),
+        "192.0.2.9:7000 127.0.0.1 pp=192.0.2.9:7000 10.0.0.1:80"
+    );
+
+    // UNKNOWN carries no addresses: the connection's own stay.
+    let (h, b) = get(
+        addr,
+        &format!("PROXY UNKNOWN\r\nGET / HTTP/1.1\r\n{host}\r\n"),
+    );
+    assert_eq!(status(&h), 200, "{h}");
+    assert!(
+        String::from_utf8_lossy(&b).starts_with("127.0.0.1:"),
+        "{b:?}"
+    );
+    assert!(String::from_utf8_lossy(&b).contains(" pp=: :"), "{b:?}");
+
+    // Without a header nginx closes the connection with no answer.
+    let mut s = client(addr);
+    write!(s, "GET / HTTP/1.1\r\n{host}\r\n").unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    assert!(buf.is_empty(), "{:?}", String::from_utf8_lossy(&buf));
+}
+
+#[test]
+fn stream_proxy_protocol_and_realip() {
+    // The upstream answers with the first line it got: the PROXY header the
+    // stream sends on, built from the client address realip set.
+    let up = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_addr = up.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in up.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut line = Vec::new();
+            let mut b = [0u8; 1];
+            while s.read_exact(&mut b).is_ok() && b[0] != b'\n' {
+                line.push(b[0]);
+            }
+            let mut rest = [0u8; 4];
+            let _ = s.read_exact(&mut rest);
+            let _ = s.write_all(&line);
+            let _ = s.write_all(b"|");
+            let _ = s.write_all(&rest);
+        }
+    });
+    let stream_addr = free_addr();
+    let mut snap = snapshot(vec![], vec![upstream(&[up_addr], 0)]);
+    snap.streams = vec![ir::Stream {
+        address: stream_addr.to_string(),
+        routes: vec![ir::StreamRoute {
+            upstream: 0,
+            ..Default::default()
+        }],
+        proxy_protocol: true,
+        accept_proxy_protocol: true,
+        proxy_protocol_timeout_ms: 200,
+        real_ip_from: vec!["127.0.0.1".into()],
+        ..Default::default()
+    }];
+    start(&snap);
+
+    let mut s = client(stream_addr);
+    s.write_all(b"PROXY TCP4 203.0.113.7 198.51.100.2 4000 443\r\nping")
+        .unwrap();
+    let mut got = Vec::new();
+    let _ = s.read_to_end(&mut got);
+    let got = String::from_utf8_lossy(&got);
+    assert!(
+        got.starts_with("PROXY TCP4 203.0.113.7 127.0.0.1 4000 "),
+        "{got}"
+    );
+    assert!(got.ends_with("|ping"), "{got}");
+
+    // No header in time: closed before the upstream is asked.
+    let mut s = client(stream_addr);
+    let started = std::time::Instant::now();
+    let mut got = Vec::new();
+    let _ = s.read_to_end(&mut got);
+    assert!(
+        got.is_empty() && started.elapsed() < Duration::from_secs(2),
+        "{got:?}"
+    );
+}

@@ -36,6 +36,7 @@ pub mod metrics;
 mod oidc;
 mod passwd;
 mod phases;
+mod pp;
 mod proxy;
 mod range;
 mod reply;
@@ -213,6 +214,7 @@ impl Server {
     ) {
         metrics::connection_opened();
         let _closed = scopeguard(metrics::connection_closed);
+        let mut stream = stream;
         let _ = stream.set_nodelay(true);
         let Ok(local) = stream.local_addr() else {
             return;
@@ -223,6 +225,21 @@ impl Server {
             .listeners
             .iter()
             .position(|l| l.addrs.contains(&addr));
+        let mut proxy = None;
+        let mut active = active;
+        if let Some(l) = index.map(|i| &active.rt.listeners[i]) {
+            set_keepalive(&stream, &l.socket);
+            if l.proxy_protocol {
+                // nginx reads it within client_header_timeout, before TLS.
+                let limit = l.head.timeout;
+                drop(active);
+                match pp::read(&mut stream, limit).await {
+                    Ok(h) => proxy = h,
+                    Err(()) => return,
+                }
+                active = self.active();
+            }
+        }
         let acceptor = index.and_then(|i| active.tls[i].as_ref());
         let client_auth = index
             .and_then(|i| active.rt.listeners[i].tls.as_ref())
@@ -231,9 +248,9 @@ impl Server {
         let Some(acceptor) = acceptor else {
             drop(active);
             let me = self.clone();
-            conn::Conn::new(io::Stream::Tcp(stream), addr, local, peer)
-                .serve(move || me.active())
-                .await;
+            let mut c = conn::Conn::new(io::Stream::Tcp(stream), addr, local, peer);
+            c.x.proxy = proxy;
+            c.serve(move || me.active()).await;
             return;
         };
         let Ok(ssl) = acceptor.ssl() else {
@@ -253,17 +270,41 @@ impl Server {
         }
         let info = tls::TlsInfo::of(tls.ssl(), client_auth);
         match tls.ssl().selected_alpn_protocol() {
-            Some(b"h2") => h2::serve(self, addr, tls, local, peer, info).await,
+            Some(b"h2") => h2::serve(self, addr, tls, local, peer, info, proxy).await,
             // A TLS-ALPN-01 validation only needs the handshake.
             Some(b"acme-tls/1") => {}
             _ => {
                 let me = self.clone();
                 let mut c = conn::Conn::new(io::Stream::Tls(Box::new(tls)), addr, local, peer);
                 c.x.tls = Some(info);
+                c.x.proxy = proxy;
                 c.serve(move || me.active()).await;
             }
         }
     }
+}
+
+/// nginx listen so_keepalive on an accepted connection.
+pub(crate) fn set_keepalive(stream: &tokio::net::TcpStream, o: &proxelo_snapshot::SocketOpts) {
+    let Some(on) = o.keepalive else {
+        return;
+    };
+    let s = socket2::SockRef::from(stream);
+    if !on {
+        let _ = s.set_keepalive(false);
+        return;
+    }
+    let mut k = socket2::TcpKeepalive::new();
+    if let Some(t) = o.keep_idle {
+        k = k.with_time(t);
+    }
+    if let Some(t) = o.keep_interval {
+        k = k.with_interval(t);
+    }
+    if let Some(n) = o.keep_count {
+        k = k.with_retries(n);
+    }
+    let _ = s.set_tcp_keepalive(&k);
 }
 
 /// Runs `f` when dropped.
@@ -325,14 +366,18 @@ pub fn check_tls(rt: &Runtime) -> Result<(), String> {
 }
 
 /// Opens a non-blocking UDP socket for a stream.
-pub fn bind_udp(addr: SocketAddr, reuse_port: bool) -> std::io::Result<std::net::UdpSocket> {
+pub fn bind_udp(
+    addr: SocketAddr,
+    reuse_port: bool,
+    dual_stack: bool,
+) -> std::io::Result<std::net::UdpSocket> {
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
     if reuse_port {
         socket.set_reuse_port(true)?;
     }
     if addr.is_ipv6() {
-        socket.set_only_v6(true)?;
+        socket.set_only_v6(!dual_stack)?;
     }
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
@@ -340,19 +385,69 @@ pub fn bind_udp(addr: SocketAddr, reuse_port: bool) -> std::io::Result<std::net:
 }
 
 /// Opens a non-blocking listening socket. `backlog` 0 means 511, the nginx
-/// default.
-pub fn bind(addr: SocketAddr, reuse_port: bool, backlog: u32) -> std::io::Result<TcpListener> {
+/// default. An IPv6 socket takes IPv4 connections only with `dual_stack`
+/// (nginx ipv6only=off).
+pub fn bind(
+    addr: SocketAddr,
+    reuse_port: bool,
+    backlog: u32,
+    dual_stack: bool,
+) -> std::io::Result<TcpListener> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
     if reuse_port {
         socket.set_reuse_port(true)?;
     }
     if addr.is_ipv6() {
-        socket.set_only_v6(true)?;
+        socket.set_only_v6(!dual_stack)?;
     }
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     let backlog = if backlog == 0 { 511 } else { backlog };
     socket.listen(i32::try_from(backlog).unwrap_or(i32::MAX))?;
     Ok(socket.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn listen_so_keepalive() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (c, s) = tokio::join!(tokio::net::TcpStream::connect(addr), l.accept());
+        let (_c, (s, _)) = (c.unwrap(), s.unwrap());
+        let opts = proxelo_snapshot::SocketOpts {
+            keepalive: Some(true),
+            keep_idle: Some(Duration::from_secs(30)),
+            keep_interval: Some(Duration::from_secs(5)),
+            keep_count: Some(3),
+            dual_stack: false,
+        };
+        set_keepalive(&s, &opts);
+        let r = socket2::SockRef::from(&s);
+        assert!(r.keepalive().unwrap());
+        assert_eq!(r.tcp_keepalive_time().unwrap(), Duration::from_secs(30));
+        assert_eq!(r.tcp_keepalive_interval().unwrap(), Duration::from_secs(5));
+        assert_eq!(r.tcp_keepalive_retries().unwrap(), 3);
+        set_keepalive(
+            &s,
+            &proxelo_snapshot::SocketOpts {
+                keepalive: Some(false),
+                ..opts
+            },
+        );
+        assert!(!r.keepalive().unwrap());
+    }
+
+    #[test]
+    fn ipv6only() {
+        let Ok(s) = bind("[::]:0".parse().unwrap(), false, 0, true) else {
+            return; // No IPv6 here.
+        };
+        assert!(!Socket::from(s).only_v6().unwrap());
+        let s = bind("[::]:0".parse().unwrap(), false, 0, false).unwrap();
+        assert!(Socket::from(s).only_v6().unwrap());
+    }
 }

@@ -41,6 +41,7 @@ pub(crate) async fn serve(
     local: SocketAddr,
     peer: SocketAddr,
     info: TlsInfo,
+    proxy: Option<crate::pp::Header>,
 ) {
     let mut builder = h2::server::Builder::new();
     builder
@@ -100,7 +101,14 @@ pub(crate) async fn serve(
         let server = server.clone();
         let info = info.clone();
         tokio::spawn(async move {
-            stream(server, listener, local, peer, info, req, respond).await;
+            let from = From {
+                listener,
+                local,
+                peer,
+                info,
+                proxy,
+            };
+            stream(server, from, req, respond).await;
             drop(done);
         });
     }
@@ -149,19 +157,26 @@ fn head(req: &Request<RecvStream>, out: &mut Vec<u8>) -> bool {
     chunked
 }
 
-async fn stream(
-    server: Arc<Server>,
+/// The connection a stream arrived on.
+struct From {
     listener: SocketAddr,
     local: SocketAddr,
     peer: SocketAddr,
     info: TlsInfo,
+    proxy: Option<crate::pp::Header>,
+}
+
+async fn stream(
+    server: Arc<Server>,
+    from: From,
     req: Request<RecvStream>,
     mut respond: SendResponse<Bytes>,
 ) {
     let is_head = req.method() == http::Method::HEAD;
     let (mut ours, theirs) = tokio::io::duplex(PIPE);
-    let mut c = Conn::new(Stream::Pipe(theirs), listener, local, peer);
-    c.x.tls = Some(info);
+    let mut c = Conn::new(Stream::Pipe(theirs), from.listener, from.local, from.peer);
+    c.x.tls = Some(from.info);
+    c.x.proxy = from.proxy;
     c.x.h2 = true;
     let active = move || -> Arc<Active> { server.active() };
     let served = tokio::spawn(c.serve(active));

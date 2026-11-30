@@ -56,6 +56,12 @@ pub enum Var {
     /// The connection's address before real_ip.
     RealipRemoteAddr,
     RealipRemotePort,
+    /// The PROXY protocol header's source and destination; empty without
+    /// one.
+    ProxyProtocolAddr,
+    ProxyProtocolPort,
+    ProxyProtocolServerAddr,
+    ProxyProtocolServerPort,
     SslSessionReused,
     /// Stream: `$protocol` (TCP or UDP).
     Protocol,
@@ -276,6 +282,10 @@ fn var(name: &str) -> Option<Part> {
         "remote_user" => Var::RemoteUser,
         "realip_remote_addr" => Var::RealipRemoteAddr,
         "realip_remote_port" => Var::RealipRemotePort,
+        "proxy_protocol_addr" => Var::ProxyProtocolAddr,
+        "proxy_protocol_port" => Var::ProxyProtocolPort,
+        "proxy_protocol_server_addr" => Var::ProxyProtocolServerAddr,
+        "proxy_protocol_server_port" => Var::ProxyProtocolServerPort,
         "ssl_session_reused" => Var::SslSessionReused,
         "protocol" => Var::Protocol,
         "bytes_received" => Var::BytesReceived,
