@@ -143,7 +143,11 @@ impl Conn {
         let d = handlers.dav.expect("dav outcome");
         let m = method(&self.x, &d).expect("dav outcome");
         let dir_uri = self.x.path.ends_with(b"/");
-        let file = path(root, &self.x.path);
+        let alias = handlers.alias as usize;
+        if alias > self.x.path.len() {
+            return Err(500);
+        }
+        let file = path(root, &self.x.path[alias..]);
         let (status, location) = match m {
             DavMethod::Put => {
                 if dir_uri {
@@ -175,7 +179,7 @@ impl Conn {
                 (201, true)
             }
             DavMethod::Copy | DavMethod::Move => (
-                self.copy_move(root, &file, m == DavMethod::Move, dir_uri)?,
+                self.copy_move(root, alias, &file, m == DavMethod::Move, dir_uri)?,
                 false,
             ),
         };
@@ -324,7 +328,14 @@ impl Conn {
         Ok(out)
     }
 
-    fn copy_move(&self, root: &[u8], src: &Path, is_move: bool, dir_uri: bool) -> Result<u16, u16> {
+    fn copy_move(
+        &self,
+        root: &[u8],
+        alias: usize,
+        src: &Path,
+        is_move: bool,
+        dir_uri: bool,
+    ) -> Result<u16, u16> {
         if has_body(&self.x) {
             return Err(415);
         }
@@ -358,7 +369,11 @@ impl Conn {
         if dir_uri && (t.starts_with(&s) && t.get(s.len()) == Some(&b'/')) {
             return Err(403);
         }
-        let dst = path(root, &t);
+        // nginx maps the destination like the URI: under the same alias.
+        if alias > t.len() {
+            return Err(500);
+        }
+        let dst = path(root, &t[alias..]);
         let (overwrite, dst_dir) = match fs::symlink_metadata(&dst) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (false, false),
             Err(e) => return Err(error(&e, 404)),

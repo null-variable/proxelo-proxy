@@ -120,6 +120,8 @@ pub(crate) struct Exchange {
     /// $document_root, $fastcgi_script_name and $fastcgi_path_info of a
     /// gateway request.
     pub doc_root: Vec<u8>,
+    /// The static route's alias length (see `phases::push_file`).
+    pub doc_alias: u32,
     /// Each upstream read goes to the client at once (nginx proxy_buffering
     /// off, or X-Accel-Buffering: no).
     pub unbuffered: bool,
@@ -258,6 +260,7 @@ impl Exchange {
             compression: None,
             vary: false,
             doc_root: Vec::new(),
+            doc_alias: 0,
             unbuffered: false,
             ignore_abort: false,
             client_gone: false,
@@ -354,6 +357,7 @@ impl Exchange {
         self.compression = None;
         self.vary = false;
         self.doc_root.clear();
+        self.doc_alias = 0;
         self.unbuffered = false;
         self.ignore_abort = false;
         self.client_gone = false;

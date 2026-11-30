@@ -216,9 +216,10 @@ impl<'s> Phases<'s> {
         let route = &self.site.routes[r as usize];
         self.route = Some(r);
         self.pages = &route.error_pages;
-        if let Action::Static { root, .. } = &route.action {
+        if let Action::Static { root, handlers, .. } = &route.action {
             x.doc_root.clear();
             x.doc_root.extend_from_slice(root);
+            x.doc_alias = handlers.alias;
         }
         x.compression = route.compression;
         x.filters.clone_from(&route.filters);
@@ -292,14 +293,14 @@ impl<'s> Phases<'s> {
                     // nginx's static handler opens it first; other methods
                     // are 405 at once.
                     if x.req.method == Method::Post && x.path.ends_with(b"/") {
-                        if let Static::Index = resolve_static(x, root, index) {
+                        if let Static::Index = resolve_static(x, root, handlers.alias, index) {
                             x.uri_changed = true;
                             return Err(Next::Server);
                         }
                         return Err(Next::Error(403));
                     }
                     if x.req.method == Method::Post && try_files.is_none() {
-                        match resolve_static(x, root, index) {
+                        match resolve_static(x, root, handlers.alias, index) {
                             Static::Status(s) => return Err(Next::Error(s)),
                             Static::Directory => return Ok(Outcome::Directory),
                             _ => {}
@@ -308,7 +309,7 @@ impl<'s> Phases<'s> {
                     return Err(Next::Error(405));
                 }
                 if let Some(t) = try_files
-                    && !self.try_files(x, root, t)
+                    && !self.try_files(x, root, handlers.alias, t)
                 {
                     return Err(match &t.fallback {
                         Fallback::Uri(u) => {
@@ -330,7 +331,7 @@ impl<'s> Phases<'s> {
                 }
                 if handlers.random_index
                     && x.path.ends_with(b"/")
-                    && crate::autoindex::random_file(x, root)
+                    && crate::autoindex::random_file(x, root, handlers.alias)
                 {
                     x.uri_changed = true;
                     self.note(|| format!("random_index {}", String::from_utf8_lossy(&x.path)));
@@ -339,14 +340,14 @@ impl<'s> Phases<'s> {
                 if handlers.flv
                     && !x.path.ends_with(b"/")
                     && let Some(start) = flv_start(x)
-                    && let Static::File(f, m) = resolve_static(x, root, index)
+                    && let Static::File(f, m) = resolve_static(x, root, handlers.alias, index)
                 {
                     if start < m.len() {
                         return Ok(Outcome::Flv(f, m, start));
                     }
                     return Ok(Outcome::File(f, m, false));
                 }
-                match resolve_static(x, root, index) {
+                match resolve_static(x, root, handlers.alias, index) {
                     Static::Status(403)
                         if x.path.ends_with(b"/") && handlers.autoindex.is_some() =>
                     {
@@ -533,15 +534,28 @@ impl<'s> Phases<'s> {
 
     /// nginx try_files: the first name that exists under `root` becomes the
     /// path; a name ending in `/` must be a directory, any other a file.
-    fn try_files(&mut self, x: &mut Exchange, root: &[u8], t: &TryFiles) -> bool {
+    fn try_files(&mut self, x: &mut Exchange, root: &[u8], alias: u32, t: &TryFiles) -> bool {
         for name in &t.files {
             expand(x, name);
             let file = &mut x.scratch;
+            // With alias nginx drops the location prefix from a name that
+            // starts with it, puts the rest right after the alias root, and
+            // the URI becomes the location prefix followed by that rest.
+            let prefix = alias as usize;
+            if prefix > x.path.len() {
+                return false;
+            }
+            if prefix != 0 && x.tmpl.starts_with(&x.path[..prefix]) {
+                x.tmpl.drain(..prefix);
+            }
             file.clear();
             file.extend_from_slice(root);
             file.extend_from_slice(&x.tmpl);
             let dir = x.tmpl.ends_with(b"/");
             if std::fs::metadata(OsStr::from_bytes(file)).is_ok_and(|m| m.is_dir() == dir) {
+                if prefix != 0 {
+                    x.tmpl.splice(0..0, x.path[..prefix].iter().copied());
+                }
                 if x.tmpl != x.path {
                     std::mem::swap(&mut x.path, &mut x.tmpl);
                 }
@@ -637,12 +651,26 @@ fn flv_start(x: &Exchange) -> Option<u64> {
     std::str::from_utf8(v).ok()?.parse().ok().filter(|&n| n > 0)
 }
 
+/// The file system path of `uri`: nginx root + uri, or with alias the root
+/// in place of the first `alias` bytes of uri. False, as nginx's 500, when
+/// uri is shorter than the aliased part.
+pub(crate) fn push_file(out: &mut Vec<u8>, root: &[u8], alias: u32, uri: &[u8]) -> bool {
+    let cut = alias as usize;
+    if cut > uri.len() {
+        return false;
+    }
+    out.clear();
+    out.extend_from_slice(root);
+    out.extend_from_slice(&uri[cut..]);
+    true
+}
+
 /// nginx `root` + `index`. The file system path is left in `scratch`.
-fn resolve_static(x: &mut Exchange, root: &[u8], index: &[Box<[u8]>]) -> Static {
+fn resolve_static(x: &mut Exchange, root: &[u8], alias: u32, index: &[Box<[u8]>]) -> Static {
     let file = &mut x.scratch;
-    file.clear();
-    file.extend_from_slice(root);
-    file.extend_from_slice(&x.path);
+    if !push_file(file, root, alias, &x.path) {
+        return Static::Status(500);
+    }
     if x.path.ends_with(b"/") {
         let dir = file.len();
         for name in index {

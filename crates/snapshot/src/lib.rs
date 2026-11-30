@@ -20,8 +20,8 @@ mod wasm;
 use std::fmt;
 
 pub use access::{
-    Access, AccessRule, Bandwidth, BasicAuth, BasicUser, Cidr, ConnZone, ForwardAuth, RateZone,
-    RealIp, allowed,
+    Access, AccessRule, Bandwidth, BasicAuth, BasicUser, Cidr, ConnZone, ForwardAuth, LimitExcept,
+    RateZone, RealIp, allowed,
 };
 pub use auth::{Jwt, Key, KeyKind, Oidc, SessionKey, Url, parse_jwks};
 pub use cache::{Cache, CacheZone, Ignore as CacheIgnore, Stale, Valid};

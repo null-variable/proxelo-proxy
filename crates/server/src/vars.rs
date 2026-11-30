@@ -441,8 +441,12 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         }
         Var::DocumentRoot => out.extend_from_slice(&x.doc_root),
         Var::RequestFilename => {
-            out.extend_from_slice(&x.doc_root);
-            out.extend_from_slice(&x.path);
+            // nginx leaves it empty when the path is shorter than the alias.
+            let cut = x.doc_alias as usize;
+            if cut <= x.path.len() {
+                out.extend_from_slice(&x.doc_root);
+                out.extend_from_slice(&x.path[cut..]);
+            }
         }
         Var::ContentLength => match x.request_header(b"content-length") {
             Some(v) => out.extend_from_slice(v),

@@ -663,6 +663,9 @@ pub struct StaticHandlers {
     pub dav: Option<Dav>,
     pub flv: bool,
     pub mp4: Option<Mp4>,
+    /// nginx alias: the length of the location prefix the root replaces.
+    /// The root is then kept as written, trailing `/` included.
+    pub alias: u32,
 }
 
 /// nginx mp4 settings.
@@ -1645,7 +1648,11 @@ impl SiteBuilder<'_> {
                     return Err(self.err(format!("{at}.dav.access"), "must be at most 0777"));
                 }
                 Action::Static {
-                    root: st.root.trim_end_matches('/').as_bytes().into(),
+                    root: if st.alias != 0 {
+                        st.root.as_bytes().into()
+                    } else {
+                        st.root.trim_end_matches('/').as_bytes().into()
+                    },
                     index: st.index.iter().map(|i| i.as_bytes().into()).collect(),
                     try_files,
                     handlers: Box::new(StaticHandlers {
@@ -1679,6 +1686,7 @@ impl SiteBuilder<'_> {
                             },
                             start_key_frame: m.start_key_frame,
                         }),
+                        alias: st.alias,
                     }),
                 }
             }

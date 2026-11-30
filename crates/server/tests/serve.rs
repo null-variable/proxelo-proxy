@@ -2077,3 +2077,151 @@ fn stream_proxy_protocol_and_realip() {
         "{got:?}"
     );
 }
+
+#[test]
+fn alias_limit_except_satisfy() {
+    use path_match::Kind::Prefix;
+    let root = www();
+    // /files/ is served from <www>/docs/ with nginx alias.
+    let mut docs = root.join("docs").to_str().unwrap().to_string();
+    docs.push('/');
+    let alias = |prefix: &str, try_files: Option<ir::TryFiles>| {
+        let mut r = route(
+            Prefix,
+            prefix,
+            action::Kind::Static(StaticAction {
+                root: docs.clone(),
+                index: vec!["index.html".into()],
+                alias: prefix.len() as u32,
+                try_files,
+                ..Default::default()
+            }),
+        );
+        r.id = prefix.into();
+        r
+    };
+    let files = alias("/files/", None);
+    let exact = alias(
+        "/only/",
+        Some(ir::TryFiles {
+            files: vec!["$uri".into()],
+            fallback: Some(ir::try_files::Fallback::Status(404)),
+        }),
+    );
+    let tried = alias(
+        "/tried/",
+        Some(ir::TryFiles {
+            files: vec!["$uri".into(), "/index.html".into()],
+            fallback: Some(ir::try_files::Fallback::Status(404)),
+        }),
+    );
+    // 10.0.0.0/8 or alice:secret, with a 300 ms auth_delay; GET is open.
+    let user = ir::BasicAuth {
+        realm: "r".into(),
+        users: vec![ir::BasicUser {
+            name: "alice".into(),
+            hash: "{PLAIN}secret".into(),
+        }],
+    };
+    let guarded = ir::Access {
+        rules: vec![
+            ir::AccessRule {
+                allow: true,
+                cidr: "10.0.0.0/8".into(),
+            },
+            ir::AccessRule {
+                allow: false,
+                cidr: String::new(),
+            },
+        ],
+        basic_auth: Some(user),
+        satisfy_any: true,
+        auth_delay_ms: 300,
+        ..Default::default()
+    };
+    let mut admin = route(
+        Prefix,
+        "/admin/",
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: "admin".into(),
+        }),
+    );
+    admin.access = Some(ir::Access {
+        limit_except: Some(Box::new(ir::LimitExcept {
+            methods: vec!["GET".into()],
+            access: Some(Box::new(guarded)),
+        })),
+        ..Default::default()
+    });
+    let snap = snapshot(vec![files, exact, tried, admin], vec![]);
+    let (_, addr) = start(&snap);
+    let host = "Host: example.com\r\n";
+
+    let (h, b) = get(addr, &format!("GET /files/ HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!((status(&h), &b[..]), (200, &b"docs"[..]), "{h}");
+    let (h, b) = get(
+        addr,
+        &format!("GET /files/index.html HTTP/1.1\r\n{host}\r\n"),
+    );
+    assert_eq!((status(&h), &b[..]), (200, &b"docs"[..]), "{h}");
+    // The file is looked up under the alias, not the prefix: docs/ has no
+    // a b.txt.
+    let (h, _) = get(
+        addr,
+        &format!("GET /files/a%20b.txt HTTP/1.1\r\n{host}\r\n"),
+    );
+    assert_eq!(status(&h), 404, "{h}");
+    // try_files names are under the alias directory; the URI keeps the
+    // location prefix.
+    let (h, b) = get(addr, &format!("GET /tried/nope HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!((status(&h), &b[..]), (200, &b"docs"[..]), "{h}");
+    // $uri starts with the location prefix, which nginx drops before the
+    // alias root.
+    let (h, b) = get(
+        addr,
+        &format!("GET /only/index.html HTTP/1.1\r\n{host}\r\n"),
+    );
+    assert_eq!((status(&h), &b[..]), (200, &b"docs"[..]), "{h}");
+
+    // limit_except GET: GET and HEAD pass, other methods need the address
+    // or the password.
+    let (h, _) = get(addr, &format!("GET /admin/ HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 200, "{h}");
+    let mut c = client(addr);
+    write!(
+        c,
+        "HEAD /admin/ HTTP/1.1\r\n{host}Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let (h, _) = read_response_to(&mut c, true);
+    assert_eq!(status(&h), 200, "{h}");
+    let started = std::time::Instant::now();
+    let (h, _) = get(
+        addr,
+        &format!("POST /admin/ HTTP/1.1\r\n{host}Content-Length: 0\r\n\r\n"),
+    );
+    assert_eq!(status(&h), 401, "{h}");
+    assert!(h.contains("WWW-Authenticate: Basic realm=\"r\"\r\n"), "{h}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "{:?}",
+        started.elapsed()
+    );
+    // satisfy any: the password alone is enough though the address is
+    // denied, and no challenge is sent.
+    let started = std::time::Instant::now();
+    let (h, b) = get(
+        addr,
+        &format!(
+            "POST /admin/ HTTP/1.1\r\n{host}Authorization: Basic YWxpY2U6c2VjcmV0\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
+    assert_eq!((status(&h), &b[..]), (200, &b"admin"[..]), "{h}");
+    assert!(!h.contains("WWW-Authenticate"), "{h}");
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        started.elapsed()
+    );
+}

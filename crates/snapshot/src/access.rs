@@ -149,6 +149,29 @@ pub struct Access {
     pub oidc: Option<crate::auth::Oidc>,
     pub wasm: Box<[crate::wasm::WasmFilter]>,
     pub forward_auth: Option<ForwardAuth>,
+    /// nginx satisfy any: one allowing check is enough.
+    pub satisfy_any: bool,
+    /// nginx auth_delay before a 401.
+    pub auth_delay: Duration,
+    /// nginx limit_except.
+    pub limit_except: Option<Box<LimitExcept>>,
+}
+
+/// Requests whose method is not in `methods` use `access` (nginx
+/// limit_except).
+#[derive(Debug)]
+pub struct LimitExcept {
+    /// Uppercase; GET also allows HEAD.
+    pub methods: Box<[Box<[u8]>]>,
+    pub access: Access,
+}
+
+impl LimitExcept {
+    /// Whether `method` is outside the list, so `access` applies.
+    pub fn applies(&self, method: &[u8]) -> bool {
+        let listed = |m: &[u8]| self.methods.iter().any(|x| **x == *m);
+        !(listed(method) || method == b"HEAD" && listed(b"GET"))
+    }
 }
 
 impl Access {
@@ -161,6 +184,7 @@ impl Access {
             && self.oidc.is_none()
             && self.wasm.is_empty()
             && self.forward_auth.is_none()
+            && self.limit_except.is_none()
     }
 
     /// nginx allow/deny: the first rule that matches decides.
@@ -349,6 +373,38 @@ pub(crate) fn access(
             })
             .collect::<Result<_, _>>()?,
         forward_auth,
+        satisfy_any: a.satisfy_any,
+        auth_delay: Duration::from_millis(a.auth_delay_ms.into()),
+        limit_except: match &a.limit_except {
+            None => None,
+            Some(l) => {
+                if l.methods.is_empty() {
+                    return Err(("limit_except.methods".into(), "must list a method".into()));
+                }
+                let inner = l
+                    .access
+                    .as_ref()
+                    .map(|a| access(a, rate_zones, conn_zones, upstreams, wasm_modules, names));
+                let inner = match inner {
+                    None => Access::default(),
+                    Some(r) => r.map_err(|(f, e)| (format!("limit_except.access.{f}"), e))?,
+                };
+                if inner.limit_except.is_some() {
+                    return Err((
+                        "limit_except.access.limit_except".into(),
+                        "cannot nest".into(),
+                    ));
+                }
+                Some(Box::new(LimitExcept {
+                    methods: l
+                        .methods
+                        .iter()
+                        .map(|m| m.to_ascii_uppercase().into_bytes().into())
+                        .collect(),
+                    access: inner,
+                }))
+            }
+        },
     })
 }
 

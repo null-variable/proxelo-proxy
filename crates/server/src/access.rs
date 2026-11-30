@@ -195,7 +195,30 @@ impl Conn {
         route: u32,
     ) -> Result<(), u16> {
         let rt = &active.rt;
-        let a = &rt.sites[site as usize].routes[route as usize].access;
+        let mut a = &rt.sites[site as usize].routes[route as usize].access;
+        // nginx limit_except: the inner location's settings replace the
+        // route's for methods outside the list.
+        if let Some(l) = &a.limit_except
+            && l.applies(self.x.req.method_span.get(&self.x.head))
+        {
+            a = &l.access;
+        }
+        let r = self.checks(active, site, route, a).await;
+        if r == Err(401) && !a.auth_delay.is_zero() {
+            tokio::time::sleep(a.auth_delay).await;
+        }
+        r
+    }
+
+    /// The access checks of `a` in nginx phase order.
+    async fn checks(
+        &mut self,
+        active: &Active,
+        site: u32,
+        route: u32,
+        a: &Access,
+    ) -> Result<(), u16> {
+        let rt = &active.rt;
         if !self.x.limited && (!a.rate_limits.is_empty() || !a.conn_limits.is_empty()) {
             self.x.limited = true;
             match crate::limits::rate(&mut self.x, rt, &active.zones, &a.rate_limits) {
@@ -211,6 +234,9 @@ impl Conn {
                 &mut self.holds,
             )?;
         }
+        if a.satisfy_any {
+            return self.satisfy_any(active, site, route, a).await;
+        }
         check(&mut self.x, a)?;
         if let Some(j) = &a.jwt {
             crate::jwt::check(&mut self.x, j).await?;
@@ -224,6 +250,64 @@ impl Conn {
         }
         if let Some(f) = &a.forward_auth {
             self.forward_auth(active, f).await?;
+        }
+        Ok(())
+    }
+
+    /// nginx satisfy any over the access modules, in phase order: the first
+    /// that allows ends the phase. Denials are remembered, a 401 over a 403,
+    /// and answered when none allows. Errors other than 401 and 403 end it
+    /// at once.
+    async fn satisfy_any(
+        &mut self,
+        active: &Active,
+        site: u32,
+        route: u32,
+        a: &Access,
+    ) -> Result<(), u16> {
+        let mut denied = 0u16;
+        let tally = |r: Result<(), u16>, denied: &mut u16| -> Result<bool, u16> {
+            match r {
+                Ok(()) => Ok(true),
+                Err(s @ (401 | 403)) => {
+                    if *denied != 401 {
+                        *denied = s;
+                    }
+                    Ok(false)
+                }
+                Err(s) => Err(s),
+            }
+        };
+        let mut allowed = false;
+        if !a.rules.is_empty() {
+            let r = if a.allows(self.x.peer.ip()) {
+                Ok(())
+            } else {
+                Err(403)
+            };
+            allowed = tally(r, &mut denied)?;
+        }
+        if !allowed && let Some(b) = &a.basic_auth {
+            allowed = tally(basic(&mut self.x, b), &mut denied)?;
+        }
+        if !allowed && let Some(j) = &a.jwt {
+            allowed = tally(crate::jwt::check(&mut self.x, j).await, &mut denied)?;
+        }
+        if !allowed && let Some(o) = &a.oidc {
+            allowed = tally(crate::oidc::check(&mut self.x, o).await, &mut denied)?;
+        }
+        if !allowed && let Some(f) = &a.forward_auth {
+            allowed = tally(self.forward_auth(active, f).await, &mut denied)?;
+        }
+        if allowed {
+            // nginx drops the challenge of a module that asked before.
+            self.x.auth_header.clear();
+        } else if denied != 0 {
+            return Err(denied);
+        }
+        if !a.wasm.is_empty() {
+            let plugins = &active.wasm[site as usize][route as usize];
+            self.wasm_request(plugins).await?;
         }
         Ok(())
     }
