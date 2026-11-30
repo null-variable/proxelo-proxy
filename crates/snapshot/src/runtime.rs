@@ -13,7 +13,7 @@ use openssl::x509::X509;
 use pcre2::bytes::{CaptureLocations, Regex, RegexBuilder};
 use proxelo_api::snapshot::v1::{
     self as ir, NextUpstream, action, error_page, host_match, listener_tls, path_match, rewrite,
-    try_files, upstream,
+    rewrite_if, try_files, upstream,
 };
 
 use crate::access::{self, Access, Bandwidth, ConnZone, RateZone, RealIp};
@@ -558,8 +558,50 @@ pub enum RewriteFlag {
     Permanent,
 }
 
+/// One nginx rewrite module directive.
 #[derive(Debug)]
-pub struct Rewrite {
+pub enum Rewrite {
+    Rule(RewriteRule),
+    If(RewriteIf),
+    /// Sets the lookup slot `var` (a set variable) to `value`.
+    Set {
+        var: u32,
+        value: Template,
+    },
+    Break,
+    Return(Return),
+}
+
+/// nginx if: `then` runs when `cond` holds (or fails, with `negate`).
+#[derive(Debug)]
+pub struct RewriteIf {
+    pub cond: RewriteCond,
+    pub negate: bool,
+    pub then: Box<[Rewrite]>,
+}
+
+#[derive(Debug)]
+pub enum RewriteCond {
+    /// Neither empty nor "0".
+    Truth(Template),
+    Equal(Template, Template),
+    /// The captures of a match replace the request's.
+    Regex(Template, Pattern),
+    File(Template, FileTest),
+}
+
+/// nginx -f, -d, -e and -x.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTest {
+    File,
+    Directory,
+    Exists,
+    Executable,
+}
+
+/// nginx rewrite: regex, replacement and flag.
+#[derive(Debug)]
+pub struct RewriteRule {
     pub regex: Pattern,
     /// Without a trailing `?`.
     pub replacement: Template,
@@ -1071,7 +1113,7 @@ impl Runtime {
     /// from `resolved`. A `resolve` target missing there is resolved now; one
     /// that does not resolve has no addresses until it does, as in nginx.
     pub fn build_with(snap: &ir::Snapshot, resolved: &Resolved) -> Result<Self, BuildError> {
-        let (lookups, names) = lookup::build(&snap.lookups)
+        let (lookups, names) = lookup::build(&snap.variables, &snap.lookups)
             .map_err(|(field, error)| BuildError::Field { field, error })?;
         let mut compressions = Vec::new();
         let default_http = Arc::new(Http::default());
@@ -1125,6 +1167,7 @@ impl Runtime {
                 wasm_modules: snap.wasm_modules.len(),
                 cache_zones: snap.cache_zones.len(),
                 names: &names,
+                set_vars: snap.variables.len(),
                 compressions: &mut compressions,
                 default_http: &default_http,
             };
@@ -1394,6 +1437,8 @@ struct SiteBuilder<'a> {
     cache_zones: usize,
     /// Lookup variable names templates may use.
     names: &'a [Box<str>],
+    /// The first this many names are set variables.
+    set_vars: usize,
     /// Compression settings built so far, shared across sites.
     compressions: &'a mut Vec<Compression>,
     /// nginx's core defaults, shared by every route without its own.
@@ -1743,15 +1788,20 @@ impl SiteBuilder<'_> {
     fn rewrites(&self, rs: &[ir::Rewrite], at: &str) -> Result<Box<[Rewrite]>, BuildError> {
         rs.iter()
             .enumerate()
-            .map(|(i, r)| {
-                let at = format!("{at}[{i}]");
+            .map(|(i, r)| self.rewrite(r, &format!("{at}[{i}]")))
+            .collect()
+    }
+
+    fn rewrite(&self, r: &ir::Rewrite, at: &str) -> Result<Rewrite, BuildError> {
+        Ok(match &r.step {
+            None => {
                 let regex = Pattern::new(&r.regex, false)
                     .map_err(|e| self.err(format!("{at}.regex"), e))?;
                 let (repl, add_args) = match r.replacement.strip_suffix('?') {
                     Some(rest) => (rest, false),
                     None => (r.replacement.as_str(), true),
                 };
-                Ok(Rewrite {
+                Rewrite::Rule(RewriteRule {
                     regex,
                     replacement: self.template(repl, &format!("{at}.replacement"))?,
                     flag: match r.flag() {
@@ -1766,8 +1816,54 @@ impl SiteBuilder<'_> {
                         .iter()
                         .any(|p| r.replacement.starts_with(p)),
                 })
-            })
-            .collect()
+            }
+            Some(rewrite::Step::Break(_)) => Rewrite::Break,
+            Some(rewrite::Step::Return(ret)) => {
+                Rewrite::Return(self.ret(ret, &format!("{at}.return"))?)
+            }
+            Some(rewrite::Step::Set(set)) => {
+                let var = self
+                    .names
+                    .iter()
+                    .position(|n| **n == *set.name)
+                    .filter(|&v| v < self.set_vars)
+                    .ok_or_else(|| {
+                        self.err(
+                            format!("{at}.set.name"),
+                            format!("${} is not a set variable", set.name),
+                        )
+                    })?;
+                Rewrite::Set {
+                    var: var as u32,
+                    value: self.template(&set.value, &format!("{at}.set.value"))?,
+                }
+            }
+            Some(rewrite::Step::If(c)) => {
+                let at = format!("{at}.if");
+                let value = self.template(&c.value, &format!("{at}.value"))?;
+                let cond = match c.op() {
+                    rewrite_if::Op::Unspecified => RewriteCond::Truth(value),
+                    rewrite_if::Op::Equal => RewriteCond::Equal(
+                        value,
+                        self.template(&c.operand, &format!("{at}.operand"))?,
+                    ),
+                    rewrite_if::Op::Regex => RewriteCond::Regex(
+                        value,
+                        Pattern::new(&c.operand, c.caseless)
+                            .map_err(|e| self.err(format!("{at}.operand"), e))?,
+                    ),
+                    rewrite_if::Op::File => RewriteCond::File(value, FileTest::File),
+                    rewrite_if::Op::Directory => RewriteCond::File(value, FileTest::Directory),
+                    rewrite_if::Op::Exists => RewriteCond::File(value, FileTest::Exists),
+                    rewrite_if::Op::Executable => RewriteCond::File(value, FileTest::Executable),
+                };
+                Rewrite::If(RewriteIf {
+                    cond,
+                    negate: c.negate,
+                    then: self.rewrites(&c.then, &format!("{at}.then"))?,
+                })
+            }
+        })
     }
 
     fn error_pages(&self, eps: &[ir::ErrorPage], at: &str) -> Result<Box<[ErrorPage]>, BuildError> {

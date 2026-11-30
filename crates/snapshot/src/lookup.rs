@@ -29,6 +29,8 @@ pub struct Lookup {
 
 #[derive(Debug)]
 pub enum Table {
+    /// nginx set: no value until a rewrite step sets it.
+    Set,
     Map(MapTable),
     Geo(GeoTable),
     Split(SplitTable),
@@ -197,10 +199,29 @@ fn valid_name(name: &str) -> bool {
 /// The lookups and their names, which templates resolve against.
 pub(crate) type Built = (Box<[Lookup]>, Box<[Box<str>]>);
 
-/// Builds the lookups in order. Each may use only the ones before it.
-pub(crate) fn build(list: &[ir::Lookup]) -> Result<Built, Invalid> {
-    let mut names: Vec<Box<str>> = Vec::with_capacity(list.len());
-    let mut out = Vec::with_capacity(list.len());
+/// Builds the set variables `vars`, then the lookups in order. Each lookup
+/// may use the set variables and the lookups before it.
+pub(crate) fn build(vars: &[String], list: &[ir::Lookup]) -> Result<Built, Invalid> {
+    let mut names: Vec<Box<str>> = Vec::with_capacity(vars.len() + list.len());
+    let mut out = Vec::with_capacity(vars.len() + list.len());
+    for (i, v) in vars.iter().enumerate() {
+        let at = format!("variables[{i}]");
+        if !valid_name(v) {
+            return Err((at, "must be lowercase letters, digits and '_'".into()));
+        }
+        if template::is_builtin(v) {
+            return Err((at, format!("${v} is a built-in variable")));
+        }
+        if names.iter().any(|n| **n == **v) {
+            return Err((at, format!("${v} is defined twice")));
+        }
+        names.push(v.as_str().into());
+        out.push(Lookup {
+            name: v.as_str().into(),
+            source: Template::default(),
+            table: Table::Set,
+        });
+    }
     for (i, l) in list.iter().enumerate() {
         let at = |f: &str| format!("lookups[{i}].{f}");
         if !valid_name(&l.name) {
@@ -388,14 +409,17 @@ mod tests {
     #[test]
     fn map_order() {
         use lookup_map_entry::Kind::*;
-        let (ls, _) = build(&[map(
-            vec![
-                entry(Regex, "^/a/(.*)$", "re:$1"),
-                entry(Exact, "/A/x", "exact"),
-                entry(RegexCi, "^/B", "ci"),
-            ],
-            false,
-        )])
+        let (ls, _) = build(
+            &[],
+            &[map(
+                vec![
+                    entry(Regex, "^/a/(.*)$", "re:$1"),
+                    entry(Exact, "/A/x", "exact"),
+                    entry(RegexCi, "^/B", "ci"),
+                ],
+                false,
+            )],
+        )
         .unwrap();
         let Table::Map(t) = &ls[0].table else {
             panic!()
@@ -417,15 +441,18 @@ mod tests {
     #[test]
     fn map_hostnames() {
         use lookup_map_entry::Kind::Exact;
-        let (ls, _) = build(&[map(
-            vec![
-                entry(Exact, "example.com", "exact"),
-                entry(Exact, "*.example.com", "star"),
-                entry(Exact, ".example.org", "dot"),
-                entry(Exact, "www.example.*", "tail"),
-            ],
-            true,
-        )])
+        let (ls, _) = build(
+            &[],
+            &[map(
+                vec![
+                    entry(Exact, "example.com", "exact"),
+                    entry(Exact, "*.example.com", "star"),
+                    entry(Exact, ".example.org", "dot"),
+                    entry(Exact, "www.example.*", "tail"),
+                ],
+                true,
+            )],
+        )
         .unwrap();
         let Table::Map(t) = &ls[0].table else {
             panic!()
@@ -446,19 +473,22 @@ mod tests {
             cidr: cidr.into(),
             value: value.into(),
         };
-        let (ls, _) = build(&[ir::Lookup {
-            name: "g".into(),
-            source: String::new(),
-            kind: Some(lookup::Kind::Geo(ir::LookupGeo {
-                entries: vec![
-                    geo("10.0.0.0/8", "ten"),
-                    geo("10.1.0.0/16", "ten-one"),
-                    geo("2001:db8::/32", "doc"),
-                    geo("255.255.255.255", "none"),
-                ],
-                default: "other".into(),
-            })),
-        }])
+        let (ls, _) = build(
+            &[],
+            &[ir::Lookup {
+                name: "g".into(),
+                source: String::new(),
+                kind: Some(lookup::Kind::Geo(ir::LookupGeo {
+                    entries: vec![
+                        geo("10.0.0.0/8", "ten"),
+                        geo("10.1.0.0/16", "ten-one"),
+                        geo("2001:db8::/32", "doc"),
+                        geo("255.255.255.255", "none"),
+                    ],
+                    default: "other".into(),
+                })),
+            }],
+        )
         .unwrap();
         let Table::Geo(t) = &ls[0].table else {
             panic!()
@@ -484,13 +514,16 @@ mod tests {
             basis_points: bp,
             value: v.into(),
         };
-        let (ls, _) = build(&[ir::Lookup {
-            name: "s".into(),
-            source: "$remote_addr".into(),
-            kind: Some(lookup::Kind::Split(ir::LookupSplit {
-                parts: vec![part(5000, "a"), part(2500, "b"), part(0, "c")],
-            })),
-        }])
+        let (ls, _) = build(
+            &[],
+            &[ir::Lookup {
+                name: "s".into(),
+                source: "$remote_addr".into(),
+                kind: Some(lookup::Kind::Split(ir::LookupSplit {
+                    parts: vec![part(5000, "a"), part(2500, "b"), part(0, "c")],
+                })),
+            }],
+        )
         .unwrap();
         let Table::Split(t) = &ls[0].table else {
             panic!()
@@ -505,7 +538,7 @@ mod tests {
     fn names_and_order() {
         let mut l = map(vec![], false);
         l.name = "host".into();
-        assert!(build(&[l]).is_err());
+        assert!(build(&[], &[l]).is_err());
         let a = ir::Lookup {
             name: "a".into(),
             source: "$b".into(),
@@ -517,12 +550,12 @@ mod tests {
             ..map(vec![], false)
         };
         // $b is not defined before a.
-        assert!(build(&[a, b.clone()]).is_err());
+        assert!(build(&[], &[a, b.clone()]).is_err());
         let a = ir::Lookup {
             name: "a".into(),
             ..map(vec![], false)
         };
-        let (_, names) = build(&[a, b]).unwrap();
+        let (_, names) = build(&[], &[a, b]).unwrap();
         assert_eq!(names.len(), 2);
     }
 }

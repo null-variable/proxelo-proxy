@@ -35,11 +35,11 @@ pub use http::{Http, IfModifiedSince, KeepaliveDisable, RequestHead, ServerToken
 pub use lookup::{GeoTable, Lookup, MapTable, SplitTable, Table, murmur2};
 pub use runtime::{
     AccessLog, Action, Autoindex, AutoindexFormat, Balancing, BuildError, Captures, Certificate,
-    CheckKind, ClientAuth, ClientAuthMode, Dav, ErrorPage, ErrorTarget, Fallback, Gateway,
-    GatewayParam, GatewayProtocol, HeaderOps, HeaderValue, HealthCheck, Listener, ListenerTls,
-    MatchError, Memcached, Mp4, NextOn, Pattern, Proxy, Resolved, Return, Rewrite, RewriteFlag,
-    Route, Runtime, Site, StaticHandlers, Sticky, StickyCookie, Stream, StreamRoute, Target,
-    TryFiles, Upstream, UpstreamTls, discovered_key,
+    CheckKind, ClientAuth, ClientAuthMode, Dav, ErrorPage, ErrorTarget, Fallback, FileTest,
+    Gateway, GatewayParam, GatewayProtocol, HeaderOps, HeaderValue, HealthCheck, Listener,
+    ListenerTls, MatchError, Memcached, Mp4, NextOn, Pattern, Proxy, Resolved, Return, Rewrite,
+    RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime, Site, StaticHandlers, Sticky,
+    StickyCookie, Stream, StreamRoute, Target, TryFiles, Upstream, UpstreamTls, discovered_key,
 };
 pub use template::{Part, Template, Var, variable};
 pub use wasm::{WasmFilter, WasmModule, hex};
@@ -187,6 +187,7 @@ impl SiteCheck {
             Some(action::Kind::Memcached(m)) => self.upstream(m.proxy.as_ref(), at, "memcached")?,
             Some(action::Kind::Grpc(g)) => self.upstream(g.proxy.as_ref(), at, "grpc")?,
         }
+        check_rewrites(&route.rewrites, &format!("{at}.rewrites"))?;
         self.error_pages(&route.error_pages, &format!("{at}.error_pages"))?;
         if route.access_log.is_some_and(|l| l as usize >= self.logs) {
             return Err((format!("{at}.access_log"), "no such access log"));
@@ -219,6 +220,19 @@ impl SiteCheck {
         }
         Ok(())
     }
+}
+
+/// The return steps of rewrites, also inside ifs.
+fn check_rewrites(rs: &[proxelo_api::snapshot::v1::Rewrite], at: &str) -> Result<(), Invalid> {
+    use proxelo_api::snapshot::v1::rewrite::Step;
+    for (i, r) in rs.iter().enumerate() {
+        match &r.step {
+            Some(Step::Return(ret)) => check_return(ret, format!("{at}[{i}].return"))?,
+            Some(Step::If(c)) => check_rewrites(&c.then, &format!("{at}[{i}].if.then"))?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn check_return(r: &ReturnAction, at: String) -> Result<(), Invalid> {
@@ -406,6 +420,7 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
                 if let Some(r) = &site.r#return {
                     check_return(r, "return".into())?;
                 }
+                check_rewrites(&site.rewrites, "rewrites")?;
                 v.error_pages(&site.error_pages, "error_pages")
             })
             .map_err(|(field, error)| at(field, error))?;

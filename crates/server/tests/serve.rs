@@ -1062,6 +1062,7 @@ fn charset_table() {
         regex: "^/gz/(.*)$".into(),
         replacement: "/$1".into(),
         flag: ir::rewrite::Flag::Break.into(),
+        ..Default::default()
     }];
     gz.compression = Some(ir::Compression {
         encodings: vec![ir::compression::Encoding::Gzip.into()],
@@ -1492,4 +1493,121 @@ fn error_page_recursion_and_conditionals() {
         &format!("GET /docs/index.html HTTP/1.1\r\n{host}{later}\r\n"),
     );
     assert_eq!(status(&h), 200, "{h}");
+}
+
+#[test]
+fn rewrite_if_set_break_return() {
+    use ir::rewrite::Step;
+    use ir::rewrite_if::Op;
+    use path_match::Kind::Prefix;
+    let root = www();
+    let ret = |status: u32, text: &str| ir::Rewrite {
+        step: Some(Step::Return(ir::ReturnAction {
+            status,
+            text: text.into(),
+        })),
+        ..Default::default()
+    };
+    let cond_ci =
+        |op: Op, value: &str, operand: &str, negate: bool, caseless: bool, then| ir::Rewrite {
+            step: Some(Step::If(ir::RewriteIf {
+                op: op.into(),
+                value: value.into(),
+                operand: operand.into(),
+                negate,
+                caseless,
+                then,
+            })),
+            ..Default::default()
+        };
+    let cond = |op: Op, value: &str, operand: &str, negate: bool, then: Vec<ir::Rewrite>| {
+        cond_ci(op, value, operand, negate, false, then)
+    };
+    let set = |name: &str, value: &str| ir::Rewrite {
+        step: Some(Step::Set(ir::RewriteSet {
+            name: name.into(),
+            value: value.into(),
+        })),
+        ..Default::default()
+    };
+    let rule = |regex: &str, replacement: &str| ir::Rewrite {
+        regex: regex.into(),
+        replacement: replacement.into(),
+        ..Default::default()
+    };
+    let mut r = route(
+        Prefix,
+        "/",
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: "end $who $uri".into(),
+        }),
+    );
+    let file = format!("{}/index.html", root.display());
+    r.rewrites = vec![
+        set("who", "anon"),
+        cond(
+            Op::Equal,
+            "$arg_user",
+            "",
+            true,
+            vec![set("who", "$arg_user")],
+        ),
+        cond(
+            Op::Regex,
+            "$http_user_agent",
+            "^curl/(\\d+)",
+            false,
+            vec![ret(200, "curl $1")],
+        ),
+        cond(Op::File, &file, "", false, vec![set("who", "$who+file")]),
+        cond(Op::Directory, &file, "", false, vec![ret(500, "not a dir")]),
+        cond(
+            Op::Unspecified,
+            "$arg_stop",
+            "",
+            false,
+            vec![ir::Rewrite {
+                step: Some(Step::Break(true)),
+                ..Default::default()
+            }],
+        ),
+        rule("^/old/(.*)$", "/new/$1"),
+        cond_ci(
+            Op::Regex,
+            "$uri",
+            "^/NEW/",
+            false,
+            true,
+            vec![ret(200, "caseless $uri")],
+        ),
+        ret(200, "fell through $who $uri"),
+    ];
+    let mut snap = snapshot(vec![r], vec![]);
+    snap.variables = vec!["who".into()];
+    let (_, addr) = start(&snap);
+    let host = "Host: example.com\r\n";
+    let body = |req: &str| get(addr, &format!("{req}\r\n{host}\r\n")).1;
+
+    assert_eq!(body("GET /x HTTP/1.1"), b"fell through anon+file /x");
+    assert_eq!(body("GET /x?user=bo HTTP/1.1"), b"fell through bo+file /x");
+    assert_eq!(
+        get(
+            addr,
+            &format!("GET /x HTTP/1.1\r\n{host}User-Agent: curl/8\r\n\r\n")
+        )
+        .1,
+        b"curl 8"
+    );
+    // break leaves the rewrites; the action answers.
+    assert_eq!(body("GET /x?stop=1 HTTP/1.1"), b"end anon+file /x");
+    // A rewrite without a flag continues; ~* is caseless.
+    assert_eq!(body("GET /old/a HTTP/1.1"), b"caseless /new/a");
+    // set is per request.
+    assert_eq!(body("GET /x HTTP/1.1"), b"fell through anon+file /x");
+
+    // A set of an undeclared variable is rejected.
+    let mut bad = snap.clone();
+    bad.variables.clear();
+    assert!(Runtime::build(&bad).is_err());
 }

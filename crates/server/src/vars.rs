@@ -136,6 +136,11 @@ fn lookup(x: &mut Exchange, i: u32) -> (u32, u32) {
     src.clear();
     expand_into(x, &l.source, &mut src, None);
     match &l.table {
+        // Not set in this request.
+        Table::Set => {
+            x.lookup_src = src;
+            return (0, 0);
+        }
         Table::Map(t) => {
             let n = src.len();
             src.extend_from_within(..n);
@@ -178,6 +183,20 @@ fn lookup(x: &mut Exchange, i: u32) -> (u32, u32) {
         *slot = Some(span);
     }
     span
+}
+
+/// nginx set: gives the set variable in lookup slot `i` the expansion of
+/// `t`. Lookups computed before keep their values, as nginx caches them.
+pub(crate) fn set_var(x: &mut Exchange, i: u32, t: &Template) {
+    let mut src = std::mem::take(&mut x.lookup_src);
+    src.clear();
+    expand_into(x, t, &mut src, None);
+    let start = x.lookup_buf.len() as u32;
+    x.lookup_buf.extend_from_slice(&src);
+    x.lookup_src = src;
+    if let Some(slot) = x.lookup_vals.get_mut(i as usize) {
+        *slot = Some((start, x.lookup_buf.len() as u32));
+    }
 }
 
 fn secs(out: &mut Vec<u8>, s: f64) {

@@ -15,8 +15,8 @@ use std::os::unix::ffi::OsStrExt;
 
 use proxelo_http1::Method;
 use proxelo_snapshot::{
-    Action, ErrorPage, ErrorTarget, Fallback, MatchError, Return, Rewrite, RewriteFlag, Site,
-    TryFiles,
+    Action, ErrorPage, ErrorTarget, Fallback, FileTest, MatchError, Return, Rewrite, RewriteCond,
+    RewriteFlag, RewriteRule, Site, Template, TryFiles,
 };
 
 use crate::exchange::{Exchange, to_get};
@@ -81,6 +81,8 @@ enum Rw {
     Break,
     /// The Location is in `tmpl`.
     Redirect(u16),
+    /// A return step answered.
+    Return(Step),
 }
 
 /// A phase either ends the request or moves it on.
@@ -205,6 +207,7 @@ impl<'s> Phases<'s> {
             // `last` in a server block acts like `break`.
             Ok(Rw::Last | Rw::Break) => Err(Next::Find),
             Ok(Rw::Redirect(s)) => Ok(Outcome::Redirect(s)),
+            Ok(Rw::Return(step)) => step,
             Err(MatchError) => Err(Next::Error(500)),
         }
     }
@@ -234,6 +237,7 @@ impl<'s> Phases<'s> {
                 Err(Next::Find)
             }
             Ok(Rw::Redirect(s)) => Ok(Outcome::Redirect(s)),
+            Ok(Rw::Return(step)) => step,
             Ok(_) if route.access.is_empty() => Err(Next::Content(r)),
             Ok(_) => Ok(Outcome::Access(r)),
             Err(MatchError) => Err(Next::Error(500)),
@@ -405,44 +409,122 @@ impl<'s> Phases<'s> {
         })
     }
 
-    /// Runs rewrites against the current path. A match replaces the captures.
-    fn rewrite(&mut self, x: &mut Exchange, rules: &[Rewrite]) -> Result<Rw, MatchError> {
+    /// Runs the rewrite module directives in order. A matching regex (a
+    /// rewrite or an if) replaces the captures.
+    fn rewrite(&mut self, x: &mut Exchange, steps: &[Rewrite]) -> Result<Rw, MatchError> {
         let mut changed = false;
-        for rule in rules {
-            if !rule.regex.captures(&x.path, &mut x.caps)? {
-                continue;
-            }
-            expand(x, &rule.replacement);
-            self.note(|| {
-                format!(
-                    "rewrite {} -> {}",
-                    rule.regex.source(),
-                    String::from_utf8_lossy(&x.tmpl)
-                )
-            });
-            if rule.absolute || matches!(rule.flag, RewriteFlag::Redirect | RewriteFlag::Permanent)
-            {
-                if rule.add_args && !x.args.is_empty() {
-                    let sep = if x.tmpl.contains(&b'?') { b'&' } else { b'?' };
-                    x.tmpl.push(sep);
-                    let Exchange { tmpl, args, .. } = x;
-                    tmpl.extend_from_slice(args);
+        let rw = self.steps(x, steps, &mut changed)?;
+        Ok(match rw {
+            Rw::Continue if changed => Rw::Changed,
+            rw => rw,
+        })
+    }
+
+    /// Runs `steps`; `Continue` means they ran to the end.
+    fn steps(
+        &mut self,
+        x: &mut Exchange,
+        steps: &[Rewrite],
+        changed: &mut bool,
+    ) -> Result<Rw, MatchError> {
+        for step in steps {
+            match step {
+                Rewrite::Rule(rule) => match self.rule(x, rule)? {
+                    Rw::Continue => {}
+                    Rw::Changed => *changed = true,
+                    rw => return Ok(rw),
+                },
+                Rewrite::If(c) => {
+                    let holds = self.cond(x, &c.cond)? != c.negate;
+                    self.note(|| format!("if: {holds}"));
+                    if holds {
+                        match self.steps(x, &c.then, changed)? {
+                            Rw::Continue => {}
+                            rw => return Ok(rw),
+                        }
+                    }
                 }
-                return Ok(Rw::Redirect(if rule.flag == RewriteFlag::Permanent {
-                    301
-                } else {
-                    302
-                }));
-            }
-            set_uri(x, rule.add_args);
-            changed = true;
-            match rule.flag {
-                RewriteFlag::Last => return Ok(Rw::Last),
-                RewriteFlag::Break => return Ok(Rw::Break),
-                _ => {}
+                Rewrite::Set { var, value } => crate::vars::set_var(x, *var, value),
+                Rewrite::Break => return Ok(Rw::Break),
+                Rewrite::Return(r) => return Ok(Rw::Return(self.ret(x, r))),
             }
         }
-        Ok(if changed { Rw::Changed } else { Rw::Continue })
+        Ok(Rw::Continue)
+    }
+
+    /// Whether an if condition holds, before negation.
+    fn cond(&mut self, x: &mut Exchange, c: &RewriteCond) -> Result<bool, MatchError> {
+        let value = |x: &mut Exchange, t: &Template| {
+            expand(x, t);
+            std::mem::take(&mut x.tmpl)
+        };
+        let mut v = match c {
+            RewriteCond::Truth(t)
+            | RewriteCond::Equal(t, _)
+            | RewriteCond::Regex(t, _)
+            | RewriteCond::File(t, _) => value(x, t),
+        };
+        let holds = match c {
+            RewriteCond::Truth(_) => !v.is_empty() && v != b"0",
+            RewriteCond::Equal(_, t) => {
+                let w = value(x, t);
+                let eq = v == w;
+                x.tmpl = w;
+                eq
+            }
+            RewriteCond::Regex(_, re) => re.captures(&v, &mut x.caps)?,
+            RewriteCond::File(_, test) => {
+                use std::os::unix::fs::PermissionsExt as _;
+                let m = std::fs::metadata(OsStr::from_bytes(&v));
+                match test {
+                    FileTest::File => m.is_ok_and(|m| m.is_file()),
+                    FileTest::Directory => m.is_ok_and(|m| m.is_dir()),
+                    FileTest::Exists => m.is_ok(),
+                    FileTest::Executable => {
+                        m.is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    }
+                }
+            }
+        };
+        if !matches!(c, RewriteCond::Equal(..)) {
+            v.clear();
+            x.tmpl = v;
+        }
+        Ok(holds)
+    }
+
+    /// One rewrite directive against the current path.
+    fn rule(&mut self, x: &mut Exchange, rule: &RewriteRule) -> Result<Rw, MatchError> {
+        if !rule.regex.captures(&x.path, &mut x.caps)? {
+            return Ok(Rw::Continue);
+        }
+        expand(x, &rule.replacement);
+        self.note(|| {
+            format!(
+                "rewrite {} -> {}",
+                rule.regex.source(),
+                String::from_utf8_lossy(&x.tmpl)
+            )
+        });
+        if rule.absolute || matches!(rule.flag, RewriteFlag::Redirect | RewriteFlag::Permanent) {
+            if rule.add_args && !x.args.is_empty() {
+                let sep = if x.tmpl.contains(&b'?') { b'&' } else { b'?' };
+                x.tmpl.push(sep);
+                let Exchange { tmpl, args, .. } = x;
+                tmpl.extend_from_slice(args);
+            }
+            return Ok(Rw::Redirect(if rule.flag == RewriteFlag::Permanent {
+                301
+            } else {
+                302
+            }));
+        }
+        set_uri(x, rule.add_args);
+        Ok(match rule.flag {
+            RewriteFlag::Last => Rw::Last,
+            RewriteFlag::Break => Rw::Break,
+            _ => Rw::Changed,
+        })
     }
 
     /// nginx try_files: the first name that exists under `root` becomes the
