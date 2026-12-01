@@ -16,13 +16,11 @@ use std::time::{Duration, Instant};
 use proxelo_http1::{HeaderKind, Method, parse_response, push_u64};
 use proxelo_snapshot::{Gateway, GatewayProtocol, Memcached, Proxy, ProxyEdits, Route, TimeMetric};
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::net::TcpStream;
-use tokio::time::timeout;
 
 use crate::conn::{BodyLeft, Conn, Fail, KeepAlive, Sink, upstream_fail};
 use crate::io::write_timeout;
 use crate::proxy::{HEAD_BUF, idempotent, read};
-use crate::upstream::{Choice, Picked, tcp_connect};
+use crate::upstream::{Choice, ConnectError, Picked, UpStream};
 use crate::vars::expand;
 use crate::{Active, reply};
 
@@ -38,7 +36,7 @@ const FCGI_RECORD: usize = 32 * 1024;
 /// The response stream of an attempt: the socket, or the FastCGI stdout
 /// records read from it.
 enum Up<'a> {
-    Plain(&'a mut TcpStream),
+    Plain(&'a mut UpStream),
     Fcgi(Fcgi<'a>),
 }
 
@@ -47,7 +45,7 @@ enum Up<'a> {
 /// of `catch` fails the read (nginx fastcgi_catch_stderr); the caller
 /// empties `catch` once the response head is in.
 struct Fcgi<'a> {
-    s: &'a mut TcpStream,
+    s: &'a mut UpStream,
     hdr: [u8; 8],
     have: usize,
     left: usize,
@@ -60,7 +58,7 @@ struct Fcgi<'a> {
 }
 
 impl<'a> Fcgi<'a> {
-    fn new(s: &'a mut TcpStream, catch: &'a [Box<[u8]>]) -> Self {
+    fn new(s: &'a mut UpStream, catch: &'a [Box<[u8]>]) -> Self {
         Fcgi {
             s,
             hdr: [0; 8],
@@ -372,7 +370,7 @@ impl Conn {
         tries: &mut u32,
         mut status: u16,
         edits: Option<&ProxyEdits>,
-    ) -> Result<(Picked<'a>, TcpStream, Instant), u16> {
+    ) -> Result<(Picked<'a>, UpStream, Instant), u16> {
         let ups = &active.upstreams[p.upstream as usize];
         let mut queue_deadline = None;
         let first = Instant::now();
@@ -397,18 +395,16 @@ impl Conn {
             self.x.sent.upstream_addr = Some(addr);
             let started = Instant::now();
             let local = crate::edits::bind(&mut self.x, edits);
-            match timeout(
-                p.connect_timeout,
-                tcp_connect(addr, local, p.socket_keepalive, p.socket),
-            )
-            .await
+            // TLS when the upstream has it (nginx uwsgis://, grpcs://).
+            match ups
+                .connect(i, p.connect_timeout, local, p.socket_keepalive, p.socket)
+                .await
             {
-                Ok(Ok(s)) => {
-                    let _ = s.set_nodelay(true);
+                Ok(s) => {
                     self.x.sent.upstream_connect = Some(started.elapsed().as_secs_f64());
                     return Ok((picked, s, started));
                 }
-                Ok(Err(_)) => {
+                Err(ConnectError::Failed) => {
                     ups.failed(i);
                     active.metrics.upstream_failure(p.upstream, i);
                     status = 502;
@@ -416,7 +412,7 @@ impl Conn {
                         return Err(status);
                     }
                 }
-                Err(_) => {
+                Err(ConnectError::TimedOut) => {
                     ups.failed(i);
                     active.metrics.upstream_failure(p.upstream, i);
                     status = 504;
@@ -576,7 +572,7 @@ impl Conn {
     /// Sends the client's body as it arrives, after the request head went.
     async fn stream_body(
         &mut self,
-        s: &mut TcpStream,
+        s: &mut UpStream,
         proto: GatewayProtocol,
         t: Duration,
     ) -> Result<(), Fail> {
@@ -892,7 +888,7 @@ impl Conn {
     /// Content-Encoding: gzip.
     async fn memcached_value(
         &mut self,
-        s: &mut TcpStream,
+        s: &mut UpStream,
         t: Duration,
         gzip_flag: u32,
     ) -> Result<bool, Fail> {

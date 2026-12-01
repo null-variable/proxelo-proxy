@@ -1158,6 +1158,29 @@ impl State {
         keepalive: bool,
         buffers: proxelo_snapshot::Buffers,
     ) -> Result<UpStream, ConnectError> {
+        self.open(i, limit, local, keepalive, buffers, false).await
+    }
+
+    /// `connect` for HTTP/2 (grpc_pass): a TLS handshake offers h2 by ALPN.
+    pub async fn connect_h2(
+        &self,
+        i: usize,
+        limit: Duration,
+        keepalive: bool,
+        buffers: proxelo_snapshot::Buffers,
+    ) -> Result<UpStream, ConnectError> {
+        self.open(i, limit, None, keepalive, buffers, true).await
+    }
+
+    async fn open(
+        &self,
+        i: usize,
+        limit: Duration,
+        local: Option<SocketAddr>,
+        keepalive: bool,
+        buffers: proxelo_snapshot::Buffers,
+        h2: bool,
+    ) -> Result<UpStream, ConnectError> {
         let addr = self.pools[i].addr;
         let run = async {
             let s = tcp_connect(addr, local, keepalive, buffers)
@@ -1175,6 +1198,11 @@ impl State {
                 name.to_string()
             };
             let mut ssl = cfg.into_ssl(&name).map_err(|_| ConnectError::Failed)?;
+            if h2 {
+                // nginx grpcs:// offers only h2.
+                ssl.set_alpn_protos(b"\x02h2")
+                    .map_err(|_| ConnectError::Failed)?;
+            }
             if let Some(slot) = self.sessions.get(i) {
                 let last = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(session) =

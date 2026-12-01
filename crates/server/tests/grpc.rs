@@ -1,5 +1,5 @@
-//! grpc_pass over HTTP/2 cleartext: which answers move on to the next target
-//! (grpc_next_upstream).
+//! grpc_pass over HTTP/2: which answers move on to the next target
+//! (grpc_next_upstream), and TLS to the upstream (grpcs://).
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +15,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// An h2c upstream answering every stream with `status`; counts the streams.
 fn upstream(rt: &tokio::runtime::Handle, status: u16) -> (SocketAddr, Arc<AtomicUsize>) {
+    serve(rt, status, None)
+}
+
+/// `upstream`, over TLS when `tls` is set; then it accepts only h2 by ALPN
+/// and answers with the SNI name the client sent.
+fn serve(
+    rt: &tokio::runtime::Handle,
+    status: u16,
+    tls: Option<openssl::ssl::SslAcceptor>,
+) -> (SocketAddr, Arc<AtomicUsize>) {
+    let tls = tls.map(Arc::new);
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.set_nonblocking(true).unwrap();
     let addr = l.local_addr().unwrap();
@@ -25,12 +36,29 @@ fn upstream(rt: &tokio::runtime::Handle, status: u16) -> (SocketAddr, Arc<Atomic
         loop {
             let (s, _) = l.accept().await.unwrap();
             let count = count.clone();
+            let tls = tls.clone();
             tokio::spawn(async move {
-                let mut c = h2::server::handshake(s).await.unwrap();
+                let (io, sni): (Box<dyn Io>, String) = match tls {
+                    None => (Box::new(s), String::new()),
+                    Some(a) => {
+                        let ssl = openssl::ssl::Ssl::new(a.context()).unwrap();
+                        let mut s = tokio_openssl::SslStream::new(ssl, s).unwrap();
+                        if std::pin::Pin::new(&mut s).accept().await.is_err()
+                            || s.ssl().selected_alpn_protocol() != Some(b"h2")
+                        {
+                            return;
+                        }
+                        let sni = s.ssl().servername(openssl::ssl::NameType::HOST_NAME);
+                        let sni = sni.unwrap_or("").to_owned();
+                        (Box::new(s), sni)
+                    }
+                };
+                let mut c = h2::server::handshake(io).await.unwrap();
                 // Each stream in its own task: the connection must keep being
                 // polled (accept) for the stream's DATA frames to be read.
                 while let Some(Ok((req, mut respond))) = c.accept().await {
                     count.fetch_add(1, Ordering::SeqCst);
+                    let sni = sni.clone();
                     tokio::spawn(async move {
                         let mut body = req.into_body();
                         while let Some(d) = body.data().await {
@@ -38,7 +66,7 @@ fn upstream(rt: &tokio::runtime::Handle, status: u16) -> (SocketAddr, Arc<Atomic
                         }
                         let resp = http::Response::builder().status(status).body(()).unwrap();
                         let mut send = respond.send_response(resp, false).unwrap();
-                        send.send_data(Bytes::from(format!("from {status}")), true)
+                        send.send_data(Bytes::from(format!("from {status}{sni}")), true)
                             .unwrap();
                     });
                 }
@@ -48,7 +76,19 @@ fn upstream(rt: &tokio::runtime::Handle, status: u16) -> (SocketAddr, Arc<Atomic
     (addr, seen)
 }
 
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
+
 fn start(rt: &tokio::runtime::Handle, ups: &[SocketAddr], next: &[NextUpstream]) -> SocketAddr {
+    start_tls(rt, ups, next, None)
+}
+
+fn start_tls(
+    rt: &tokio::runtime::Handle,
+    ups: &[SocketAddr],
+    next: &[NextUpstream],
+    tls: Option<ir::UpstreamTls>,
+) -> SocketAddr {
     let addr = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -92,6 +132,7 @@ fn start(rt: &tokio::runtime::Handle, ups: &[SocketAddr], next: &[NextUpstream])
                     ..Default::default()
                 })
                 .collect(),
+            tls,
             ..Default::default()
         }],
         ..Default::default()
@@ -162,4 +203,48 @@ fn next_upstream_statuses() {
         assert_eq!(busy_seen.load(Ordering::SeqCst), 4);
         assert_eq!(good_seen.load(Ordering::SeqCst), 2);
     });
+}
+
+/// grpcs://: TLS with SNI and ALPN h2, as nginx's grpc module sets.
+#[test]
+fn grpcs_upstream() {
+    use openssl::pkey::PKey;
+    use openssl::ssl::{AlpnError, SslAcceptor, SslMethod, select_next_proto};
+    use openssl::x509::X509;
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt = workers.handle().clone();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
+    let mut a = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+    let pem = std::fs::read(format!("{dir}example.com.crt")).unwrap();
+    a.set_certificate(&X509::from_pem(&pem).unwrap()).unwrap();
+    let key = std::fs::read(format!("{dir}example.com.key")).unwrap();
+    a.set_private_key(&PKey::private_key_from_pem(&key).unwrap())
+        .unwrap();
+    // Only h2; a connection that did not negotiate it is dropped.
+    a.set_alpn_select_callback(|_, client| {
+        select_next_proto(b"\x02h2", client).ok_or(AlpnError::ALERT_FATAL)
+    });
+    let (up, seen) = serve(&rt, 200, Some(a.build()));
+    let tls = ir::UpstreamTls {
+        server_name: "grpc.example.com".into(),
+        sni: true,
+        ..Default::default()
+    };
+    let secure = start_tls(&rt, &[up], &[], Some(tls));
+    let plain = start(&rt, &[up], &[]);
+    workers.block_on(async {
+        let r = request(secure, "POST").await;
+        assert!(
+            r.starts_with("HTTP/1.1 200") && r.contains("from 200grpc.example.com"),
+            "{r}"
+        );
+        // Cleartext h2 to a TLS port fails.
+        let r = request(plain, "POST").await;
+        assert!(r.starts_with("HTTP/1.1 502"), "{r}");
+    });
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
 }

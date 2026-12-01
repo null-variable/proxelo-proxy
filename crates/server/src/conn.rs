@@ -57,7 +57,7 @@ pub(crate) enum Sink<'a> {
     Spool,
     /// The body without framing to an application server as it arrives,
     /// in FastCGI stdin records when the flag is set.
-    Gateway(&'a mut tokio::net::TcpStream, Duration, bool),
+    Gateway(&'a mut crate::upstream::UpStream, Duration, bool),
 }
 
 /// Bytes of a spooled request body kept in memory; the rest goes to a

@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::time::timeout;
 
 use crate::conn::{Conn, KeepAlive};
-use crate::upstream::{Choice, Pool};
+use crate::upstream::{Choice, ConnectError, Pool, State};
 use crate::{Active, headers, reply};
 
 /// Frames an HTTP/2 response body as HTTP/1.1 chunked data, ending with
@@ -89,8 +89,10 @@ impl AsyncRead for Chunked {
     }
 }
 
-/// The shared connection to `pool`'s target, made when missing or closed.
-async fn sender(pool: &Pool, p: &Proxy) -> Result<SendRequest<Bytes>, u16> {
+/// The shared connection to target `i`, made when missing or closed; over
+/// TLS when the upstream has it (nginx grpcs://).
+async fn sender(ups: &State, i: usize, p: &Proxy) -> Result<SendRequest<Bytes>, u16> {
+    let pool = &ups.pools()[i];
     let mut slot = pool.h2.lock().await;
     if let Some(s) = slot.as_ref() {
         let mut s = s.clone();
@@ -99,14 +101,15 @@ async fn sender(pool: &Pool, p: &Proxy) -> Result<SendRequest<Bytes>, u16> {
         }
         *slot = None;
     }
-    let connect = crate::upstream::tcp_connect(pool.addr, None, p.socket_keepalive, p.socket);
-    let tcp = match timeout(p.connect_timeout, connect).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(_)) => return Err(502),
-        Err(_) => return Err(504),
+    let up = match ups
+        .connect_h2(i, p.connect_timeout, p.socket_keepalive, p.socket)
+        .await
+    {
+        Ok(s) => s,
+        Err(ConnectError::Failed) => return Err(502),
+        Err(ConnectError::TimedOut) => return Err(504),
     };
-    let _ = tcp.set_nodelay(true);
-    let (send, conn) = match timeout(p.connect_timeout, h2::client::handshake(tcp)).await {
+    let (send, conn) = match timeout(p.connect_timeout, h2::client::handshake(up)).await {
         Ok(Ok(h)) => h,
         Ok(Err(_)) => return Err(502),
         Err(_) => return Err(504),
@@ -155,7 +158,7 @@ impl Conn {
             let pool = &ups.pools()[i];
             self.x.sent.upstream_addr = Some(pool.addr);
             let started = Instant::now();
-            let send = match sender(pool, p).await {
+            let send = match sender(ups, i, p).await {
                 Ok(s) => s,
                 Err(st) => {
                     ups.failed(i);

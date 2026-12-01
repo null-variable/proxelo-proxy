@@ -1,5 +1,5 @@
 //! FastCGI over real sockets: hidden headers, caught stderr, a streamed
-//! request body and caching.
+//! request body and caching; uwsgi over TLS.
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -397,4 +397,80 @@ fn body_in_file() {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(gone, "{file} left");
+}
+
+/// uwsgis://: the uwsgi packet goes over TLS when the upstream has it.
+#[test]
+fn uwsgi_over_tls() {
+    use openssl::pkey::PKey;
+    use openssl::ssl::{SslAcceptor, SslMethod};
+    use openssl::x509::X509;
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
+    let mut a = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+    let pem = std::fs::read(format!("{dir}example.com.crt")).unwrap();
+    a.set_certificate(&X509::from_pem(&pem).unwrap()).unwrap();
+    let key = std::fs::read(format!("{dir}example.com.key")).unwrap();
+    a.set_private_key(&PKey::private_key_from_pem(&key).unwrap())
+        .unwrap();
+    let a = a.build();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = a.accept(s.unwrap()) else {
+                continue;
+            };
+            // The 4-byte header: modifier1, little-endian size, modifier2.
+            let mut head = [0u8; 4];
+            if s.read_exact(&mut head).is_err() {
+                continue;
+            }
+            let mut vars = vec![0u8; usize::from(u16::from_le_bytes([head[1], head[2]]))];
+            s.read_exact(&mut vars).unwrap();
+            let mut i = 0;
+            let mut uri = String::new();
+            while i < vars.len() {
+                let field = |i: &mut usize| {
+                    let n = usize::from(u16::from_le_bytes([vars[*i], vars[*i + 1]]));
+                    *i += 2 + n;
+                    String::from_utf8_lossy(&vars[*i - n..*i]).into_owned()
+                };
+                let (k, v) = (field(&mut i), field(&mut i));
+                if k == "REQUEST_URI" {
+                    uri = v;
+                }
+            }
+            let body = format!("tls uwsgi {uri}");
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.shutdown();
+        }
+    });
+    let mut g = gateway(ProxyAction {
+        upstream: 0,
+        ..Default::default()
+    });
+    g.protocol = gateway_action::Protocol::Uwsgi as i32;
+    g.params = vec![GatewayParam {
+        name: "REQUEST_URI".into(),
+        value: "$request_uri".into(),
+        ..Default::default()
+    }];
+    let tmp = std::env::temp_dir().join(format!("pxl-uwsgis-{}", std::process::id()));
+    let snap = |tls| {
+        let mut s = snapshot(up, tmp.to_str().unwrap(), vec![route("/", g.clone(), None)]);
+        s.upstreams[0].tls = tls;
+        s
+    };
+    let (addr, _server) = start(&snap(Some(ir::UpstreamTls::default())));
+    let (head, body) = get(addr, "GET", "/app?x=1");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, "tls uwsgi /app?x=1");
+    // Without TLS the TLS server sees no handshake.
+    let (addr, _server) = start(&snap(None));
+    let (head, _) = get(addr, "GET", "/app");
+    assert!(head.starts_with("HTTP/1.1 502"), "{head}");
 }
