@@ -61,7 +61,7 @@ fn error(e: &io::Error, not_found: u16) -> u16 {
 }
 
 /// nginx ngx_dir_access: directories get x wherever r is set.
-fn dir_access(a: u32) -> u32 {
+pub(crate) fn dir_access(a: u32) -> u32 {
     a | ((a & 0o444) >> 2)
 }
 

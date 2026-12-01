@@ -28,6 +28,16 @@ pub struct ProxyEdits {
     pub no_request_body: bool,
     /// The local address of upstream connections.
     pub bind: Option<Template>,
+    /// proxy_store and the like.
+    pub store: Option<Store>,
+}
+
+/// Where upstream 200 responses are saved (nginx proxy_store).
+#[derive(Debug)]
+pub struct Store {
+    pub path: Template,
+    /// Permission bits of the file (proxy_store_access).
+    pub access: u32,
 }
 
 impl ProxyEdits {
@@ -105,6 +115,7 @@ pub(crate) fn build(
         && !p.no_request_headers
         && !p.no_request_body
         && p.bind.is_empty()
+        && p.store.is_none()
     {
         return Ok(None);
     }
@@ -199,6 +210,20 @@ pub(crate) fn build(
         no_request_headers: p.no_request_headers,
         no_request_body: p.no_request_body,
         bind: optional(&p.bind, "bind")?,
+        store: p
+            .store
+            .as_ref()
+            .map(|s| {
+                Ok::<_, Invalid>(Store {
+                    path: tmpl(&s.path, "store.path".into())?,
+                    access: if s.access == 0 {
+                        0o600
+                    } else {
+                        s.access & 0o777
+                    },
+                })
+            })
+            .transpose()?,
     }))
 }
 
@@ -249,6 +274,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(build(&bad, &[]).unwrap_err().0, "bind");
+        let bad = ir::ProxyAction {
+            store: Some(ir::UpstreamStore {
+                path: "$nope".into(),
+                access: 0,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(build(&bad, &[]).unwrap_err().0, "store.path");
         assert!(build(&ir::ProxyAction::default(), &[]).unwrap().is_none());
     }
 

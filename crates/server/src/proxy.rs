@@ -121,7 +121,7 @@ impl Conn {
         self.x.ignore_abort = p.ignore_client_abort;
         self.x.pass_trailers = p.pass_trailers;
         // Not while the response is stored: the cache takes the whole body.
-        self.x.force_ranges = p.force_ranges && route.cache.is_none();
+        self.x.force_ranges = p.force_ranges && route.cache.is_none() && !stores(route);
         // After the request went out, a retry is only safe when it can be
         // replayed: a body that is spooled or not sent, and a method that
         // tolerates repetition, unless the route allows non_idempotent.
@@ -1003,6 +1003,7 @@ impl Conn {
         self.x.sent.bytes = 0;
         let head_bytes = out.len() as u64;
 
+        self.store_head(route);
         let head_only =
             self.x.drop_upstream_body || self.fill.as_deref().is_some_and(|f| f.head_only);
         let complete = match coder.take() {
@@ -1033,6 +1034,7 @@ impl Conn {
         };
         self.x.sent.body_bytes = self.x.sent.bytes.saturating_sub(head_bytes);
         self.fill_done = complete.is_ok();
+        self.store_end(complete.is_ok());
         match complete {
             Ok(complete) => (keep, complete),
             Err(()) => (false, false),
@@ -1175,6 +1177,9 @@ impl Conn {
             if let Some(f) = &mut self.fill {
                 f.tee(&plain);
             }
+            if let Some(s) = &mut self.store {
+                s.write(&plain);
+            }
             coded.clear();
             if coder.write(&mut self.x, &plain, &mut coded).await.is_err() {
                 break Err(());
@@ -1283,6 +1288,9 @@ impl Conn {
                     if let Some(f) = &mut self.fill {
                         f.tee(&self.ubuf.data[..take]);
                     }
+                    if let Some(s) = &mut self.store {
+                        s.write(&self.ubuf.data[..take]);
+                    }
                     self.ubuf.consume(take);
                     left -= take as u64;
                     left == 0
@@ -1291,6 +1299,7 @@ impl Conn {
                     let data = &self.ubuf.data[..self.ubuf.end];
                     let out = &mut self.out;
                     let mut fill = self.fill.as_deref_mut();
+                    let mut store = self.store.as_deref_mut();
                     let chunked = mode == Mode::Chunked;
                     // Framed anew: the upstream's trailer goes on only as
                     // proxy_pass_trailers says, and add_trailer's are added.
@@ -1303,6 +1312,9 @@ impl Conn {
                                 }
                                 if let Some(f) = &mut fill {
                                     f.tee(&data[r.clone()]);
+                                }
+                                if let Some(s) = &mut store {
+                                    s.write(&data[r.clone()]);
                                 }
                                 if chunked {
                                     push_hex(out, r.len() as u64);
@@ -1339,6 +1351,9 @@ impl Conn {
                         self.out.extend_from_slice(&self.ubuf.data[..n]);
                         if let Some(f) = &mut self.fill {
                             f.tee(&self.ubuf.data[..n]);
+                        }
+                        if let Some(s) = &mut self.store {
+                            s.write(&self.ubuf.data[..n]);
                         }
                         if mode == Mode::Encode {
                             self.out.extend_from_slice(b"\r\n");
@@ -1443,12 +1458,16 @@ impl Conn {
         loop {
             let data = &self.ubuf.data[..self.ubuf.end];
             let mut fill = self.fill.as_deref_mut();
+            let mut store = self.store.as_deref_mut();
             let done = match mode {
                 Mode::None => true,
                 Mode::Length(_) => {
                     let take = left.min(data.len() as u64) as usize;
                     if let Some(f) = &mut fill {
                         f.tee(&data[..take]);
+                    }
+                    if let Some(s) = &mut store {
+                        s.write(&data[..take]);
                     }
                     self.ubuf.consume(take);
                     left -= take as u64;
@@ -1458,7 +1477,10 @@ impl Conn {
                     let take = dec
                         .advance_with(data, |r| {
                             if let Some(f) = &mut fill {
-                                f.tee(&data[r]);
+                                f.tee(&data[r.clone()]);
+                            }
+                            if let Some(s) = &mut store {
+                                s.write(&data[r]);
                             }
                         })
                         .map_err(|_| ())?;
@@ -1468,6 +1490,9 @@ impl Conn {
                 Mode::Encode | Mode::Raw => {
                     if let Some(f) = &mut fill {
                         f.tee(data);
+                    }
+                    if let Some(s) = &mut store {
+                        s.write(data);
                     }
                     self.ubuf.end = 0;
                     false
@@ -1483,6 +1508,12 @@ impl Conn {
             }
         }
     }
+}
+
+/// Whether the route saves upstream responses (proxy_store): the body is
+/// then relayed whole, not as a forced range.
+pub(crate) fn stores(route: &Route) -> bool {
+    route.cache.is_none() && route.edits.as_deref().is_some_and(|e| e.store.is_some())
 }
 
 /// Keeps the field lines of the upstream trailer `raw` that go on to the

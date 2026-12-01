@@ -637,7 +637,8 @@ impl Conn {
         self.x.ignore_abort = p.ignore_client_abort;
         self.x.unbuffered = p.unbuffered;
         // Not while the response is stored: the cache takes the whole body.
-        self.x.force_ranges = p.force_ranges && route.cache.is_none();
+        self.x.force_ranges =
+            p.force_ranges && route.cache.is_none() && !crate::proxy::stores(route);
         let ups = &active.upstreams[p.upstream as usize];
         let replayable =
             streamed.is_none() && (p.next.non_idempotent || idempotent(self.x.req.method));

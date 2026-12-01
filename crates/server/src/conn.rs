@@ -164,6 +164,8 @@ pub(crate) struct Conn {
     pub fill: Option<Box<crate::cache_serve::Fill>>,
     /// The body of a response being stored arrived complete.
     pub fill_done: bool,
+    /// The response being saved by proxy_store and the like.
+    pub store: Option<Box<crate::store::Storing>>,
     /// Stream contexts of the route's proxy-wasm filters, open until the
     /// request is logged.
     pub wasm: Vec<crate::wasm::Session>,
@@ -222,6 +224,7 @@ impl Conn {
             gw_buf: Vec::new(),
             fill: None,
             fill_done: false,
+            store: None,
             wasm: Vec::new(),
             wasm_req: None,
             wasm_local: None,

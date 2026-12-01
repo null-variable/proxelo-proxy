@@ -3052,3 +3052,108 @@ fn empty_gif_secure_link_msie_refresh_memcached_gzip() {
         "{head}"
     );
 }
+
+#[test]
+fn upstream_store() {
+    use std::os::unix::fs::PermissionsExt;
+    let (up, _) = scripted(|req, s| {
+        let path = req.split(' ').nth(1).unwrap_or("").to_owned();
+        let lm = "Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n";
+        let reply = match path.as_str() {
+            "/s/a/b/full" => format!("HTTP/1.1 200 OK\r\n{lm}Content-Length: 5\r\n\r\nhello"),
+            "/s/chunk" => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n".into(),
+            "/s/miss" => "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope".into(),
+            "/s/short" => "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc".into(),
+            "/s/close" => "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil-close".into(),
+            "/s/slow" => {
+                // The client is gone before the large body comes.
+                let body = vec![b'x'; 4 << 20];
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                thread::sleep(Duration::from_millis(300));
+                let _ = s.write_all(&body);
+                return;
+            }
+            _ => "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhead".into(),
+        };
+        let _ = s.write_all(reply.as_bytes());
+    });
+    let root = std::env::temp_dir().join(format!("proxelo-store-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let stored = route(
+        path_match::Kind::Prefix,
+        "/s/",
+        action::Kind::Proxy(ProxyAction {
+            upstream: 0,
+            store: Some(ir::UpstreamStore {
+                path: format!("{}$uri", root.display()),
+                access: 0o640,
+            }),
+            ..Default::default()
+        }),
+    );
+    let (_, addr) = start(&snapshot(vec![stored], vec![upstream(&[up], 0)]));
+    let get = |method: &str, path: &str| {
+        let mut s = client(addr);
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let file = |p: &str| std::fs::read(root.join(p)).ok();
+
+    assert!(get("GET", "/s/a/b/full").ends_with("\r\n\r\nhello"));
+    assert_eq!(file("s/a/b/full").as_deref(), Some(&b"hello"[..]));
+    let m = std::fs::metadata(root.join("s/a/b/full")).unwrap();
+    assert_eq!(m.permissions().mode() & 0o777, 0o640);
+    assert_eq!(
+        m.modified().unwrap(),
+        std::time::UNIX_EPOCH + Duration::from_secs(784_111_777)
+    );
+    // Created directories get x where r is set.
+    let d = std::fs::metadata(root.join("s/a/b")).unwrap();
+    assert_eq!(d.permissions().mode() & 0o777, 0o750);
+
+    // The decoded body of a chunked response.
+    assert!(get("GET", "/s/chunk").contains("abc"));
+    assert_eq!(file("s/chunk").as_deref(), Some(&b"abcde"[..]));
+    // A body ending at close is whole.
+    assert!(get("GET", "/s/close").contains("until-close"));
+    assert_eq!(file("s/close").as_deref(), Some(&b"until-close"[..]));
+
+    // Not a 200, a truncated body, or a HEAD: nothing is stored.
+    assert!(get("GET", "/s/miss").starts_with("HTTP/1.1 404"));
+    let _ = get("GET", "/s/short");
+    let _ = get("HEAD", "/s/head");
+    assert_eq!(file("s/miss"), None);
+    assert_eq!(file("s/short"), None);
+    assert_eq!(file("s/head"), None);
+
+    // The response is read to its end after the client went away.
+    {
+        let mut s = client(addr);
+        s.write_all(b"GET /s/slow HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .unwrap();
+    }
+    let mut waited = 0;
+    while file("s/slow").is_none() && waited < 100 {
+        thread::sleep(Duration::from_millis(50));
+        waited += 1;
+    }
+    assert_eq!(file("s/slow").map(|f| f.len()), Some(4 << 20));
+    // No temporary file is left.
+    let left = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(&format!("proxelo-store-{}-", std::process::id()))
+        })
+        .count();
+    assert_eq!(left, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}

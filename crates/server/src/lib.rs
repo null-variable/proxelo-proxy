@@ -44,6 +44,7 @@ mod sim;
 mod special;
 mod ssi;
 mod static_file;
+mod store;
 mod stream;
 mod subrequest;
 mod symlinks;
