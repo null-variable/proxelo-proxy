@@ -187,6 +187,9 @@ pub(crate) struct Exchange {
     pub listener: SocketAddr,
     /// Subrequest nesting: 0 for a client's request.
     pub depth: u8,
+    /// The subrequest is a post_action repeat, which runs the access phase
+    /// like nginx's main request does; with a route, it starts there.
+    pub post: Option<Option<u32>>,
     /// Core settings of the route (or site) answering; nginx's defaults
     /// until one is chosen.
     pub http: std::sync::Arc<Http>,
@@ -304,6 +307,7 @@ impl Exchange {
             expires_sent: false,
             listener: local,
             depth: 0,
+            post: None,
             http: std::sync::Arc::new(Http::default()),
             server_name: Vec::new(),
             conn_started: Instant::now(),

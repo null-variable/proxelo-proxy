@@ -3345,3 +3345,95 @@ fn early_hints() {
     assert!(get(&req("/h/a", "HTTP/1.0", "1")).starts_with("HTTP/1.1 200"));
     assert!(get(&req("/plain/a", "HTTP/1.1", "1")).starts_with("HTTP/1.1 200"));
 }
+
+/// nginx post_action: once the response is done the request is made again
+/// for the post action's URI or named route, and its answer goes nowhere.
+#[test]
+fn post_action() {
+    use path_match::Kind::Prefix;
+    let (up, seen) = scripted(|req, s| {
+        let body = if req.starts_with("POST /main") {
+            "main"
+        } else {
+            "post"
+        };
+        let _ = write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    let to = |t| Some(ir::PostAction { target: Some(t) });
+    let mut main = route(Prefix, "/main", proxy(0));
+    main.post_action = to(ir::post_action::Target::Uri("/after".into()));
+    let mut named = route(Prefix, "/named", proxy(0));
+    named.post_action = to(ir::post_action::Target::Named(0));
+    let mut closed = route(
+        Prefix,
+        "/closed",
+        action::Kind::Return(ir::ReturnAction {
+            status: 444,
+            ..Default::default()
+        }),
+    );
+    closed.post_action = to(ir::post_action::Target::Uri("/after".into()));
+    // The post action's own post action is not followed.
+    let mut after = route(Prefix, "/after", proxy(0));
+    after.post_action = to(ir::post_action::Target::Uri("/again".into()));
+    // The named route has an upstream of its own.
+    let (other, named_seen) = scripted(|_, s| {
+        let _ = s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+    });
+    let mut snap = snapshot(
+        vec![
+            main,
+            named,
+            closed,
+            after,
+            route(Prefix, "/again", proxy(0)),
+        ],
+        vec![upstream(&[up], 0), upstream(&[other], 0)],
+    );
+    snap.sites[0].named_routes = vec![Route {
+        action: Some(Action {
+            kind: Some(proxy(1)),
+        }),
+        ..Default::default()
+    }];
+    snap.sites[0].post_action = to(ir::post_action::Target::Uri("/again".into()));
+    let (_, addr) = start(&snap);
+    let send = |req: &str| {
+        let mut s = client(addr);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let next = || {
+        seen.recv_timeout(Duration::from_secs(2))
+            .map(|r| r.lines().next().unwrap_or("").to_owned())
+            .unwrap_or_default()
+    };
+    let r = send(
+        "POST /main?a=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi",
+    );
+    assert!(r.ends_with("\r\n\r\nmain"), "{r}");
+    assert_eq!(next(), "POST /main?a=1 HTTP/1.1");
+    // The method and the body go along, the arguments do not.
+    let req = seen.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(req.starts_with("POST /after HTTP/1.1\r\n"), "{req}");
+    assert!(req.ends_with("\r\n\r\nhi"), "{req}");
+    assert_eq!(seen.recv_timeout(Duration::from_millis(300)).ok(), None);
+    // A named route keeps the URI and arguments.
+    send("GET /named/x?b=2 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
+    assert_eq!(next(), "GET /named/x?b=2 HTTP/1.1");
+    let req = named_seen.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(req.starts_with("GET /named/x?b=2 HTTP/1.1\r\n"), "{req}");
+    // Not after return 444.
+    send("GET /closed HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
+    assert_eq!(seen.recv_timeout(Duration::from_millis(300)).ok(), None);
+    // Without a route the site's applies.
+    let r = send("GET /nowhere HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+    assert_eq!(next(), "GET /again HTTP/1.1");
+}

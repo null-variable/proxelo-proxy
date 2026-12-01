@@ -40,18 +40,18 @@ pub use runtime::{
     AccessLog, Action, Autoindex, AutoindexFormat, Balancing, Buffers, BuildError, Captures,
     Certificate, CheckKind, ClientAuth, ClientAuthMode, Dav, ErrorPage, ErrorTarget, Fallback,
     FileTest, Gateway, GatewayParam, GatewayProtocol, HeaderOps, HeaderValue, HealthCheck,
-    Listener, ListenerTls, MatchError, Memcached, Mp4, NextOn, Pattern, Proxy, Resolved, Return,
-    Rewrite, RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime, Site, SocketOpts,
-    StaticHandlers, Sticky, StickyCookie, Stream, StreamRoute, Target, TryFiles, Upstream,
-    UpstreamTls, discovered_key, resolve_key,
+    Listener, ListenerTls, MatchError, Memcached, Mp4, NextOn, Pattern, PostAction, Proxy,
+    Resolved, Return, Rewrite, RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime,
+    Site, SocketOpts, StaticHandlers, Sticky, StickyCookie, Stream, StreamRoute, Target, TryFiles,
+    Upstream, UpstreamTls, discovered_key, resolve_key,
 };
 pub use template::{Part, Template, Var, variable};
 pub use wasm::{WasmFilter, WasmModule, hex};
 
 use prost::Message;
 use proxelo_api::snapshot::v1::{
-    ErrorPage as IrErrorPage, ReturnAction, Route as IrRoute, Snapshot, action, error_page,
-    host_match, path_match, try_files,
+    ErrorPage as IrErrorPage, PostAction as IrPostAction, ReturnAction, Route as IrRoute, Snapshot,
+    action, error_page, host_match, path_match, post_action, try_files,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -145,7 +145,22 @@ impl SiteCheck {
         }
     }
 
+    fn post_action(&self, p: Option<&IrPostAction>, at: &str) -> Result<(), Invalid> {
+        match p.map(|p| &p.target) {
+            None => Ok(()),
+            Some(None) => Err((at.into(), "target is missing")),
+            Some(Some(post_action::Target::Uri(u))) if !u.starts_with('/') => {
+                Err((format!("{at}.uri"), "must start with /"))
+            }
+            Some(Some(post_action::Target::Named(n))) if *n as usize >= self.named => {
+                Err((format!("{at}.named"), "no such named route"))
+            }
+            Some(Some(_)) => Ok(()),
+        }
+    }
+
     fn route(&self, route: &IrRoute, at: &str, matched: bool) -> Result<(), Invalid> {
+        self.post_action(route.post_action.as_ref(), &format!("{at}.post_action"))?;
         let kind = route.path.as_ref().map(|p| p.kind());
         if matched {
             match kind {
@@ -479,6 +494,7 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
                     check_return(r, "return".into())?;
                 }
                 check_rewrites(&site.rewrites, "rewrites")?;
+                v.post_action(site.post_action.as_ref(), "post_action")?;
                 v.error_pages(&site.error_pages, "error_pages")
             })
             .map_err(|(field, error)| at(field, error))?;

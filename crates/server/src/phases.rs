@@ -128,6 +128,12 @@ impl<'s> Phases<'s> {
         }
     }
 
+    /// Starts at named route `r` rather than with the site's rewrites, as
+    /// nginx jumps to a named location.
+    pub fn named(&mut self, r: u32) {
+        self.next = Next::Route(r, true);
+    }
+
     /// A proxy outcome failed with 502 or 504: the error pages apply.
     pub fn fail(&mut self, status: u16) {
         self.note(|| format!("upstream failed: {status}"));

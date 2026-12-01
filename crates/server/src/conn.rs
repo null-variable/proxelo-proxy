@@ -13,7 +13,7 @@ use proxelo_http1::{
     Body, ChunkedDecoder, Error as ParseError, HeadRules, Method, Response, parse_request_with,
     push_u64, request_line_complete,
 };
-use proxelo_snapshot::{Action, HeaderOps, Http, LingeringClose, MatchError};
+use proxelo_snapshot::{Action, HeaderOps, Http, LingeringClose, MatchError, PostAction};
 
 use crate::buf::Buf;
 use crate::exchange::Exchange;
@@ -539,9 +539,60 @@ impl Conn {
             self.wasm_done();
         }
         self.finish(active, &done);
+        if !self.x.is_sub() {
+            self.post_action(active, &done).await;
+        }
         // client_body_in_file_only clean: the file goes with the request.
         self.x.spool.clear();
         keep
+    }
+
+    /// nginx post_action of the route the request ended in, or of the site:
+    /// the request is made again for its URI or named route, even when the
+    /// client left, and the answer is dropped. Not after return 444.
+    async fn post_action(&mut self, active: &Active, done: &Done) {
+        let Some(site) = done.site else {
+            return;
+        };
+        let s = &active.rt.sites[site as usize];
+        let p = match done.route {
+            Some(r) => s.routes[r as usize].post_action.as_ref(),
+            None => s.post_action.as_ref(),
+        };
+        let Some(p) = p else {
+            return;
+        };
+        if self.x.sent.status == 444 {
+            return;
+        }
+        let method = if self.x.as_get {
+            &b"GET"[..]
+        } else {
+            self.x.req.method_span.get(&self.x.head)
+        };
+        // The body goes along when it was read and is all in memory.
+        let spool = &self.x.spool;
+        let body = match &self.x.early_body {
+            Some(b) if !b.is_empty() => Some(b.clone()),
+            _ if spool.active && spool.file.is_none() && spool.mem.len() as u64 == spool.len => {
+                Some(spool.mem.clone())
+            }
+            _ => None,
+        };
+        let run = match p {
+            PostAction::Uri(u) => {
+                crate::subrequest::post_action(&self.x, method, u, b"", None, body)
+            }
+            PostAction::Route(r) => crate::subrequest::post_action(
+                &self.x,
+                method,
+                &self.x.path,
+                &self.x.args,
+                Some(*r),
+                body,
+            ),
+        };
+        run.await;
     }
 
     /// Whether a client_body_early_read predicate of `site` holds: one
@@ -666,6 +717,9 @@ impl Conn {
             }
         }
         let mut phases = Phases::new(site, false);
+        if let Some(Some(r)) = self.x.post {
+            phases.named(r);
+        }
         // client_max_body_size is checked once, against the first location
         // found (nginx's find_config phase); error_page redirects do not
         // check it again.
@@ -806,7 +860,7 @@ impl Conn {
                     false
                 }
                 // nginx skips the access phase for subrequests.
-                Outcome::Access(r) if self.x.is_sub() => {
+                Outcome::Access(r) if self.x.is_sub() && self.x.post.is_none() => {
                     phases.accessed(r, Ok(()));
                     continue;
                 }

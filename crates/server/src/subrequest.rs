@@ -10,7 +10,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use proxelo_http1::{Body, ChunkedDecoder, Response, parse_response, push_u64};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 use crate::conn::Conn;
 use crate::exchange::Exchange;
@@ -125,16 +125,7 @@ pub(crate) fn run(
             None
         }
         Some(active) => {
-            let (ours, theirs) = tokio::io::duplex(PIPE);
-            let mut c = Conn::new(Stream::pipe(theirs), x.listener, x.local, x.peer);
-            c.x.tls.clone_from(&x.tls);
-            c.x.proxy = x.proxy;
-            c.x.h2 = x.h2;
-            c.x.h3 = x.h3;
-            c.x.depth = x.depth + 1;
-            c.x.conn_id = x.conn_id;
-            c.x.requests = x.requests.saturating_sub(1);
-            c.x.ssi.clone_from(&x.ssi);
+            let (ours, c) = conn(x);
             let req = head(x, method, path, args, body.as_ref().map(Vec::len));
             Some((ours, c.serve_sub(Arc::clone(active)), req))
         }
@@ -158,6 +149,71 @@ pub(crate) fn run(
         let paged = served.await.unwrap_or(false);
         received.ok()?;
         parse(&raw, head_only, paged)
+    }
+}
+
+/// The serving side of a subrequest of `x`, and the pipe end to talk to it.
+fn conn(x: &Exchange) -> (DuplexStream, Conn) {
+    let (ours, theirs) = tokio::io::duplex(PIPE);
+    let mut c = Conn::new(Stream::pipe(theirs), x.listener, x.local, x.peer);
+    c.x.tls.clone_from(&x.tls);
+    c.x.proxy = x.proxy;
+    c.x.h2 = x.h2;
+    c.x.h3 = x.h3;
+    c.x.depth = x.depth + 1;
+    c.x.conn_id = x.conn_id;
+    c.x.requests = x.requests.saturating_sub(1);
+    c.x.ssi.clone_from(&x.ssi);
+    (ours, c)
+}
+
+/// nginx post_action: makes the request `x` again for `path`?`args`, or
+/// from named route `route` with them, and drops the answer. As nginx
+/// sends no response for it (header_only), the answer is cut off once its
+/// head arrived, which ends a proxied body early.
+pub(crate) fn post_action(
+    x: &Exchange,
+    method: &[u8],
+    path: &[u8],
+    args: &[u8],
+    route: Option<u32>,
+    body: Option<Vec<u8>>,
+) -> impl Future<Output = ()> + Send + 'static {
+    let start = x.active.as_ref().map(|active| {
+        let (ours, mut c) = conn(x);
+        c.x.post = Some(route);
+        let req = head(x, method, path, args, body.as_ref().map(Vec::len));
+        (ours, c.serve_sub(Arc::clone(active)), req)
+    });
+    async move {
+        let Some((ours, serve, req)) = start else {
+            return;
+        };
+        let served = tokio::spawn(serve);
+        let (mut rd, mut wr) = tokio::io::split(ours);
+        let send = async {
+            wr.write_all(&req).await?;
+            if let Some(b) = &body {
+                wr.write_all(b).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let read = async {
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+                if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::join!(send, read);
+        drop((rd, wr));
+        let _ = served.await;
     }
 }
 

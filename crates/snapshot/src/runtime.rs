@@ -12,8 +12,8 @@ use openssl::pkey::{PKey, Private};
 use openssl::x509::X509;
 use pcre2::bytes::{CaptureLocations, Regex, RegexBuilder};
 use proxelo_api::snapshot::v1::{
-    self as ir, NextUpstream, action, error_page, host_match, listener_tls, path_match, rewrite,
-    rewrite_if, try_files, upstream,
+    self as ir, NextUpstream, action, error_page, host_match, listener_tls, path_match,
+    post_action, rewrite, rewrite_if, try_files, upstream,
 };
 
 use crate::access::{self, Access, Bandwidth, ConnZone, RateZone, RealIp};
@@ -476,6 +476,8 @@ pub struct Site {
     /// client_body_early_read: the body is read before the site's
     /// rewrites when any expands to neither empty nor "0".
     pub early_read: Box<[Template]>,
+    /// For requests that end outside any route.
+    pub post_action: Option<PostAction>,
 }
 
 #[derive(Debug)]
@@ -498,6 +500,7 @@ pub struct Route {
     pub filters: Option<Arc<Filters>>,
     /// Reached only by internal redirects and subrequests.
     pub internal: bool,
+    pub post_action: Option<PostAction>,
     pub mirror: Option<Box<Mirror>>,
     /// Upstream request and response edits of the route's action.
     pub edits: Option<Box<crate::ProxyEdits>>,
@@ -805,6 +808,16 @@ pub struct ErrorPage {
 pub enum ErrorTarget {
     /// A path (internal redirect) or an absolute URL (redirect).
     Uri(Template),
+    /// A named route, as a route number.
+    Route(u32),
+}
+
+/// nginx post_action: what serves the request again, its answer dropped,
+/// once the response is done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostAction {
+    /// A path, without arguments.
+    Uri(Box<[u8]>),
     /// A named route, as a route number.
     Route(u32),
 }
@@ -1389,6 +1402,7 @@ impl Runtime {
                 let r = b.route(route, &format!("named_routes[{n}]"))?;
                 b.routes.push(r);
             }
+            let post_action = b.post_action(site.post_action.as_ref());
             let early_read = site
                 .body_early_read
                 .iter()
@@ -1432,6 +1446,7 @@ impl Runtime {
                 routes: b.routes.into(),
                 reject_handshake: site.reject_handshake,
                 early_read,
+                post_action,
             });
         }
 
@@ -1924,6 +1939,7 @@ impl SiteBuilder<'_> {
                 .map_err(|(f, e)| self.err(format!("{at}.cache.{f}"), e))?,
             filters: self.filters(route.filters.as_ref(), &format!("{at}.filters"))?,
             internal: route.internal,
+            post_action: self.post_action(route.post_action.as_ref()),
             mirror: route
                 .mirror
                 .as_ref()
@@ -1949,6 +1965,13 @@ impl SiteBuilder<'_> {
             http: Http::build(route.http.as_ref(), self.default_http, self.names)
                 .map_err(|(f, e)| self.err(format!("{at}.http.{f}"), e))?,
             children: None,
+        })
+    }
+
+    fn post_action(&self, p: Option<&ir::PostAction>) -> Option<PostAction> {
+        Some(match p?.target.as_ref()? {
+            post_action::Target::Uri(u) => PostAction::Uri(u.as_bytes().into()),
+            post_action::Target::Named(n) => PostAction::Route(self.named_base + n),
         })
     }
 
