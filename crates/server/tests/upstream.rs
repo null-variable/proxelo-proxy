@@ -214,3 +214,209 @@ fn queue_waits_for_max_conns() {
     assert!(head.starts_with("HTTP/1.1 502"), "{head}");
     assert!(slow.join().unwrap().0.starts_with("HTTP/1.1 200"));
 }
+
+/// An upstream answering `name` that starts a session with
+/// `Set-Cookie: sid=<name>-<n>` for a request without a sid cookie.
+fn session_backend(name: &'static str) -> SocketAddr {
+    slow_session_backend(name, Duration::ZERO)
+}
+
+/// `session_backend` that sends the body `delay` after the head.
+fn slow_session_backend(name: &'static str, delay: Duration) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for (n, s) in l.incoming().enumerate() {
+            let mut s = s.unwrap();
+            let mut buf = Vec::new();
+            let mut b = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut b) {
+                    Ok(k) if k > 0 => buf.extend_from_slice(&b[..k]),
+                    _ => break,
+                }
+            }
+            let set = if String::from_utf8_lossy(&buf).contains("sid=") {
+                String::new()
+            } else {
+                format!("Set-Cookie: SID = {name}-{n}; Path=/\r\n")
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n{set}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                name.len()
+            );
+            thread::spawn(move || {
+                let _ = s.write_all(resp.as_bytes());
+                thread::sleep(delay);
+                let _ = s.write_all(name.as_bytes());
+            });
+        }
+    });
+    addr
+}
+
+#[test]
+fn sticky_learn_follows_the_session() {
+    let a = session_backend("a");
+    let b = session_backend("b");
+    let mut up = upstream(&[a, b]);
+    up.sticky = Some(Sticky {
+        kind: sticky::Kind::Learn.into(),
+        lookup: vec!["$cookie_sid".into()],
+        create: vec!["$upstream_cookie_sid".into()],
+        timeout_ms: 60_000,
+        max_sessions: 100,
+        ..Default::default()
+    });
+    let addr = start(&snapshot(up));
+    // Round robin alternates; each new session is learned on its target.
+    let mut sessions = Vec::new();
+    for _ in 0..4 {
+        let (head, body) = get(addr, "");
+        let sid = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Set-Cookie: SID = "))
+            .and_then(|v| v.split(';').next())
+            .expect("session started")
+            .to_owned();
+        assert!(sid.starts_with(&body), "{sid} from {body}");
+        sessions.push((sid, body));
+    }
+    assert!(sessions.iter().any(|(_, b)| b == "a") && sessions.iter().any(|(_, b)| b == "b"));
+    for (sid, body) in &sessions {
+        for _ in 0..3 {
+            let (_, got) = get(addr, &format!("Cookie: x=1; sid={sid}\r\n"));
+            assert_eq!(&got, body, "session {sid}");
+        }
+    }
+    // An unknown session is balanced, and not learned without a create value.
+    let got: Vec<String> = (0..4)
+        .map(|_| get(addr, "Cookie: sid=nobody\r\n").1)
+        .collect();
+    assert!(
+        got.contains(&"a".into()) && got.contains(&"b".into()),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn sticky_learn_sessions_expire_and_cap() {
+    let a = session_backend("a");
+    let b = session_backend("b");
+    let mut up = upstream(&[a, b]);
+    up.sticky = Some(Sticky {
+        kind: sticky::Kind::Learn.into(),
+        lookup: vec!["$cookie_sid".into()],
+        create: vec!["$upstream_cookie_sid".into()],
+        timeout_ms: 400,
+        max_sessions: 1,
+        learn_after_header: true,
+        ..Default::default()
+    });
+    let addr = start(&snapshot(up));
+    let sid = |head: &str| {
+        head.lines()
+            .find_map(|l| l.strip_prefix("Set-Cookie: SID = "))
+            .and_then(|v| v.split(';').next())
+            .unwrap()
+            .to_owned()
+    };
+    let (h1, b1) = get(addr, "");
+    let s1 = sid(&h1);
+    let pinned =
+        |s: &str, body: &str| (0..4).all(|_| get(addr, &format!("Cookie: sid={s}\r\n")).1 == body);
+    assert!(pinned(&s1, &b1));
+    // With room for one session, the second replaces the first.
+    let (h2, b2) = get(addr, "");
+    let s2 = sid(&h2);
+    assert!(pinned(&s2, &b2));
+    assert!(!pinned(&s1, &b1), "{s1} was replaced");
+    // Unused past the timeout, a session is forgotten; use keeps it alive.
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(200));
+        assert!(pinned(&s2, &b2), "{s2} kept alive by use");
+    }
+    thread::sleep(Duration::from_millis(500));
+    assert!(!pinned(&s2, &b2), "{s2} expired");
+}
+
+#[test]
+fn sticky_learn_sessions_survive_a_reload() {
+    let a = session_backend("a");
+    let b = session_backend("b");
+    let mut up = upstream(&[a, b]);
+    up.sticky = Some(Sticky {
+        kind: sticky::Kind::Learn.into(),
+        lookup: vec!["$cookie_sid".into()],
+        create: vec!["$upstream_cookie_sid".into()],
+        timeout_ms: 60_000,
+        max_sessions: 100,
+        ..Default::default()
+    });
+    up.id = "app".into();
+    let snap = snapshot(up);
+    let rt = Runtime::build(&snap).unwrap();
+    let addr = rt.listeners[0].addrs[0];
+    let server = Server::new(Runtime::empty(), 2);
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut listeners = Listeners::new(vec![workers.handle().clone()], false);
+    listeners.apply(&server, rt).unwrap();
+    let mut pinned = Vec::new();
+    for _ in 0..2 {
+        let (head, body) = get(addr, "");
+        let sid = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Set-Cookie: SID = "))
+            .and_then(|v| v.split(';').next())
+            .unwrap()
+            .to_owned();
+        pinned.push((sid, body));
+    }
+    server.swap(Runtime::build(&snap).unwrap()).unwrap();
+    for (sid, body) in &pinned {
+        for _ in 0..3 {
+            assert_eq!(&get(addr, &format!("Cookie: sid={sid}\r\n")).1, body);
+        }
+    }
+    drop(listeners);
+    std::mem::forget(workers);
+}
+
+#[test]
+fn sticky_learn_header_learns_before_the_body() {
+    for after_header in [true, false] {
+        let a = slow_session_backend("a", Duration::from_millis(600));
+        let b = slow_session_backend("b", Duration::from_millis(600));
+        let mut up = upstream(&[a, b]);
+        up.sticky = Some(Sticky {
+            kind: sticky::Kind::Learn.into(),
+            lookup: vec!["$cookie_sid".into()],
+            create: vec!["$upstream_cookie_sid".into()],
+            timeout_ms: 60_000,
+            max_sessions: 100,
+            learn_after_header: after_header,
+            ..Default::default()
+        });
+        let addr = start(&snapshot(up));
+        // The first response (target a, session a-0) is still streaming
+        // while the next requests carry its session.
+        let first = thread::spawn(move || get(addr, ""));
+        thread::sleep(Duration::from_millis(200));
+        let got: Vec<String> = (0..2)
+            .map(|_| thread::spawn(move || get(addr, "Cookie: sid=a-0\r\n").1))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        assert_eq!(first.join().unwrap().1, "a");
+        if after_header {
+            assert_eq!(got, ["a", "a"], "learned at the head");
+        } else {
+            assert!(got.contains(&"b".into()), "not learned yet: {got:?}");
+        }
+    }
+}

@@ -728,7 +728,10 @@ impl Conn {
                         status = 502;
                         continue;
                     }
+                    self.keep_up_head();
+                    self.sticky_learn(active, p.upstream, i, true);
                     if self.intercepts(p, route, st) {
+                        self.sticky_learn(active, p.upstream, i, false);
                         active
                             .metrics
                             .upstream_response(p.upstream, i, st, started.elapsed());
@@ -748,6 +751,7 @@ impl Conn {
                         active
                             .metrics
                             .upstream_response(p.upstream, i, st, started.elapsed());
+                        self.sticky_learn(active, p.upstream, i, false);
                         return Ok(self.x.keeps_alive());
                     }
                     let keep = if quiet {
@@ -766,6 +770,7 @@ impl Conn {
                     active
                         .metrics
                         .upstream_response(p.upstream, i, st, started.elapsed());
+                    self.sticky_learn(active, p.upstream, i, false);
                     return Ok(keep);
                 }
                 Err(f) => {

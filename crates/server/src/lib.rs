@@ -173,6 +173,9 @@ impl Server {
                     .entry(pool.key())
                     .or_insert_with(|| pool.clone());
             }
+            if let Some(s) = state.sessions() {
+                reuse.sessions.insert(state.id.clone(), s.clone());
+            }
             for (addr, peer) in state.peers() {
                 reuse
                     .peers

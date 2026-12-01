@@ -2594,8 +2594,11 @@ fn access_log_condition_and_escape() {
         }
         panic!("{n} not written");
     };
-    // if=: "" and "0" are not logged.
-    assert_eq!(read("if.log"), "/if/a x\n/if/d -\n");
+    // if=: "" and "0" are not logged. Lines from different workers may
+    // arrive in either order.
+    let mut lines: Vec<String> = read("if.log").lines().map(String::from).collect();
+    lines.sort();
+    assert_eq!(lines, ["/if/a x", "/if/d -"]);
     // escape=none: the value as it is; an empty one is still "-".
     assert_eq!(read("raw.log"), "\"q\"|-\n");
     let _ = std::fs::remove_dir_all(&dir);
@@ -3586,16 +3589,23 @@ fn alias_regex_captures() {
                     fallback: Some(ir::try_files::Fallback::Status(404)),
                 }),
             ),
-            regex("^/fn/(.*)$", format!("{dir}/$1"), Some(ir::TryFiles {
-                files: vec!["$uri".into()],
-                fallback: Some(ir::try_files::Fallback::Status(418)),
-            })),
+            regex(
+                "^/fn/(.*)$",
+                format!("{dir}/$1"),
+                Some(ir::TryFiles {
+                    files: vec!["$uri".into()],
+                    fallback: Some(ir::try_files::Fallback::Status(418)),
+                }),
+            ),
         ],
         vec![],
     );
     let (_, addr) = start(&snap);
     let host = "Host: example.com\r\n";
-    let (h, b) = get(addr, &format!("GET /img/docs/index.html HTTP/1.1\r\n{host}\r\n"));
+    let (h, b) = get(
+        addr,
+        &format!("GET /img/docs/index.html HTTP/1.1\r\n{host}\r\n"),
+    );
     assert_eq!((status(&h), &b[..]), (200, &b"docs"[..]), "{h}");
     let (h, b) = get(addr, &format!("GET /img/a%20b.txt HTTP/1.1\r\n{host}\r\n"));
     assert_eq!((status(&h), &b[..]), (200, &b"space"[..]), "{h}");

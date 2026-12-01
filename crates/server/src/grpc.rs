@@ -254,7 +254,10 @@ impl Conn {
             ) {
                 return Err(502);
             }
+            self.keep_up_head();
+            self.sticky_learn(active, p.upstream, i, true);
             if self.intercepts(p, route, st) {
+                self.sticky_learn(active, p.upstream, i, false);
                 active
                     .metrics
                     .upstream_response(p.upstream, i, st, started.elapsed());
@@ -275,6 +278,7 @@ impl Conn {
             active
                 .metrics
                 .upstream_response(p.upstream, i, st, started.elapsed());
+            self.sticky_learn(active, p.upstream, i, false);
             return Ok(keep);
         }
     }

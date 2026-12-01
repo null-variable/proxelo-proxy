@@ -117,6 +117,7 @@ pub(crate) struct State {
     routes: Box<[Box<str>]>,
     /// Sticky cookie values: the target address's CRC-32 in hex.
     cookies: Box<[[u8; 8]]>,
+    learn: Option<Learn>,
     balancing: Balancing,
     /// Sum of the primary targets' weights, for the hash methods.
     total: i64,
@@ -155,6 +156,23 @@ pub(crate) struct Reuse {
     pub pools: HashMap<(SocketAddr, u32, Duration), Arc<Pool>>,
     /// By upstream ID and target address.
     pub peers: HashMap<(Box<str>, SocketAddr), Arc<Peer>>,
+    /// Learned sticky sessions by upstream ID.
+    pub sessions: HashMap<Box<str>, Arc<Sessions>>,
+}
+
+/// Learned sticky sessions (nginx sticky learn's zone): the session ID's
+/// target address and when it was last used, in `now_ms` time.
+#[derive(Default)]
+pub(crate) struct Sessions(Mutex<HashMap<Box<[u8]>, Session>>);
+
+/// A learned session's target address and last use.
+type Session = (SocketAddr, u64);
+
+/// An upstream's sticky learn sessions and their limits.
+struct Learn {
+    sessions: Arc<Sessions>,
+    timeout_ms: u64,
+    max: usize,
 }
 
 /// The target picked for one attempt. Counts as active until dropped.
@@ -407,6 +425,14 @@ impl State {
                 v
             })
             .collect();
+        let learn = match &up.sticky {
+            Some(proxelo_snapshot::Sticky::Learn(l)) => Some(Learn {
+                sessions: reuse.sessions.get(&up.id).cloned().unwrap_or_default(),
+                timeout_ms: l.timeout.as_millis() as u64,
+                max: l.max_sessions,
+            }),
+            _ => None,
+        };
         // nginx does not track the health of a single server.
         let single = up.targets.len() == 1;
         Ok(Self {
@@ -433,6 +459,7 @@ impl State {
             name_id,
             routes: up.targets.iter().map(|t| t.route.clone()).collect(),
             cookies,
+            learn,
             balancing: up.balancing,
             ring,
             max_fails: if single { 0 } else { up.max_fails },
@@ -550,6 +577,48 @@ impl State {
         &self.cookies[i]
     }
 
+    /// The learned sticky sessions, kept across a reload.
+    pub fn sessions(&self) -> Option<&Arc<Sessions>> {
+        self.learn.as_ref().map(|l| &l.sessions)
+    }
+
+    /// The target of learned session `id`, unless it expired.
+    pub fn by_session(&self, id: &[u8]) -> Option<usize> {
+        let l = self.learn.as_ref()?;
+        let map = l.sessions.0.lock().unwrap_or_else(|e| e.into_inner());
+        let &(addr, last) = map.get(id)?;
+        if now_ms().saturating_sub(last) >= l.timeout_ms {
+            return None;
+        }
+        self.pools.iter().position(|p| p.addr == addr)
+    }
+
+    /// Learns that session `id` is on target `i`, as nginx's learn_peer: a
+    /// live session moves to `i` and is refreshed; otherwise a `create`d ID
+    /// starts one, in place of the session used longest ago when the store
+    /// is full. Expired sessions are the oldest, so they go first.
+    pub fn learn(&self, id: &[u8], i: usize, create: bool) {
+        let Some(l) = &self.learn else { return };
+        let now = now_ms();
+        let addr = self.pools[i].addr;
+        let mut map = l.sessions.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.get_mut(id) {
+            if create || now.saturating_sub(s.1) < l.timeout_ms {
+                *s = (addr, now);
+            }
+            return;
+        }
+        if !create {
+            return;
+        }
+        if map.len() >= l.max
+            && let Some(oldest) = map.iter().min_by_key(|(_, s)| s.1).map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(id.into(), (addr, now));
+    }
+
     /// The first target with sticky route `v`.
     pub fn by_route(&self, v: &[u8]) -> Option<usize> {
         self.routes.iter().position(|r| r.as_bytes() == v)
@@ -592,6 +661,11 @@ impl State {
             && i < self.len()
             && self.candidate(i, c.tried, self.backup[i], now)
         {
+            // nginx's round robin takes a sticky peer as its pick, so the
+            // weights move as for one; the other methods take it directly.
+            if self.balancing == Balancing::RoundRobin && !self.backup[i] {
+                return self.rr(c.tried, false, now, None, Some(i));
+            }
             return Some(i);
         }
         if self.len() > 1 && self.total > 0 && c.tries <= 20 {
@@ -610,8 +684,8 @@ impl State {
             }
         }
         // Round robin, also what the hash methods fall back to.
-        self.rr(c.tried, false, now, None)
-            .or_else(|| self.rr(c.tried, true, now, None))
+        self.rr(c.tried, false, now, None, None)
+            .or_else(|| self.rr(c.tried, true, now, None, None))
     }
 
     /// The primary target at `w` in the cumulative weights.
@@ -694,7 +768,7 @@ impl State {
         }
         loop {
             let name = self.ring[c.hash as usize % self.ring.len()].1;
-            if let Some(i) = self.rr(c.tried, false, now, Some(name)) {
+            if let Some(i) = self.rr(c.tried, false, now, Some(name), None) {
                 return Some(i);
             }
             c.hash = c.hash.wrapping_add(1);
@@ -743,7 +817,17 @@ impl State {
     /// Smooth weighted round robin among the available primary or backup
     /// targets, only those of name `only` when set; with least_conn, among
     /// the ones with the fewest active requests per weight.
-    fn rr(&self, tried: u64, backup: bool, now: u64, only: Option<u32>) -> Option<usize> {
+    /// `sticky` is a target a sticky session names, taken instead of the
+    /// best: without moving the weights when it already ran ahead of its
+    /// share by a whole round, as nginx's get_peer with a hint.
+    fn rr(
+        &self,
+        tried: u64,
+        backup: bool,
+        now: u64,
+        only: Option<u32>,
+        sticky: Option<usize>,
+    ) -> Option<usize> {
         let n = self.len();
         let ok = |i: usize| {
             self.candidate(i, tried, backup, now) && only.is_none_or(|id| self.name_id[i] == id)
@@ -781,6 +865,11 @@ impl State {
         let mut cur = self.current[shard]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = sticky
+            && cur[s] <= self.weights[s] - self.total
+        {
+            return sticky;
+        }
         let mut total = 0;
         let mut best: Option<usize> = None;
         for i in 0..n {
@@ -799,6 +888,7 @@ impl State {
                 best = Some(i);
             }
         }
+        let best = sticky.or(best);
         if let Some(b) = best {
             cur[b] -= total;
         }
@@ -1200,6 +1290,99 @@ mod tests {
 
     fn state(weights: &[u32], balancing: Balancing) -> State {
         State::new(&upstream(weights, balancing), 1, &Reuse::default(), &[]).unwrap()
+    }
+
+    fn learn_upstream(timeout_ms: u64, max: usize) -> Upstream {
+        let mut up = upstream(&[1, 1], Balancing::RoundRobin);
+        up.sticky = Some(proxelo_snapshot::Sticky::Learn(
+            proxelo_snapshot::StickyLearn {
+                lookup: Box::default(),
+                create: Box::default(),
+                timeout: Duration::from_millis(timeout_ms),
+                after_header: false,
+                max_sessions: max,
+            },
+        ));
+        up
+    }
+
+    fn learning(timeout_ms: u64, max: usize) -> State {
+        State::new(&learn_upstream(timeout_ms, max), 1, &Reuse::default(), &[]).unwrap()
+    }
+
+    #[test]
+    fn learned_sessions() {
+        let s = learning(60_000, 2);
+        // Without create, nothing unknown is learned.
+        s.learn(b"x", 1, false);
+        assert_eq!(s.by_session(b"x"), None);
+        s.learn(b"x", 1, true);
+        assert_eq!(s.by_session(b"x"), Some(1));
+        // A known session moves to the target that answered.
+        s.learn(b"x", 0, false);
+        assert_eq!(s.by_session(b"x"), Some(0));
+        // Full: the session used longest ago gives way.
+        s.learn(b"y", 1, true);
+        std::thread::sleep(Duration::from_millis(5));
+        s.learn(b"x", 0, false);
+        s.learn(b"z", 1, true);
+        assert_eq!(
+            (s.by_session(b"x"), s.by_session(b"y"), s.by_session(b"z")),
+            (Some(0), None, Some(1))
+        );
+        // Sessions carry over a reload through Reuse.
+        let mut reuse = Reuse::default();
+        reuse
+            .sessions
+            .insert(s.id.clone(), s.sessions().unwrap().clone());
+        let next = State::new(&learn_upstream(60_000, 2), 1, &reuse, &[]).unwrap();
+        assert_eq!(next.by_session(b"z"), Some(1));
+    }
+
+    #[test]
+    fn sticky_picks_move_round_robin_weights() {
+        let s = state(&[1, 1, 1], Balancing::RoundRobin);
+        let pick = |prefer| {
+            let mut c = Choice {
+                prefer,
+                ..Default::default()
+            };
+            s.pick(&mut c, b"").unwrap().index
+        };
+        // A sticky pick of 0 counts as round robin's turn for 0 ...
+        assert_eq!(pick(Some(0)), 0);
+        assert_eq!((pick(None), pick(None), pick(None)), (1, 2, 0));
+        // ... while one past a whole round ahead leaves the weights alone,
+        // as nginx's low_limit.
+        assert_eq!((pick(Some(0)), pick(Some(0)), pick(Some(0))), (0, 0, 0));
+        // Without that rule 0 would fall behind by three turns: (1, 2, 1).
+        assert_eq!((pick(None), pick(None), pick(None)), (1, 2, 0));
+        // A sticky target that is not round robin's best still wins, and
+        // owes the turns: the next picks go to the others first.
+        let s = state(&[1, 1, 1], Balancing::RoundRobin);
+        let mut c = Choice {
+            prefer: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(s.pick(&mut c, b"").unwrap().index, 2);
+        let next: Vec<usize> = (0..3)
+            .map(|_| s.pick(&mut Choice::default(), b"").unwrap().index)
+            .collect();
+        assert_eq!(next, [0, 1, 0]);
+    }
+
+    #[test]
+    fn learned_sessions_expire() {
+        let s = learning(30, 10);
+        s.learn(b"x", 1, true);
+        assert_eq!(s.by_session(b"x"), Some(1));
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(s.by_session(b"x"), None);
+        // An expired session is not revived without a create value.
+        s.learn(b"x", 0, false);
+        assert_eq!(s.by_session(b"x"), None);
+        s.learn(b"x", 0, true);
+        assert_eq!(s.by_session(b"x"), Some(0));
     }
 
     fn pick(s: &State, tried: u64) -> Option<usize> {

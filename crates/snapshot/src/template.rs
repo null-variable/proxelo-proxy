@@ -140,6 +140,11 @@ pub enum Part {
     Header(Box<[u8]>),
     /// `$arg_<name>`.
     Arg(Box<[u8]>),
+    /// `$upstream_http_<name>`: a header of the upstream response, with the
+    /// lowercase name using `-`.
+    UpstreamHeader(Box<[u8]>),
+    /// `$upstream_cookie_<name>`: a cookie the upstream response sets.
+    UpstreamCookie(Box<[u8]>),
     /// `$cookie_<name>`.
     Cookie(Box<[u8]>),
     /// `$auth_resp_<name>`: a header of the forward auth response, with the
@@ -356,6 +361,18 @@ fn var(name: &str) -> Option<Part> {
             if let Some(h) = name.strip_prefix("http_").filter(|h| !h.is_empty()) {
                 return Some(Part::Header(header(h)));
             }
+            if let Some(h) = name
+                .strip_prefix("upstream_http_")
+                .filter(|h| !h.is_empty())
+            {
+                return Some(Part::UpstreamHeader(header(h)));
+            }
+            if let Some(c) = name
+                .strip_prefix("upstream_cookie_")
+                .filter(|c| !c.is_empty())
+            {
+                return Some(Part::UpstreamCookie(c.as_bytes().into()));
+            }
             if let Some(h) = name.strip_prefix("auth_resp_").filter(|h| !h.is_empty()) {
                 return Some(Part::AuthResp(header(h)));
             }
@@ -400,6 +417,15 @@ mod tests {
         );
         assert!(t.uses_captures());
         assert!(!Template::parse("$uri/").unwrap().uses_captures());
+        assert_eq!(
+            Template::parse("$upstream_http_X_Sid$upstream_cookie_SID")
+                .unwrap()
+                .parts(),
+            &[
+                Part::UpstreamHeader((*b"x-sid").into()),
+                Part::UpstreamCookie((*b"SID").into()),
+            ]
+        );
     }
 
     #[test]

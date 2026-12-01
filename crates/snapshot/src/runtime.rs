@@ -956,6 +956,22 @@ pub enum Sticky {
     /// Templates tried in order; the first non-empty value names a target
     /// by its route.
     Route(Box<[Template]>),
+    Learn(StickyLearn),
+}
+
+/// Sessions learned from the traffic (nginx sticky learn).
+#[derive(Debug)]
+pub struct StickyLearn {
+    /// Tried in order for the ID a request carries.
+    pub lookup: Box<[Template]>,
+    /// Tried in order after the response for a new session ID.
+    pub create: Box<[Template]>,
+    /// A session unused this long is forgotten.
+    pub timeout: Duration,
+    /// Learn at the response head rather than after the whole response.
+    pub after_header: bool,
+    /// Sessions kept at most.
+    pub max_sessions: usize,
 }
 
 #[derive(Debug)]
@@ -1087,19 +1103,43 @@ fn health_check(h: &ir::HealthCheck, at: &str) -> Result<HealthCheck, BuildError
 
 fn sticky(s: &ir::Sticky, at: &str, names: &[Box<str>]) -> Result<Sticky, BuildError> {
     use std::fmt::Write as _;
-    if s.kind() == ir::sticky::Kind::Route {
-        let route = s
-            .route
-            .iter()
+    let templates = |list: &[String], field: &str| -> Result<Box<[Template]>, BuildError> {
+        list.iter()
             .enumerate()
             .map(|(i, r)| {
                 Template::parse_in(r, names).map_err(|error| BuildError::Field {
-                    field: format!("{at}.route[{i}]"),
+                    field: format!("{at}.{field}[{i}]"),
                     error,
                 })
             })
-            .collect::<Result<_, _>>()?;
-        return Ok(Sticky::Route(route));
+            .collect()
+    };
+    match s.kind() {
+        ir::sticky::Kind::Route => return Ok(Sticky::Route(templates(&s.route, "route")?)),
+        ir::sticky::Kind::Learn => {
+            let need = |field: &str, ok: bool| {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(BuildError::Field {
+                        field: format!("{at}.{field}"),
+                        error: "is required for learn".into(),
+                    })
+                }
+            };
+            need("lookup", !s.lookup.is_empty())?;
+            need("create", !s.create.is_empty())?;
+            need("timeout_ms", s.timeout_ms > 0)?;
+            need("max_sessions", s.max_sessions > 0)?;
+            return Ok(Sticky::Learn(StickyLearn {
+                lookup: templates(&s.lookup, "lookup")?,
+                create: templates(&s.create, "create")?,
+                timeout: Duration::from_millis(s.timeout_ms.into()),
+                after_header: s.learn_after_header,
+                max_sessions: s.max_sessions as usize,
+            }));
+        }
+        _ => {}
     }
     let mut attributes = String::new();
     let _ = write!(
@@ -1693,7 +1733,10 @@ impl Runtime {
             }) {
                 return Err(BuildError::Field {
                     field: format!("access_logs[{i}]"),
-                    error: format!("{} is already used with other buffer, flush or gzip", l.path),
+                    error: format!(
+                        "{} is already used with other buffer, flush or gzip",
+                        l.path
+                    ),
                 });
             }
         }
@@ -2918,6 +2961,50 @@ mod tests {
     }
 
     #[test]
+    fn sticky_learn() {
+        let mut snap = snapshot(vec![], None);
+        let learn = ir::Sticky {
+            kind: ir::sticky::Kind::Learn.into(),
+            lookup: vec!["$cookie_sid".into()],
+            create: vec!["$upstream_cookie_sid".into(), "$upstream_http_x_sid".into()],
+            timeout_ms: 600_000,
+            max_sessions: 8000,
+            learn_after_header: true,
+            ..Default::default()
+        };
+        snap.upstreams[0].sticky = Some(learn.clone());
+        let rt = Runtime::build(&snap).unwrap();
+        let Some(Sticky::Learn(l)) = &rt.upstreams[0].sticky else {
+            panic!("no learn");
+        };
+        assert_eq!(l.create.len(), 2);
+        assert_eq!(
+            (l.timeout, l.after_header, l.max_sessions),
+            (Duration::from_secs(600), true, 8000)
+        );
+        for (field, f) in [
+            (
+                "lookup",
+                (|s: &mut ir::Sticky| s.lookup.clear()) as fn(&mut ir::Sticky),
+            ),
+            ("create", |s| s.create.clear()),
+            ("timeout_ms", |s| s.timeout_ms = 0),
+            ("max_sessions", |s| s.max_sessions = 0),
+        ] {
+            let mut bad = learn.clone();
+            f(&mut bad);
+            snap.upstreams[0].sticky = Some(bad);
+            let err = Runtime::build(&snap).unwrap_err().to_string();
+            assert!(err.contains(&format!("sticky.{field}")), "{field}: {err}");
+        }
+        let mut bad = learn;
+        bad.create = vec!["$nonsense".into()];
+        snap.upstreams[0].sticky = Some(bad);
+        let err = Runtime::build(&snap).unwrap_err().to_string();
+        assert!(err.contains("sticky.create[0]"), "{err}");
+    }
+
+    #[test]
     fn sticky_cookie_attributes() {
         let mut snap = snapshot(vec![], None);
         snap.upstreams[0].sticky = Some(ir::Sticky {
@@ -3035,14 +3122,26 @@ mod access_log_tests {
     fn buffer_flush_gzip() {
         let rt = build(vec![log(0, 0, 1), log(0, 0, 1)]).unwrap();
         // gzip alone has nginx's 64k buffer.
-        assert_eq!((rt.access_logs[0].buffer, rt.access_logs[0].gzip), (64 * 1024, 1));
+        assert_eq!(
+            (rt.access_logs[0].buffer, rt.access_logs[0].gzip),
+            (64 * 1024, 1)
+        );
         let rt = build(vec![log(4096, 2000, 0)]).unwrap();
         assert_eq!(rt.access_logs[0].flush, Some(Duration::from_secs(2)));
         assert_eq!(rt.access_logs[0].buffer, 4096);
-        assert_eq!(field(build(vec![log(0, 1000, 0)])), "access_logs[0].flush_ms");
-        assert_eq!(field(build(vec![log(0, 0, 10)])), "access_logs[0].gzip_level");
+        assert_eq!(
+            field(build(vec![log(0, 1000, 0)])),
+            "access_logs[0].flush_ms"
+        );
+        assert_eq!(
+            field(build(vec![log(0, 0, 10)])),
+            "access_logs[0].gzip_level"
+        );
         // Two logs to one file share its buffer, as in nginx.
-        assert_eq!(field(build(vec![log(4096, 0, 0), log(0, 0, 0)])), "access_logs[1]");
+        assert_eq!(
+            field(build(vec![log(4096, 0, 0), log(0, 0, 0)])),
+            "access_logs[1]"
+        );
         let mut other = log(0, 0, 0);
         other.path = "/var/log/b.log".into();
         build(vec![log(4096, 0, 0), other]).unwrap();

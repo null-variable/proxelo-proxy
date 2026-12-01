@@ -84,7 +84,10 @@ fn serve(rx: &Receiver<Msg>) {
         match msg {
             Msg::Line { path, mode, bytes } => {
                 w.line(&path, mode, &bytes, Instant::now());
-                RECYCLE.lock().unwrap_or_else(|e| e.into_inner()).push(bytes);
+                RECYCLE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(bytes);
             }
             Msg::Reopen => {
                 w.flush_all();

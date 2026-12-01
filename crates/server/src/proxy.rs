@@ -231,7 +231,10 @@ impl Conn {
                         ups.succeeded(i);
                         picked.reached(TimeMetric::Header);
                     }
+                    self.keep_up_head();
+                    self.sticky_learn(active, p.upstream, i, true);
                     if self.intercepts(p, route, st) {
+                        self.sticky_learn(active, p.upstream, i, false);
                         active
                             .metrics
                             .upstream_response(p.upstream, i, st, started.elapsed());
@@ -250,6 +253,7 @@ impl Conn {
                         _ => (true, false),
                     };
                     if !relay {
+                        self.sticky_learn(active, p.upstream, i, false);
                         // A stored entry answers; the upstream body is left.
                         self.x.sent.upstream_response = Some(connect.elapsed().as_secs_f64());
                         active
@@ -275,6 +279,7 @@ impl Conn {
                     let took = started.elapsed();
                     self.x.sent.upstream_response = Some(connect.elapsed().as_secs_f64());
                     active.metrics.upstream_response(p.upstream, i, st, took);
+                    self.sticky_learn(active, p.upstream, i, false);
                     return Ok(keep);
                 }
                 Err(Ok(Retry)) => {
@@ -540,6 +545,55 @@ impl Conn {
                     .then(|| ups.by_route(&self.x.tmpl))
                     .flatten()
             }),
+            Some(Sticky::Learn(l)) => {
+                let x = &mut self.x;
+                x.sticky_id.clear();
+                for t in &l.lookup {
+                    crate::vars::expand(x, t);
+                    if !x.tmpl.is_empty() {
+                        x.sticky_id.extend_from_slice(&x.tmpl);
+                        break;
+                    }
+                }
+                ups.by_session(&x.sticky_id)
+            }
+        }
+    }
+
+    /// Keeps the upstream response's header lines for `$upstream_http_*`
+    /// and `$upstream_cookie_*`.
+    pub(crate) fn keep_up_head(&mut self) {
+        let x = &mut self.x;
+        x.up_head.clear();
+        for h in self.resp.headers.iter() {
+            x.up_head.extend_from_slice(h.name.get(&self.ubuf.data));
+            x.up_head.extend_from_slice(b": ");
+            x.up_head.extend_from_slice(h.value.get(&self.ubuf.data));
+            x.up_head.push(b'\n');
+        }
+    }
+
+    /// Sticky learn: records the session the response names on target `i`,
+    /// at the response head with `header` or after the response without,
+    /// as configured. A create value starts or moves a session; without one
+    /// the request's lookup session is refreshed.
+    pub(crate) fn sticky_learn(&mut self, active: &Active, upstream: u32, i: usize, header: bool) {
+        let Some(Sticky::Learn(l)) = &active.rt.upstreams[upstream as usize].sticky else {
+            return;
+        };
+        if l.after_header != header {
+            return;
+        }
+        let ups = &active.upstreams[upstream as usize];
+        for t in &l.create {
+            crate::vars::expand(&mut self.x, t);
+            if !self.x.tmpl.is_empty() {
+                ups.learn(&self.x.tmpl, i, true);
+                return;
+            }
+        }
+        if !self.x.sticky_id.is_empty() {
+            ups.learn(&self.x.sticky_id, i, false);
         }
     }
 

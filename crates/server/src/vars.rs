@@ -95,6 +95,8 @@ pub(crate) fn part(x: &mut Exchange, p: &Part, out: &mut Vec<u8>) -> bool {
         Part::Header(name) => x.request_header(name),
         Part::Cookie(name) => x.cookie(name),
         Part::AuthResp(name) => x.auth_resp(name),
+        Part::UpstreamHeader(name) => return x.upstream_header(name, out),
+        Part::UpstreamCookie(name) => x.upstream_cookie(name),
         Part::JwtClaim(name) | Part::JwtHeader(name) => {
             let Some(j) = &x.jwt else { return false };
             let doc = if matches!(p, Part::JwtClaim(_)) {

@@ -13,8 +13,8 @@ use std::io;
 
 use proxelo_http1::Method;
 use proxelo_snapshot::{
-    Action, ErrorPage, ErrorTarget, Fallback, FileTest, MatchError, Return, Rewrite, RewriteCond,
-    ALIAS_ALL, RewriteFlag, RewriteRule, Site, Template, TryFiles, alias_rest,
+    ALIAS_ALL, Action, ErrorPage, ErrorTarget, Fallback, FileTest, MatchError, Return, Rewrite,
+    RewriteCond, RewriteFlag, RewriteRule, Site, Template, TryFiles, alias_rest,
 };
 
 use crate::exchange::{Exchange, to_get};
@@ -625,7 +625,11 @@ impl<'s> Phases<'s> {
             // the URI becomes the location prefix followed by that rest.
             // A regex location's alias root takes the name as it is; a file
             // found becomes the URI and is then looked up under the root.
-            let prefix = if alias == ALIAS_ALL { 0 } else { alias as usize };
+            let prefix = if alias == ALIAS_ALL {
+                0
+            } else {
+                alias as usize
+            };
             if prefix > x.path.len() {
                 return false;
             }

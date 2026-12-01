@@ -80,6 +80,11 @@ pub(crate) struct Exchange {
     pub resp_extra: Vec<u8>,
     /// A Set-Cookie line for a sticky session, added to a proxied response.
     pub sticky_cookie: Vec<u8>,
+    /// Header lines of the last upstream response head, "name: value\n",
+    /// for `$upstream_http_*` and `$upstream_cookie_*`.
+    pub up_head: Vec<u8>,
+    /// The sticky learn session ID the request carries.
+    pub sticky_id: Vec<u8>,
     /// The request and connection limits ran for this request.
     pub limited: bool,
     /// Rate limit nodes held between lookup and accounting.
@@ -257,6 +262,8 @@ impl Exchange {
             sent: Sent::default(),
             resp_extra: Vec::new(),
             sticky_cookie: Vec::new(),
+            up_head: Vec::new(),
+            sticky_id: Vec::new(),
             limited: false,
             rate_held: Vec::new(),
             auth_header: Vec::new(),
@@ -361,6 +368,8 @@ impl Exchange {
         self.sent = Sent::default();
         self.reset_extra();
         self.sticky_cookie.clear();
+        self.up_head.clear();
+        self.sticky_id.clear();
         self.peer = self.conn_peer;
         self.limited = false;
         self.auth_header.clear();
@@ -467,6 +476,46 @@ impl Exchange {
             })
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v)
+    }
+
+    /// Header lines of the upstream response named `name`.
+    fn up_headers<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
+        self.up_head.split(|&c| c == b'\n').filter_map(move |l| {
+            let colon = l.iter().position(|&c| c == b':')?;
+            l[..colon]
+                .eq_ignore_ascii_case(name)
+                .then(|| l[colon + 1..].trim_ascii())
+        })
+    }
+
+    /// `$upstream_http_<name>`: the upstream response's `name` headers,
+    /// joined with ", " as nginx joins repeated headers.
+    pub fn upstream_header(&self, name: &[u8], out: &mut Vec<u8>) -> bool {
+        let mut found = false;
+        for v in self.up_headers(name) {
+            if found {
+                out.extend_from_slice(b", ");
+            }
+            out.extend_from_slice(v);
+            found = true;
+        }
+        found
+    }
+
+    /// `$upstream_cookie_<name>`: the value the upstream response's first
+    /// Set-Cookie for `name` gives, as nginx's parse_set_cookie_lines.
+    pub fn upstream_cookie(&self, name: &[u8]) -> Option<&[u8]> {
+        self.up_headers(b"set-cookie").find_map(|v| {
+            let rest = v
+                .get(..name.len())
+                .filter(|n| n.eq_ignore_ascii_case(name) && v.len() > name.len())
+                .map(|_| &v[name.len()..])?;
+            let rest = rest
+                .trim_ascii_start()
+                .strip_prefix(b"=")?
+                .trim_ascii_start();
+            Some(&rest[..rest.iter().position(|&c| c == b';').unwrap_or(rest.len())])
+        })
     }
 
     pub fn request_header(&self, name: &[u8]) -> Option<&[u8]> {
@@ -645,5 +694,26 @@ mod tests {
             host_key(raw, &mut out);
             assert_eq!(out, want);
         }
+    }
+
+    #[test]
+    fn upstream_headers_and_cookies() {
+        let a: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mut x = Exchange::new(a, a);
+        x.up_head.extend_from_slice(
+            b"X-Id: 1\nSet-Cookie: sidx=no\nset-cookie:  SID =  v1 ; Path=/\n\
+              Set-Cookie: sid=v2\nx-id: 2\nSet-Cookie: bad\n",
+        );
+        let mut out = Vec::new();
+        assert!(x.upstream_header(b"x-id", &mut out));
+        assert_eq!(out, b"1, 2");
+        assert!(!x.upstream_header(b"x-none", &mut out));
+        // The first Set-Cookie for the name; the value runs to ';' as in
+        // nginx, keeping trailing spaces.
+        assert_eq!(x.upstream_cookie(b"sid"), Some(&b"v1 "[..]));
+        assert_eq!(x.upstream_cookie(b"bad"), None);
+        x.up_head = b"Set-Cookie: k=val; Path=/\n".to_vec();
+        assert_eq!(x.upstream_cookie(b"k"), Some(&b"val"[..]));
+        assert_eq!(x.upstream_cookie(b"none"), None);
     }
 }
