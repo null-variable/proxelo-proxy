@@ -128,6 +128,15 @@ pub(crate) struct Exchange {
     /// nginx proxy_ignore_client_abort: the upstream response is read to its
     /// end after the client went away.
     pub ignore_abort: bool,
+    /// The add_trailer list of the site or route (nginx add_trailer).
+    pub trailers: Option<std::sync::Arc<[proxelo_snapshot::HeaderValue]>>,
+    /// The status the response's trailers are for; 0 when it has none and
+    /// its framing need not change for them (nginx expect_trailers).
+    pub trailer_status: u16,
+    /// nginx proxy_pass_trailers: the upstream's trailers go on.
+    pub pass_trailers: bool,
+    /// The upstream trailer lines that go on, each ending in CRLF.
+    pub up_trailers: Vec<u8>,
     /// The client went away while `ignore_abort` held; writes are dropped.
     pub client_gone: bool,
     /// nginx proxy_force_ranges: a single byte range of a 200 of known
@@ -282,6 +291,10 @@ impl Exchange {
             alt_svc: Vec::new(),
             waf_rules: Vec::new(),
             filters: None,
+            trailers: None,
+            trailer_status: 0,
+            pass_trailers: false,
+            up_trailers: Vec::new(),
             uid: crate::filter::Uid::default(),
             uid_lines: Vec::new(),
             err_lines: Vec::new(),
@@ -350,6 +363,10 @@ impl Exchange {
         self.oidc_email.clear();
         self.waf_rules.clear();
         self.filters = None;
+        self.trailers = None;
+        self.trailer_status = 0;
+        self.pass_trailers = false;
+        self.up_trailers.clear();
         self.uid.reset();
         self.uid_lines.clear();
         self.err_lines.clear();

@@ -46,6 +46,11 @@ fn slow_upstream(delay: Duration) -> (SocketAddr, Arc<AtomicUsize>) {
 
 /// `streams` is http2_max_concurrent_streams; zero is the default.
 fn start(upstream: SocketAddr, streams: u32) -> SocketAddr {
+    start_with(upstream, streams, Vec::new())
+}
+
+/// Like [`start`], the route with add_trailer's `trailers`.
+fn start_with(upstream: SocketAddr, streams: u32, trailers: Vec<ir::HeaderValue>) -> SocketAddr {
     let addr = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -86,6 +91,7 @@ fn start(upstream: SocketAddr, streams: u32) -> SocketAddr {
                         ..Default::default()
                     })),
                 }),
+                response_trailers: trailers,
                 ..Default::default()
             }],
             ..Default::default()
@@ -241,4 +247,29 @@ async fn concurrent_streams_limit() {
     for (resp, _) in open {
         assert_eq!(resp.await.unwrap().status(), 200);
     }
+}
+
+/// add_trailer's fields arrive as an HTTP/2 trailers frame.
+#[tokio::test]
+async fn response_trailers() {
+    let (up, _) = slow_upstream(Duration::ZERO);
+    let trailer = ir::HeaderValue {
+        name: "X-T".into(),
+        value: "$uri".into(),
+        always: false,
+    };
+    let (mut send, _conn) = connect(start_with(up, 0, vec![trailer])).await;
+    send = send.ready().await.unwrap();
+    let (resp, _) = send.send_request(get(), true).unwrap();
+    let resp = resp.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("content-length").is_none());
+    let mut body = resp.into_body();
+    let mut data = Vec::new();
+    while let Some(d) = body.data().await {
+        data.extend_from_slice(&d.unwrap());
+    }
+    assert_eq!(data, b"ok");
+    let t = body.trailers().await.unwrap().unwrap();
+    assert_eq!(t.get("x-t").unwrap(), "/");
 }

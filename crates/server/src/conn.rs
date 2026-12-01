@@ -748,7 +748,8 @@ impl Conn {
         let head = self.out.len() - body;
         // Encode first: `&&` would skip it for responses that close anyway.
         let (close, encoded) = self.encode_buffered(status, body);
-        if frame && !encoded {
+        // Trailers make the response chunked (nginx expect_trailers).
+        if (frame || self.x.trailer_status != 0) && !encoded {
             self.frame_buffered(body);
         }
         let keep = keep && !close && !filter_close;

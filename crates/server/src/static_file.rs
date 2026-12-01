@@ -112,7 +112,9 @@ impl Conn {
                 })
                 .and_then(|(e, c)| compress::Coder::new(e, c).ok().map(|k| (e, k)))
         };
-        let ranges = if encoding.is_some() || plan.reframe {
+        // add_trailer's trailers make the whole file go out chunked.
+        let trailed = !not_modified && crate::headers::trailing(&self.x, self.x.status(200));
+        let ranges = if encoding.is_some() || plan.reframe || trailed {
             Ranges::WHOLE
         } else {
             ranges
@@ -128,7 +130,7 @@ impl Conn {
         if status == 416 {
             return self.unsatisfiable(len, keep).await;
         }
-        if encoding.is_some() || plan.reframe {
+        if encoding.is_some() || plan.reframe || trailed {
             return self
                 .send_encoded(file, encoding, plan, mime, &modified, vary, status)
                 .await;
@@ -320,7 +322,7 @@ impl Conn {
             if chunked {
                 compress::push_chunk(&mut self.out, &coded);
                 if last {
-                    self.out.extend_from_slice(b"0\r\n\r\n");
+                    crate::headers::last_chunk(&mut self.x, &mut self.out);
                 }
             } else {
                 self.out.extend_from_slice(&coded);
@@ -400,7 +402,7 @@ impl Conn {
             if chunked {
                 compress::push_chunk(&mut self.out, &coded);
                 if last {
-                    self.out.extend_from_slice(b"0\r\n\r\n");
+                    crate::headers::last_chunk(&mut self.x, &mut self.out);
                 }
             } else {
                 self.out.extend_from_slice(&coded);
@@ -497,10 +499,8 @@ impl Conn {
         out.extend_from_slice(b"\r\n");
         let head = self.x.req.method == Method::Head;
         reply::page(out, &self.x, 416, keep, head, &self.x.resp_extra);
-        self.x.sent.status = 416;
-        self.x.sent.bytes = out.len() as u64;
-        self.x.sent.body_bytes = body_len(out) as u64;
-        self.respond(keep).await
+        let body = body_len(out);
+        self.send(keep, 416, body).await
     }
 
     /// nginx flv: the file from byte `start`, after the 13-byte FLV header,
@@ -577,9 +577,7 @@ impl Conn {
         out.extend_from_slice(b"\r\n");
         let head = self.x.req.method == Method::Head;
         reply::page(out, &self.x, 301, keep, head, &self.x.resp_extra);
-        self.x.sent.status = 301;
-        self.x.sent.bytes = out.len() as u64;
-        self.x.sent.body_bytes = body_len(out) as u64;
-        self.respond(keep).await
+        let body = body_len(out);
+        self.send(keep, 301, body).await
     }
 }

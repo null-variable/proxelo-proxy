@@ -739,16 +739,22 @@ impl crate::conn::Conn {
         (n, p.reframe && !head_only && !close, close)
     }
 
-    /// Sends a complete body of `body` bytes at the end of `out` chunked:
-    /// the filters changed its length.
+    /// Sends a complete body of `body` bytes at the end of `out` chunked,
+    /// without its Content-Length: the filters changed its length or it has
+    /// trailers.
     pub(crate) fn frame_buffered(&mut self, body: usize) {
         let head_end = self.out.len() - body;
         let mut out = std::mem::take(&mut self.zout);
         out.clear();
-        out.extend_from_slice(&self.out[..head_end - 2]);
+        for line in self.out[..head_end - 2].split_inclusive(|&c| c == b'\n') {
+            let n = b"content-length:".len();
+            if line.len() < n || !line[..n].eq_ignore_ascii_case(b"content-length:") {
+                out.extend_from_slice(line);
+            }
+        }
         out.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
         crate::compress::push_chunk(&mut out, &self.out[head_end..]);
-        out.extend_from_slice(b"0\r\n\r\n");
+        crate::headers::last_chunk(&mut self.x, &mut out);
         std::mem::swap(&mut self.out, &mut out);
         self.zout = out;
     }

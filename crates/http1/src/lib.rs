@@ -328,7 +328,8 @@ const fn tchar_table() -> [bool; 256] {
 
 static TCHAR: [bool; 256] = tchar_table();
 
-fn is_token(b: &[u8]) -> bool {
+/// Whether `b` is an RFC 9110 token, as a field name must be.
+pub fn is_token(b: &[u8]) -> bool {
     !b.is_empty() && b.iter().all(|&c| TCHAR[c as usize])
 }
 

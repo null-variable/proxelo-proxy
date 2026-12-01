@@ -437,6 +437,14 @@ impl Conn {
             let enc = e.header(b"content-encoding").is_some_and(|v| !v.is_empty());
             crate::filter::plan(&mut self.x, status, &ct, Some(len), enc)
         };
+        // add_trailer's trailers make the body go out chunked, like a body
+        // the filters change.
+        if status != 304
+            && status != 416
+            && crate::headers::trailing(&self.x, self.x.status(e.status))
+        {
+            plan.reframe = true;
+        }
         // A body the filters change is sent whole.
         let (status, ranges) = if plan.reframe && status == 206 {
             (self.x.status(e.status), range::Ranges::WHOLE)

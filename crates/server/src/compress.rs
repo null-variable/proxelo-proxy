@@ -432,7 +432,7 @@ impl crate::conn::Conn {
                     if done.is_ok() {
                         if chunked {
                             push_chunk(&mut out, &coded);
-                            out.extend_from_slice(b"0\r\n\r\n");
+                            crate::headers::last_chunk(&mut self.x, &mut out);
                         } else {
                             out.extend_from_slice(&coded);
                         }

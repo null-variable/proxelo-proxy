@@ -204,6 +204,7 @@ impl<'s> Phases<'s> {
         }
         x.compression = site.compression;
         x.filters.clone_from(&site.filters);
+        x.trailers.clone_from(&site.response_trailers);
         match self.rewrite(x, &site.rewrites) {
             Ok(Rw::Continue | Rw::Changed) => match &site.ret {
                 Some(r) => self.ret(x, r),
@@ -230,6 +231,7 @@ impl<'s> Phases<'s> {
         }
         x.compression = route.compression;
         x.filters.clone_from(&route.filters);
+        x.trailers.clone_from(&route.response_trailers);
         // The route's core settings hold from its rewrites on, as for an
         // nginx location ($invalid_referer, for one).
         if !std::sync::Arc::ptr_eq(&x.http, &route.http) {

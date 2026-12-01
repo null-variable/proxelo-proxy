@@ -2643,3 +2643,133 @@ fn invalid_referer() {
     // Without valid_referers every request is valid.
     assert_eq!(ask("/other", Some("http://evil.com/")), "[]");
 }
+
+#[test]
+fn response_trailers() {
+    use path_match::Kind::Prefix;
+    let tv = |name: &str, value: &str, always: bool| ir::HeaderValue {
+        name: name.into(),
+        value: value.into(),
+        always,
+    };
+    let ret = |path: &str, status: u32, text: &str| {
+        route(
+            Prefix,
+            path,
+            action::Kind::Return(ir::ReturnAction {
+                status,
+                text: text.into(),
+            }),
+        )
+    };
+    let (up, _) = scripted(|_, s| {
+        let _ = s.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n\
+              2\r\nhi\r\n0\r\nX-Up: up\r\nX-Hidden: h\r\nDate: d\r\n\r\n",
+        );
+    });
+    let (fixed, _) = scripted(|_, s| {
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    });
+    let mut r = ret("/ret/", 200, "hello");
+    r.response_trailers = vec![tv("X-T", "$uri", false), tv("X-E", "", false)];
+    let mut not_found = ret("/nf/", 404, "nope");
+    not_found.response_trailers = vec![tv("X-T", "t", false)];
+    let mut always = ret("/always/", 404, "nope");
+    always.response_trailers = vec![tv("X-A", "a", true), tv("X-T", "t", false)];
+    let mut plain = route(Prefix, "/p/", proxy(0));
+    plain.response_trailers = vec![tv("X-Own", "own", false)];
+    let mut passed = route(
+        Prefix,
+        "/pt/",
+        action::Kind::Proxy(ProxyAction {
+            upstream: 0,
+            pass_trailers: true,
+            hide_headers: vec!["X-Hidden".into()],
+            ..Default::default()
+        }),
+    );
+    passed.response_trailers = vec![tv("X-Own", "own", false)];
+    let relay = route(
+        Prefix,
+        "/relay/",
+        action::Kind::Proxy(ProxyAction {
+            upstream: 0,
+            ..Default::default()
+        }),
+    );
+    let mut length = route(Prefix, "/len/", proxy(1));
+    length.response_trailers = vec![tv("X-L", "l", false)];
+    let root = std::env::temp_dir().join(format!("proxelo-trailers-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("f/d")).unwrap();
+    std::fs::write(root.join("f/a.txt"), "file").unwrap();
+    let mut file = route(Prefix, "/f/", static_root(&root));
+    file.response_trailers = vec![tv("X-F", "f", false)];
+    let snap = snapshot(
+        vec![r, not_found, always, plain, passed, relay, length, file],
+        vec![upstream(&[up], 0), upstream(&[fixed], 0)],
+    );
+    let (_, addr) = start(&snap);
+    let raw = |req: &str| {
+        let mut s = client(addr);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        (head.to_owned(), body.to_owned())
+    };
+    let get11 = |path: &str| {
+        raw(&format!(
+            "GET {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        ))
+    };
+
+    // A return gets chunked, without Content-Length, ending in the trailer;
+    // the empty value is left out.
+    let (head, body) = get11("/ret/a");
+    assert!(head.contains("Transfer-Encoding: chunked"), "{head}");
+    assert!(!head.contains("Content-Length"), "{head}");
+    assert_eq!(body, "5\r\nhello\r\n0\r\nX-T: /ret/a\r\n\r\n");
+    // Not for a 404 without `always`: its framing stays.
+    let (head, body) = get11("/nf/");
+    assert!(head.contains("Content-Length: 4"), "{head}");
+    assert_eq!(body, "nope");
+    let (_, body) = get11("/always/");
+    assert_eq!(body, "4\r\nnope\r\n0\r\nX-A: a\r\n\r\n");
+    // HTTP/1.0 and HEAD get none.
+    let (head, body) = raw("GET /ret/a HTTP/1.0\r\nHost: example.com\r\n\r\n");
+    assert!(head.contains("Content-Length: 5"), "{head}");
+    assert_eq!(body, "hello");
+    let (head, body) =
+        raw("HEAD /ret/a HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
+    assert!(head.contains("Content-Length: 5"), "{head}");
+    assert_eq!(body, "");
+
+    // Upstream trailers are dropped unless passed; add_trailer's follow.
+    let (_, body) = get11("/p/");
+    assert_eq!(body, "2\r\nhi\r\n0\r\nX-Own: own\r\n\r\n");
+    let (_, body) = get11("/relay/");
+    assert_eq!(body, "2\r\nhi\r\n0\r\n\r\n");
+    // Passed less the hidden ones and nginx's own (Date).
+    let (_, body) = get11("/pt/");
+    assert_eq!(body, "2\r\nhi\r\n0\r\nX-Up: up\r\nX-Own: own\r\n\r\n");
+    // A body of known length is reframed for the trailer.
+    let (head, body) = get11("/len/");
+    assert!(head.contains("Transfer-Encoding: chunked"), "{head}");
+    assert!(!head.contains("Content-Length"), "{head}");
+    assert_eq!(body, "2\r\nok\r\n0\r\nX-L: l\r\n\r\n");
+    // A file goes whole and chunked, its Range ignored as nginx's range
+    // filter does without a length.
+    let (head, body) = raw(
+        "GET /f/a.txt HTTP/1.1\r\nHost: example.com\r\nRange: bytes=0-1\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status(&head), 200, "{head}");
+    assert!(!head.contains("Accept-Ranges"), "{head}");
+    assert_eq!(body, "4\r\nfile\r\n0\r\nX-F: f\r\n\r\n");
+    // A directory redirect is a 301, which has trailers too.
+    let (head, body) = get11("/f/d");
+    assert_eq!(status(&head), 301, "{head}");
+    assert!(body.ends_with("0\r\nX-F: f\r\n\r\n"), "{body}");
+    std::fs::remove_dir_all(&root).unwrap();
+}

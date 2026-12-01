@@ -411,7 +411,7 @@ impl Conn {
         if !head {
             if chunked {
                 crate::compress::push_chunk(out, &body);
-                out.extend_from_slice(b"0\r\n\r\n");
+                crate::headers::last_chunk(&mut self.x, out);
             } else {
                 out.extend_from_slice(&body);
             }

@@ -130,6 +130,8 @@ impl Conn {
         if let Some(keep) = self.read_body().await {
             return Ok(keep);
         }
+        // nginx grpc_pass passes the upstream's trailers (grpc-status).
+        self.x.pass_trailers = true;
         let ups = &active.upstreams[p.upstream as usize];
         let mut choice = Choice {
             prefer: self.sticky(active, p.upstream),

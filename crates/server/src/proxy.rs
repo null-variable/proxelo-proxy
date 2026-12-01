@@ -119,6 +119,7 @@ impl Conn {
         }
         self.x.unbuffered = p.unbuffered;
         self.x.ignore_abort = p.ignore_client_abort;
+        self.x.pass_trailers = p.pass_trailers;
         // Not while the response is stored: the cache takes the whole body.
         self.x.force_ranges = p.force_ranges && route.cache.is_none();
         // After the request went out, a retry is only safe when it can be
@@ -810,7 +811,10 @@ impl Conn {
         // connection for HTTP/1.0 ones.
         let (mut coder, vary) = self.response_coder(status, mode, plan.reframe);
         let coded = coder.as_ref().map(|(_, gunzip)| *gunzip);
-        let reframe = coded.is_some() || plan.reframe;
+        // add_trailer's trailers need a chunked body.
+        let reframe = coded.is_some()
+            || plan.reframe
+            || (self.x.trailer_status != 0 && matches!(mode, Mode::Length(_)));
         if reframe && mode != Mode::None && !compress::chunked_for(&self.x) {
             keep = false;
         }
@@ -1015,12 +1019,15 @@ impl Conn {
                     None => Ok(None),
                 };
                 let chain = k.map(|k| plan.chain(k));
-                self.body_coded(up, mode, read_timeout, chain, client_chunked)
+                self.body_coded(up, mode, read_timeout, chain, client_chunked, edits)
                     .await
             }
             _ => match window {
                 Some(span) => self.body_window(up, mode, read_timeout, span).await,
-                None => self.body_out(up, mode, read_timeout, plan.table()).await,
+                None => {
+                    self.body_out(up, mode, read_timeout, plan.table(), edits)
+                        .await
+                }
             },
         };
         self.x.sent.body_bytes = self.x.sent.bytes.saturating_sub(head_bytes);
@@ -1121,6 +1128,7 @@ impl Conn {
         t: Duration,
         coder: std::io::Result<crate::filter::Chain>,
         chunked: bool,
+        edits: Option<&ProxyEdits>,
     ) -> Result<bool, ()> {
         let mut coder = coder.map_err(|_| ())?;
         let mut left = match mode {
@@ -1128,6 +1136,7 @@ impl Conn {
             _ => 0,
         };
         let mut dec = ChunkedDecoder::new();
+        let mut trailer = Vec::new();
         let mut plain = std::mem::take(&mut self.zin);
         let mut coded = std::mem::take(&mut self.zout);
         let result = loop {
@@ -1143,10 +1152,16 @@ impl Conn {
                 }
                 Mode::Chunked | Mode::Dechunk => {
                     let data = &self.ubuf.data[..self.ubuf.end];
-                    let Ok(take) = dec.advance_with(data, |r| plain.extend_from_slice(&data[r]))
-                    else {
+                    let Ok(take) = dec.advance_full(
+                        data,
+                        |r| plain.extend_from_slice(&data[r]),
+                        |c| trailer.push(c),
+                    ) else {
                         break Err(());
                     };
+                    if trailer.len() > HEAD_BUF {
+                        break Err(());
+                    }
                     self.ubuf.consume(take);
                     dec.is_done()
                 }
@@ -1188,12 +1203,14 @@ impl Conn {
         let result = match result {
             Ok(complete) => {
                 coded.clear();
-                if coder.finish(&mut self.x, &mut coded).await.is_err() {
+                if coder.finish(&mut self.x, &mut coded).await.is_err()
+                    || !pass_trailers(&mut self.x, edits, &trailer)
+                {
                     Err(())
                 } else {
                     if chunked {
                         compress::push_chunk(&mut self.out, &coded);
-                        self.out.extend_from_slice(b"0\r\n\r\n");
+                        headers::last_chunk(&mut self.x, &mut self.out);
                     } else {
                         self.out.extend_from_slice(&coded);
                     }
@@ -1245,12 +1262,14 @@ impl Conn {
         mode: Mode,
         t: Duration,
         map: Option<&[u8; 256]>,
+        edits: Option<&ProxyEdits>,
     ) -> Result<bool, ()> {
         let mut left = match mode {
             Mode::Length(n) => n,
             _ => 0,
         };
         let mut dec = ChunkedDecoder::new();
+        let mut trailer = Vec::new();
         loop {
             // Move what is buffered into `out`, framed for the client.
             let done = match mode {
@@ -1272,21 +1291,42 @@ impl Conn {
                     let out = &mut self.out;
                     let mut fill = self.fill.as_deref_mut();
                     let chunked = mode == Mode::Chunked;
+                    // Framed anew: the upstream's trailer goes on only as
+                    // proxy_pass_trailers says, and add_trailer's are added.
                     let take = dec
-                        .advance_with(data, |r| {
-                            if let Some(f) = &mut fill {
-                                f.tee(&data[r.clone()]);
-                            }
-                            if !chunked {
-                                out.extend_from_slice(&data[r]);
-                            }
-                        })
+                        .advance_full(
+                            data,
+                            |r| {
+                                if r.is_empty() {
+                                    return;
+                                }
+                                if let Some(f) = &mut fill {
+                                    f.tee(&data[r.clone()]);
+                                }
+                                if chunked {
+                                    push_hex(out, r.len() as u64);
+                                    out.extend_from_slice(b"\r\n");
+                                    out.extend_from_slice(&data[r]);
+                                    out.extend_from_slice(b"\r\n");
+                                } else {
+                                    out.extend_from_slice(&data[r]);
+                                }
+                            },
+                            |c| trailer.push(c),
+                        )
                         .map_err(|_| ())?;
-                    if mode == Mode::Chunked {
-                        self.out.extend_from_slice(&self.ubuf.data[..take]);
-                    }
                     self.ubuf.consume(take);
-                    dec.is_done()
+                    if trailer.len() > HEAD_BUF {
+                        return Err(());
+                    }
+                    let done = dec.is_done();
+                    if done && chunked {
+                        if !pass_trailers(&mut self.x, edits, &trailer) {
+                            return Err(());
+                        }
+                        headers::last_chunk(&mut self.x, &mut self.out);
+                    }
+                    done
                 }
                 Mode::Encode | Mode::Raw => {
                     let n = self.ubuf.end;
@@ -1323,7 +1363,7 @@ impl Conn {
             match self.read_upstream(up, max, t).await {
                 Ok(0) if matches!(mode, Mode::Encode | Mode::Raw) => {
                     if mode == Mode::Encode {
-                        self.out.extend_from_slice(b"0\r\n\r\n");
+                        headers::last_chunk(&mut self.x, &mut self.out);
                     }
                     self.flush().await?;
                     return Ok(false);
@@ -1442,4 +1482,41 @@ impl Conn {
             }
         }
     }
+}
+
+/// Keeps the field lines of the upstream trailer `raw` that go on to the
+/// client in `x.up_trailers` (nginx proxy_pass_trailers): none when it is
+/// off, otherwise all but the hidden headers. False for an invalid field
+/// line, which nginx treats as an upstream error.
+fn pass_trailers(x: &mut Exchange, edits: Option<&ProxyEdits>, raw: &[u8]) -> bool {
+    x.up_trailers.clear();
+    if !x.pass_trailers {
+        return true;
+    }
+    for line in raw.split_inclusive(|&c| c == b'\n') {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&c| c == b':') else {
+            return false;
+        };
+        let name = &line[..colon];
+        if !proxelo_http1::is_token(name) {
+            return false;
+        }
+        let passed = edits.is_some_and(|e| e.passes(name));
+        let hidden = [&b"date"[..], b"server", b"x-pad"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+            || (name.len() > 8 && name[..8].eq_ignore_ascii_case(b"x-accel-"))
+            || edits.is_some_and(|e| e.hides(name));
+        if hidden && !passed {
+            continue;
+        }
+        x.up_trailers.extend_from_slice(name);
+        x.up_trailers.extend_from_slice(b": ");
+        x.up_trailers
+            .extend_from_slice(line[colon + 1..].trim_ascii());
+        x.up_trailers.extend_from_slice(b"\r\n");
+    }
+    true
 }

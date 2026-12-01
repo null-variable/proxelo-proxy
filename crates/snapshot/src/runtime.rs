@@ -187,6 +187,10 @@ fn upstream_tls(t: &ir::UpstreamTls) -> UpstreamTls {
     }
 }
 
+fn trailers(list: Box<[HeaderValue]>) -> Option<Arc<[HeaderValue]>> {
+    (!list.is_empty()).then(|| list.into())
+}
+
 /// Changes to a header list: remove, then set, then add.
 #[derive(Debug, Default)]
 pub struct HeaderOps {
@@ -432,6 +436,8 @@ pub struct Site {
     pub certificates: Box<[u32]>,
     pub redirect_https: bool,
     pub response_headers: HeaderOps,
+    /// add_trailer; `None` without any.
+    pub response_trailers: Option<Arc<[HeaderValue]>>,
     pub access_log: Option<u32>,
     pub real_ip: Option<RealIp>,
     /// Index into `Runtime::compressions` for responses without a route.
@@ -454,6 +460,8 @@ pub struct Route {
     pub rewrites: Box<[Rewrite]>,
     pub error_pages: Box<[ErrorPage]>,
     pub response_headers: HeaderOps,
+    /// add_trailer; `None` without any.
+    pub response_trailers: Option<Arc<[HeaderValue]>>,
     pub request_headers: HeaderOps,
     pub access_log: Option<u32>,
     pub access: Access,
@@ -552,6 +560,8 @@ pub struct Proxy {
     pub stream_body: bool,
     /// proxy_buffering off.
     pub unbuffered: bool,
+    /// proxy_pass_trailers.
+    pub pass_trailers: bool,
 }
 
 /// proxy_next_upstream conditions.
@@ -1050,6 +1060,7 @@ fn proxy(p: &ir::ProxyAction) -> Proxy {
         ignore_client_abort: p.ignore_client_abort,
         stream_body: p.no_request_buffering,
         unbuffered: p.no_buffering,
+        pass_trailers: p.pass_trailers,
     }
 }
 
@@ -1356,6 +1367,9 @@ impl Runtime {
                 redirect_https: site.redirect_https,
                 response_headers: b
                     .header_ops(site.response_headers.as_ref(), "response_headers")?,
+                response_trailers: trailers(
+                    b.header_values(&site.response_trailers, "response_trailers")?,
+                ),
                 access_log: site.access_log,
                 real_ip: site
                     .real_ip
@@ -1834,6 +1848,9 @@ impl SiteBuilder<'_> {
                 route.response_headers.as_ref(),
                 &format!("{at}.response_headers"),
             )?,
+            response_trailers: trailers(
+                self.header_values(&route.response_trailers, &format!("{at}.response_trailers"))?,
+            ),
             request_headers: self.header_ops(
                 route.request_headers.as_ref(),
                 &format!("{at}.request_headers"),
@@ -1890,30 +1907,33 @@ impl SiteBuilder<'_> {
         })
     }
 
+    fn header_values(
+        &self,
+        list: &[ir::HeaderValue],
+        at: &str,
+    ) -> Result<Box<[HeaderValue]>, BuildError> {
+        list.iter()
+            .enumerate()
+            .map(|(i, h)| {
+                if !valid_name(&h.name) {
+                    return Err(self.err(format!("{at}[{i}].name"), "not a header name"));
+                }
+                Ok(HeaderValue {
+                    name: h.name.as_bytes().into(),
+                    value: self.template(&h.value, &format!("{at}[{i}].value"))?,
+                    always: h.always,
+                })
+            })
+            .collect()
+    }
+
     fn header_ops(&self, ops: Option<&ir::HeaderOps>, at: &str) -> Result<HeaderOps, BuildError> {
         let Some(ops) = ops else {
             return Ok(HeaderOps::default());
         };
-        let values = |list: &[ir::HeaderValue], field: &str| {
-            list.iter()
-                .enumerate()
-                .map(|(i, h)| {
-                    if !valid_name(&h.name) {
-                        return Err(
-                            self.err(format!("{at}.{field}[{i}].name"), "not a header name")
-                        );
-                    }
-                    Ok(HeaderValue {
-                        name: h.name.as_bytes().into(),
-                        value: self.template(&h.value, &format!("{at}.{field}[{i}].value"))?,
-                        always: h.always,
-                    })
-                })
-                .collect::<Result<Box<[_]>, _>>()
-        };
         Ok(HeaderOps {
-            set: values(&ops.set, "set")?,
-            add: values(&ops.add, "add")?,
+            set: self.header_values(&ops.set, &format!("{at}.set"))?,
+            add: self.header_values(&ops.add, &format!("{at}.add"))?,
             remove: ops
                 .remove
                 .iter()

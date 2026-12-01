@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
-use proxelo_http1::http_date;
+use proxelo_http1::{Method, http_date};
 use proxelo_snapshot::{Expires, ExpiresTime, HeaderOps, HeaderValue};
 
 use crate::exchange::Exchange;
@@ -19,6 +19,40 @@ fn add_header_status(status: u16) -> bool {
         status,
         200 | 201 | 204 | 206 | 301 | 302 | 303 | 304 | 307 | 308
     )
+}
+
+/// Whether a response with `status` gets add_trailer's trailers, which
+/// makes it chunked (nginx expect_trailers and the chunked filter): a main
+/// request's response with a body, to a client that takes chunks, and a
+/// trailer for the status.
+pub(crate) fn trailing(x: &Exchange, status: u16) -> bool {
+    let Some(list) = &x.trailers else {
+        return false;
+    };
+    !x.is_sub()
+        && x.req.method != Method::Head
+        && status >= 200
+        && !matches!(status, 204 | 304)
+        && crate::compress::chunked_for(x)
+        && list.iter().any(|h| h.always || add_header_status(status))
+}
+
+/// Ends a chunked body: the last chunk with the upstream trailers that go
+/// on, then add_trailer's for the response's status (nginx's trailers and
+/// chunked filters). Empty values are left out.
+pub(crate) fn last_chunk(x: &mut Exchange, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"0\r\n");
+    out.extend_from_slice(&x.up_trailers);
+    let status = x.trailer_status;
+    if status != 0
+        && let Some(list) = x.trailers.clone()
+    {
+        let any = add_header_status(status);
+        for h in list.iter().filter(|h| any || h.always) {
+            push(x, out, h);
+        }
+    }
+    out.extend_from_slice(b"\r\n");
 }
 
 /// Expands `t` without touching `x.tmpl`, which may hold the response
@@ -45,6 +79,7 @@ fn push(x: &mut Exchange, out: &mut Vec<u8>, h: &HeaderValue) {
 /// response with `status` into `x.resp_extra`. `modified` is the response's
 /// Last-Modified in seconds since the epoch, if it has one.
 pub(crate) fn response(x: &mut Exchange, ops: &HeaderOps, status: u16, modified: Option<u64>) {
+    x.trailer_status = if trailing(x, status) { status } else { 0 };
     if ops.is_empty() && x.http.expires == Expires::Off {
         x.reset_extra();
         return;
