@@ -361,6 +361,22 @@ async fn relay<R: tokio::io::AsyncRead + Unpin>(
             if resp.status >= 200 {
                 break;
             }
+            // 103 Early Hints goes on (nginx early_hints, which the request
+            // code decided); an HTTP/3 response may follow interim ones.
+            if resp.status == 103 {
+                let mut r = Response::builder().status(StatusCode::EARLY_HINTS);
+                for h in resp.headers.iter() {
+                    if let (Ok(name), Ok(value)) = (
+                        HeaderName::from_bytes(h.name.get(&buf.data)),
+                        HeaderValue::from_bytes(h.value.get(&buf.data)),
+                    ) {
+                        r = r.header(name, value);
+                    }
+                }
+                if let Ok(r) = r.body(()) {
+                    send.send_response(r).await.map_err(|_| ())?;
+                }
+            }
             buf.consume(resp.head_len);
             continue;
         }

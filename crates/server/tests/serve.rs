@@ -3288,3 +3288,60 @@ fn body_in_file_and_early_read() {
     let big_file = file_seen();
     let _ = std::fs::remove_file(big_file);
 }
+
+#[test]
+fn early_hints() {
+    use path_match::Kind::Prefix;
+    let (up, _) = scripted(|_, s| {
+        let _ = s.write_all(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\nX-Pad: p\r\nX-Hide: h\r\n\r\n\
+              HTTP/1.1 103 Early Hints\r\nX-Pad: only\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        );
+    });
+    let mut hinted = route(
+        Prefix,
+        "/h/",
+        action::Kind::Proxy(ProxyAction {
+            upstream: 0,
+            hide_headers: vec!["x-hide".into()],
+            ..Default::default()
+        }),
+    );
+    hinted.http = Some(ir::Http {
+        // $http2 is empty here, so the header decides.
+        early_hints: vec!["$http2".into(), "$http_x_hints".into()],
+        ..Default::default()
+    });
+    let snap = snapshot(
+        vec![hinted, route(Prefix, "/plain/", proxy(0))],
+        vec![upstream(&[up], 0)],
+    );
+    let (_, addr) = start(&snap);
+    let get = |req: &str| {
+        let mut s = client(addr);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let req = |path: &str, version: &str, hints: &str| {
+        format!(
+            "GET {path} {version}\r\nHost: example.com\r\nConnection: close\r\nX-Hints: {hints}\r\n\r\n"
+        )
+    };
+    // Hidden headers are dropped, and a 103 with nothing left is not sent.
+    let r = get(&req("/h/a", "HTTP/1.1", "1"));
+    assert!(
+        r.starts_with(
+            "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\n"
+        ),
+        "{r}"
+    );
+    assert_eq!(r.matches("103").count(), 1, "{r}");
+    // The predicate is false: the 103 is dropped.
+    assert!(get(&req("/h/a", "HTTP/1.1", "0")).starts_with("HTTP/1.1 200"));
+    // Not for HTTP/1.0, nor without early_hints.
+    assert!(get(&req("/h/a", "HTTP/1.0", "1")).starts_with("HTTP/1.1 200"));
+    assert!(get(&req("/plain/a", "HTTP/1.1", "1")).starts_with("HTTP/1.1 200"));
+}

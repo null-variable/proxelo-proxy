@@ -46,11 +46,16 @@ fn slow_upstream(delay: Duration) -> (SocketAddr, Arc<AtomicUsize>) {
 
 /// `streams` is http2_max_concurrent_streams; zero is the default.
 fn start(upstream: SocketAddr, streams: u32) -> SocketAddr {
-    start_with(upstream, streams, Vec::new())
+    start_with(upstream, streams, Vec::new(), None)
 }
 
-/// Like [`start`], the route with add_trailer's `trailers`.
-fn start_with(upstream: SocketAddr, streams: u32, trailers: Vec<ir::HeaderValue>) -> SocketAddr {
+/// Like [`start`], the route with add_trailer's `trailers` and `http`.
+fn start_with(
+    upstream: SocketAddr,
+    streams: u32,
+    trailers: Vec<ir::HeaderValue>,
+    http: Option<ir::Http>,
+) -> SocketAddr {
     let addr = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -92,6 +97,7 @@ fn start_with(upstream: SocketAddr, streams: u32, trailers: Vec<ir::HeaderValue>
                     })),
                 }),
                 response_trailers: trailers,
+                http,
                 ..Default::default()
             }],
             ..Default::default()
@@ -258,7 +264,7 @@ async fn response_trailers() {
         value: "$uri".into(),
         always: false,
     };
-    let (mut send, _conn) = connect(start_with(up, 0, vec![trailer])).await;
+    let (mut send, _conn) = connect(start_with(up, 0, vec![trailer], None)).await;
     send = send.ready().await.unwrap();
     let (resp, _) = send.send_request(get(), true).unwrap();
     let resp = resp.await.unwrap();
@@ -272,4 +278,38 @@ async fn response_trailers() {
     assert_eq!(data, b"ok");
     let t = body.trailers().await.unwrap().unwrap();
     assert_eq!(t.get("x-t").unwrap(), "/");
+}
+
+/// early_hints: an upstream 103 arrives as an HTTP/2 informational
+/// response before the final one.
+#[tokio::test]
+async fn early_hints() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap();
+    thread::spawn(move || {
+        use std::io::{Read, Write};
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n\
+                  HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            );
+        }
+    });
+    let http = ir::Http {
+        early_hints: vec!["$http2".into()],
+        ..Default::default()
+    };
+    let (mut send, _conn) = connect(start_with(up, 0, Vec::new(), Some(http))).await;
+    send = send.ready().await.unwrap();
+    let (mut resp, _) = send.send_request(get(), true).unwrap();
+    let hint = std::future::poll_fn(|cx| resp.poll_informational(cx))
+        .await
+        .expect("an informational response")
+        .unwrap();
+    assert_eq!(hint.status(), 103);
+    assert_eq!(hint.headers()["link"], "</a.css>; rel=preload");
+    assert_eq!(resp.await.unwrap().status(), 200);
 }

@@ -751,6 +751,11 @@ impl Conn {
                     }
                     return Ok(());
                 }
+                if self.resp.status == 103 {
+                    self.early_hints(edits)
+                        .await
+                        .map_err(|()| Err(Fail::Client))?;
+                }
                 self.ubuf.consume(self.resp.head_len);
                 continue;
             }
@@ -1522,6 +1527,61 @@ impl Conn {
     }
 }
 
+impl Conn {
+    /// nginx early_hints: the upstream 103 in `resp` goes on to the client,
+    /// less the headers hidden from the final response, when a template of
+    /// the route holds. Only for the main request of an HTTP/1.1 client;
+    /// HTTP/2 and HTTP/3 streams get it through their pipe.
+    async fn early_hints(&mut self, edits: Option<&ProxyEdits>) -> Result<(), ()> {
+        if self.x.is_sub() || self.x.req.version != Version::Http11 || !self.hints_wanted() {
+            return Ok(());
+        }
+        let data = &self.ubuf.data;
+        let mut out = Vec::with_capacity(256);
+        for h in self.resp.headers.iter() {
+            let name = h.name.get(data);
+            if h.kind.is_hop_by_hop() || hidden(name, edits) {
+                continue;
+            }
+            out.extend_from_slice(name);
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(h.value.get(data));
+            out.extend_from_slice(b"\r\n");
+        }
+        // nginx sends nothing for a 103 without fields.
+        if out.is_empty() {
+            return Ok(());
+        }
+        let mut msg = Vec::with_capacity(out.len() + 32);
+        msg.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\n");
+        msg.extend_from_slice(&out);
+        msg.extend_from_slice(b"\r\n");
+        self.client
+            .send(&msg, self.x.http.send_timeout)
+            .await
+            .map_err(|_| ())
+    }
+
+    fn hints_wanted(&mut self) -> bool {
+        let http = std::sync::Arc::clone(&self.x.http);
+        http.early_hints.iter().any(|t| {
+            crate::vars::expand(&mut self.x, t);
+            !self.x.tmpl.is_empty() && self.x.tmpl != b"0"
+        })
+    }
+}
+
+/// Whether the upstream header `name` stays from the client: hidden by
+/// default (Date, Server, X-Pad, X-Accel-*) or by the route, and not passed.
+fn hidden(name: &[u8], edits: Option<&ProxyEdits>) -> bool {
+    let hidden = [&b"date"[..], b"server", b"x-pad"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+        || (name.len() > 8 && name[..8].eq_ignore_ascii_case(b"x-accel-"))
+        || edits.is_some_and(|e| e.hides(name));
+    hidden && !edits.is_some_and(|e| e.passes(name))
+}
+
 /// Whether the route saves upstream responses (proxy_store): the body is
 /// then relayed whole, not as a forced range.
 pub(crate) fn stores(route: &Route) -> bool {
@@ -1547,13 +1607,7 @@ fn pass_trailers(x: &mut Exchange, edits: Option<&ProxyEdits>, raw: &[u8]) -> bo
         if !proxelo_http1::is_token(name) {
             return false;
         }
-        let passed = edits.is_some_and(|e| e.passes(name));
-        let hidden = [&b"date"[..], b"server", b"x-pad"]
-            .iter()
-            .any(|n| name.eq_ignore_ascii_case(n))
-            || (name.len() > 8 && name[..8].eq_ignore_ascii_case(b"x-accel-"))
-            || edits.is_some_and(|e| e.hides(name));
-        if hidden && !passed {
+        if hidden(name, edits) {
             continue;
         }
         x.up_trailers.extend_from_slice(name);

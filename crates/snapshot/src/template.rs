@@ -27,6 +27,10 @@ pub enum Var {
     ServerProtocol,
     /// `$https`: "on" over TLS, empty otherwise.
     Https,
+    /// "h2" for an HTTP/2 request over TLS, "h2c" without; empty otherwise.
+    Http2,
+    /// "h3" for an HTTP/3 request; empty otherwise.
+    Http3,
     SslProtocol,
     SslCipher,
     SslServerName,
@@ -274,6 +278,8 @@ fn var(name: &str) -> Option<Part> {
         "server_name" => Var::ServerName,
         "server_protocol" => Var::ServerProtocol,
         "https" => Var::Https,
+        "http2" => Var::Http2,
+        "http3" => Var::Http3,
         "ssl_protocol" => Var::SslProtocol,
         "ssl_cipher" => Var::SslCipher,
         "ssl_server_name" => Var::SslServerName,

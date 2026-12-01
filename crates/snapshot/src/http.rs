@@ -134,6 +134,9 @@ pub struct Http {
     pub secure_link: Option<Arc<SecureLink>>,
     /// client_body_in_file_only.
     pub body_in_file: BodyInFile,
+    /// early_hints: an upstream 103 goes on to the client when any
+    /// expands to neither empty nor "0".
+    pub early_hints: Box<[Template]>,
 }
 
 /// nginx client_body_in_file_only: proxied request bodies go to a named
@@ -516,6 +519,7 @@ impl Default for Http {
             symlinks: None,
             secure_link: None,
             body_in_file: BodyInFile::Off,
+            early_hints: Box::default(),
         }
     }
 }
@@ -659,6 +663,11 @@ impl Http {
                 }
                 _ => None,
             },
+            early_hints: h
+                .early_hints
+                .iter()
+                .map(|t| Template::parse_in(t, lookups).map_err(|e| ("early_hints", e)))
+                .collect::<Result<_, _>>()?,
             body_in_file: match h.body_in_file() {
                 ir::BodyInFile::Unspecified => BodyInFile::Off,
                 ir::BodyInFile::On => BodyInFile::On,

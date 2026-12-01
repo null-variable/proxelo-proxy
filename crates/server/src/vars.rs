@@ -254,6 +254,9 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
                 out.extend_from_slice(b"on");
             }
         }
+        Var::Http2 if x.h2 => out.extend_from_slice(if x.https() { b"h2" } else { b"h2c" }),
+        Var::Http3 if x.h3 => out.extend_from_slice(b"h3"),
+        Var::Http2 | Var::Http3 => {}
         Var::SslProtocol => {
             if let Some(t) = &x.tls {
                 out.extend_from_slice(t.protocol.as_bytes());
