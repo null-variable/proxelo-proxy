@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use proxelo_snapshot::{Balancing, Upstream};
+use proxelo_snapshot::{Balancing, TimeMetric, Upstream};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
@@ -35,6 +35,64 @@ pub(crate) struct Peer {
     /// Milliseconds since [`EPOCH`] when the target last came back from
     /// being down; slow start counts from here. 0: never.
     up_since: AtomicU64,
+    /// least_time's averages.
+    timing: Mutex<Timing>,
+}
+
+/// least_time state of a target, in milliseconds (since [`EPOCH`] for
+/// instants), as nginx keeps it per peer.
+#[derive(Default)]
+struct Timing {
+    /// Average of the metric over successful attempts.
+    avg: u64,
+    /// When the target was last picked or failed, at most once per
+    /// fail_timeout; the average decays from here.
+    checked: u64,
+    /// Attempts still waiting for the metric (inflight).
+    reqs: u32,
+    /// Time those attempts spent until `changed`.
+    last: u64,
+    changed: u64,
+    /// Average time of the attempts in flight.
+    inflight: u64,
+}
+
+/// nginx ngx_http_upstream_response_time_avg: an exponentially weighted
+/// average, the first value taken as is.
+fn average(avg: &mut u64, v: u64) {
+    *avg = if *avg == 0 {
+        v
+    } else {
+        (0.5 + v as f64 * 0.05 + *avg as f64 * 0.95) as u64
+    };
+}
+
+impl Peer {
+    fn timing(&self) -> std::sync::MutexGuard<'_, Timing> {
+        self.timing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Timing {
+    /// Updates the average time of the attempts in flight.
+    fn refresh(&mut self, now: u64) {
+        if self.reqs > 0 {
+            let t = self.last / u64::from(self.reqs) + now.saturating_sub(self.changed);
+            average(&mut self.inflight, t);
+        }
+    }
+
+    /// An attempt in flight got its metric after `took`.
+    fn landed(&mut self, now: u64, took: u64) {
+        if self.reqs <= 1 {
+            self.last = 0;
+        } else {
+            self.last = (self.last + now.saturating_sub(self.changed) * u64::from(self.reqs))
+                .saturating_sub(took);
+            self.changed = now;
+        }
+        self.reqs = self.reqs.saturating_sub(1);
+    }
 }
 
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -103,10 +161,36 @@ pub(crate) struct Reuse {
 pub(crate) struct Picked<'a> {
     pub index: usize,
     state: &'a State,
+    started: Instant,
+    /// Counted among least_time's attempts in flight.
+    inflight: bool,
+}
+
+impl Picked<'_> {
+    /// The attempt reached `at` (least_time's metric): a successful one
+    /// counts its time since the pick.
+    pub fn reached(&mut self, at: TimeMetric) {
+        let Balancing::LeastTime(lt) = self.state.balancing else {
+            return;
+        };
+        if lt.metric != at {
+            return;
+        }
+        let took = self.started.elapsed().as_millis() as u64;
+        let mut t = self.state.peers[self.index].timing();
+        average(&mut t.avg, took);
+        if std::mem::take(&mut self.inflight) {
+            t.landed(now_ms(), took);
+        }
+    }
 }
 
 impl Drop for Picked<'_> {
     fn drop(&mut self) {
+        if self.inflight {
+            let took = self.started.elapsed().as_millis() as u64;
+            self.state.peers[self.index].timing().landed(now_ms(), took);
+        }
         self.state.peers[self.index]
             .active
             .fetch_sub(1, Ordering::Relaxed);
@@ -479,10 +563,27 @@ impl State {
         if i < 64 {
             c.tried |= 1 << i;
         }
+        let mut inflight = false;
+        if let Balancing::LeastTime(lt) = self.balancing {
+            let mut t = self.peers[i].timing();
+            if lt.inflight {
+                if t.reqs > 0 {
+                    t.last += now.saturating_sub(t.changed) * u64::from(t.reqs);
+                }
+                t.changed = now;
+                t.reqs += 1;
+                inflight = true;
+            }
+            if now.saturating_sub(t.checked) > self.fail_timeout_ms {
+                t.checked = now;
+            }
+        }
         self.peers[i].active.fetch_add(1, Ordering::Relaxed);
         Some(Picked {
             index: i,
             state: self,
+            started: Instant::now(),
+            inflight,
         })
     }
 
@@ -650,17 +751,26 @@ impl State {
         if n == 1 {
             return ok(0).then_some(0);
         }
-        // Load a/w compared as a * w' against a' * w, without division.
-        let load = |i: usize| {
-            (
+        // Load a/w compared as a * w' against a' * w, without division:
+        // active requests (least_conn) or the estimated time to serve them
+        // (least_time, against the configured weight as nginx does).
+        let load = |i: usize| match self.balancing {
+            Balancing::LeastTime(_) => (self.eta(i, now) as i64, self.weights[i]),
+            _ => (
                 i64::from(self.peers[i].active.load(Ordering::Relaxed)),
                 self.weight(i, now),
-            )
+            ),
         };
         let less = |(a, w): (i64, i64), (b, v): (i64, i64)| a * v < b * w;
         let mut least: Option<(i64, i64)> = None;
-        if self.balancing == Balancing::LeastConn {
+        if matches!(
+            self.balancing,
+            Balancing::LeastConn | Balancing::LeastTime(_)
+        ) {
             for i in (0..n).filter(|&i| ok(i)) {
+                if matches!(self.balancing, Balancing::LeastTime(_)) {
+                    self.peers[i].timing().refresh(now);
+                }
                 let l = load(i);
                 if least.is_none_or(|m| less(l, m)) {
                     least = Some(l);
@@ -695,14 +805,39 @@ impl State {
         best
     }
 
+    /// least_time's estimate for target `i`: its average, decayed when it
+    /// was not picked for a while and raised by requests in flight, rounded
+    /// up to 20 ms or capped at 5 s, times its requests plus one.
+    fn eta(&self, i: usize, now: u64) -> u64 {
+        let Balancing::LeastTime(lt) = self.balancing else {
+            return 0;
+        };
+        let t = self.peers[i].timing();
+        let mut rt = t.avg;
+        let idle = now.saturating_sub(t.checked);
+        if idle > self.fail_timeout_ms {
+            // Halved once per fail_timeout + 1 s, in whole seconds as nginx.
+            let halvings = (idle / 1000) / (self.fail_timeout_ms / 1000 + 1);
+            rt = rt.checked_shr(halvings.min(64) as u32).unwrap_or(0);
+        }
+        if lt.inflight && t.reqs > 0 {
+            rt = rt.max(t.inflight);
+        }
+        rt = if rt > 5000 { 5000 } else { rt + 20 - rt % 20 };
+        rt * (1 + u64::from(self.peers[i].active.load(Ordering::Relaxed)))
+    }
+
     /// Records a failed attempt (nginx: an error, a timeout or a status
     /// listed in proxy_next_upstream other than 403 and 404).
     pub fn failed(&self, i: usize) {
+        let p = &self.peers[i];
+        let now = now_ms();
+        if matches!(self.balancing, Balancing::LeastTime(_)) {
+            p.timing().checked = now;
+        }
         if self.max_fails == 0 {
             return;
         }
-        let p = &self.peers[i];
-        let now = now_ms();
         let last = p.failed_at.swap(now, Ordering::Relaxed);
         if now.saturating_sub(last) >= self.fail_timeout_ms {
             p.fails.store(1, Ordering::Relaxed);
@@ -1077,6 +1212,158 @@ mod tests {
 
     fn pick_key(s: &State, key: &[u8]) -> usize {
         s.pick(&mut Choice::default(), key).unwrap().index
+    }
+
+    fn least_time(metric: TimeMetric, inflight: bool) -> Balancing {
+        Balancing::LeastTime(proxelo_snapshot::LeastTime { metric, inflight })
+    }
+
+    #[test]
+    fn least_time_prefers_the_faster_target() {
+        let s = state(&[1, 1, 1], least_time(TimeMetric::Header, false));
+        let now = now_ms();
+        for (i, avg) in [(0, 300), (1, 100), (2, 105)] {
+            let mut t = s.peers[i].timing();
+            t.avg = avg;
+            t.checked = now;
+        }
+        // 100 and 105 fall in one 20 ms cluster: round robin between them.
+        let picks: Vec<_> = (0..4).map(|_| pick(&s, 0).unwrap()).collect();
+        assert!(!picks.contains(&0), "{picks:?}");
+        assert!(picks.contains(&1) && picks.contains(&2), "{picks:?}");
+        // A busy fast target: 120 * 3 against 300.
+        let held: Vec<_> = (0..2)
+            .map(|_| {
+                s.pick(
+                    &mut Choice {
+                        tried: 0b101,
+                        ..Default::default()
+                    },
+                    b"",
+                )
+                .unwrap()
+            })
+            .collect();
+        assert!(held.iter().all(|p| p.index == 1));
+        assert_eq!(pick(&s, 0b100), Some(0));
+        // Weight divides the estimate: 300/4 beats 120.
+        let w = state(&[4, 1], least_time(TimeMetric::Header, false));
+        for (i, avg) in [(0, 300), (1, 100)] {
+            let mut t = w.peers[i].timing();
+            t.avg = avg;
+            t.checked = now;
+        }
+        assert_eq!(pick(&w, 0), Some(0));
+    }
+
+    #[test]
+    fn least_time_averages_and_decays() {
+        let mut a = 0;
+        average(&mut a, 100);
+        assert_eq!(a, 100);
+        average(&mut a, 300);
+        assert_eq!(a, 110);
+        let s = state(&[1, 1], least_time(TimeMetric::Header, false));
+        let now = now_ms() + 100_000;
+        // fail_timeout 10 s: 25 s without a pick halves twice (25 / 11).
+        let mut t = s.peers[0].timing();
+        t.avg = 400;
+        t.checked = now - 25_000;
+        drop(t);
+        assert_eq!(s.eta(0, now), 120);
+        s.peers[0].timing().checked = now;
+        assert_eq!(s.eta(0, now), 420);
+        // Over 5 s is capped and not clustered.
+        s.peers[0].timing().avg = 9000;
+        assert_eq!(s.eta(0, now), 5000);
+        // Only the configured metric is averaged, on the pick's target.
+        let mut p = s
+            .pick(
+                &mut Choice {
+                    tried: 0b10,
+                    ..Default::default()
+                },
+                b"",
+            )
+            .unwrap();
+        s.peers[0].timing().avg = 0;
+        std::thread::sleep(Duration::from_millis(30));
+        p.reached(TimeMetric::LastByte);
+        assert_eq!(s.peers[0].timing().avg, 0);
+        p.reached(TimeMetric::Header);
+        let avg = s.peers[0].timing().avg;
+        assert!((30..1000).contains(&avg), "{avg}");
+        // Other methods keep no timing.
+        let rr = state(&[1, 1], Balancing::RoundRobin);
+        rr.pick(&mut Choice::default(), b"")
+            .unwrap()
+            .reached(TimeMetric::Header);
+        assert!(
+            rr.peers
+                .iter()
+                .all(|p| p.timing().avg == 0 && p.timing().checked == 0)
+        );
+    }
+
+    #[test]
+    fn least_time_inflight_counts_waiting_requests() {
+        let s = state(&[1, 1], least_time(TimeMetric::Header, true));
+        let mut p = s
+            .pick(
+                &mut Choice {
+                    tried: 0b10,
+                    ..Default::default()
+                },
+                b"",
+            )
+            .unwrap();
+        assert_eq!(s.peers[0].timing().reqs, 1);
+        let q = s
+            .pick(
+                &mut Choice {
+                    tried: 0b10,
+                    ..Default::default()
+                },
+                b"",
+            )
+            .unwrap();
+        assert_eq!(s.peers[0].timing().reqs, 2);
+        p.reached(TimeMetric::Header);
+        assert_eq!(s.peers[0].timing().reqs, 1);
+        // Reaching it again does not count twice; dropping does not either.
+        p.reached(TimeMetric::Header);
+        drop(p);
+        assert_eq!(s.peers[0].timing().reqs, 1);
+        // An attempt dropped before its metric leaves the flight.
+        drop(q);
+        assert_eq!(s.peers[0].timing().reqs, 0);
+        // A request waiting 2 s on the faster target sends the next pick to
+        // the other.
+        let now = now_ms();
+        s.peers[0].timing().avg = 100;
+        s.peers[0].timing().checked = now;
+        {
+            let mut t = s.peers[1].timing();
+            t.avg = 20;
+            t.checked = now;
+            t.reqs = 1;
+            t.changed = now;
+            t.last = 0;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(pick(&s, 0), Some(0));
+        // A slow request still waiting raises the estimate.
+        let now = now_ms() + 100_000;
+        let mut t = s.peers[1].timing();
+        t.avg = 100;
+        t.checked = now;
+        t.reqs = 1;
+        t.changed = now.saturating_sub(2000);
+        t.inflight = 0;
+        t.refresh(now);
+        assert!(t.inflight >= 2000);
+        drop(t);
+        assert!(s.eta(1, now) >= 2000);
     }
 
     #[test]

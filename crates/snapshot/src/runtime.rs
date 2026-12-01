@@ -12,7 +12,7 @@ use openssl::pkey::{PKey, Private};
 use openssl::x509::X509;
 use pcre2::bytes::{CaptureLocations, Regex, RegexBuilder};
 use proxelo_api::snapshot::v1::{
-    self as ir, NextUpstream, action, error_page, host_match, listener_tls, path_match,
+    self as ir, NextUpstream, action, error_page, host_match, least_time, listener_tls, path_match,
     post_action, rewrite, rewrite_if, try_files, upstream,
 };
 
@@ -832,6 +832,26 @@ pub enum Balancing {
     HashConsistent,
     Random,
     RandomTwo,
+    /// nginx least_time.
+    LeastTime(LeastTime),
+}
+
+/// What least_time averages per target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeMetric {
+    /// HTTP response head; stream first byte.
+    Header,
+    LastByte,
+    /// Stream connection.
+    Connect,
+}
+
+/// nginx least_time's arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeastTime {
+    pub metric: TimeMetric,
+    /// Requests still waiting for the metric count with their time so far.
+    pub inflight: bool,
 }
 
 #[derive(Debug)]
@@ -1520,6 +1540,17 @@ impl Runtime {
                     upstream::Balancing::HashConsistent => Balancing::HashConsistent,
                     upstream::Balancing::Random => Balancing::Random,
                     upstream::Balancing::RandomTwo => Balancing::RandomTwo,
+                    upstream::Balancing::LeastTime => {
+                        let lt = up.least_time.unwrap_or_default();
+                        Balancing::LeastTime(LeastTime {
+                            metric: match lt.metric() {
+                                least_time::Metric::Unspecified => TimeMetric::Header,
+                                least_time::Metric::LastByte => TimeMetric::LastByte,
+                                least_time::Metric::Connect => TimeMetric::Connect,
+                            },
+                            inflight: lt.inflight,
+                        })
+                    }
                     upstream::Balancing::RoundRobin | upstream::Balancing::Unspecified => {
                         Balancing::RoundRobin
                     }

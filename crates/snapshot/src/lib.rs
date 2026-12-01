@@ -40,10 +40,10 @@ pub use runtime::{
     AccessLog, Action, Autoindex, AutoindexFormat, Balancing, Buffers, BuildError, Captures,
     Certificate, CheckKind, ClientAuth, ClientAuthMode, Dav, ErrorPage, ErrorTarget, Fallback,
     FileTest, Gateway, GatewayParam, GatewayProtocol, HeaderOps, HeaderValue, HealthCheck,
-    Listener, ListenerTls, MatchError, Memcached, Mp4, NextOn, Pattern, PostAction, Proxy,
-    Resolved, Return, Rewrite, RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime,
-    Site, SocketOpts, StaticHandlers, Sticky, StickyCookie, Stream, StreamRoute, Target, TryFiles,
-    Upstream, UpstreamTls, discovered_key, resolve_key,
+    LeastTime, Listener, ListenerTls, MatchError, Memcached, Mp4, NextOn, Pattern, PostAction,
+    Proxy, Resolved, Return, Rewrite, RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route,
+    Runtime, Site, SocketOpts, StaticHandlers, Sticky, StickyCookie, Stream, StreamRoute, Target,
+    TimeMetric, TryFiles, Upstream, UpstreamTls, discovered_key, resolve_key,
 };
 pub use template::{Part, Template, Var, variable};
 pub use wasm::{WasmFilter, WasmModule, hex};

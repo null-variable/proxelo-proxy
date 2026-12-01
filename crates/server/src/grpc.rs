@@ -16,7 +16,7 @@ use h2::RecvStream;
 use h2::client::SendRequest;
 use http::{HeaderMap, HeaderName, HeaderValue, Request};
 use proxelo_http1::{HeaderKind, Method, parse_response, push_hex, push_u64};
-use proxelo_snapshot::{Proxy, Route};
+use proxelo_snapshot::{Proxy, Route, TimeMetric};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::time::timeout;
 
@@ -147,7 +147,7 @@ impl Conn {
             {
                 return Err(status);
             }
-            let Some(picked) = ups.pick(&mut choice, &self.x.tmpl) else {
+            let Some(mut picked) = ups.pick(&mut choice, &self.x.tmpl) else {
                 return Err(status);
             };
             tries += 1;
@@ -216,6 +216,7 @@ impl Conn {
                 }
             } else {
                 ups.succeeded(i);
+                picked.reached(TimeMetric::Header);
             }
             let (parts, body) = resp.into_parts();
             self.x.sent.upstream_status = st;
@@ -266,7 +267,10 @@ impl Conn {
                 trailers: false,
                 done: end,
             };
-            let (keep, _) = self.relay(&mut rd, route, p.read_timeout).await;
+            let (keep, complete) = self.relay(&mut rd, route, p.read_timeout).await;
+            if complete && !p.next.on_status(st) {
+                picked.reached(TimeMetric::LastByte);
+            }
             self.x.sent.upstream_response = Some(started.elapsed().as_secs_f64());
             active
                 .metrics

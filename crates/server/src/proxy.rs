@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use proxelo_http1::{Body, ChunkedDecoder, HeaderKind, Method, Version, parse_response, push_hex};
-use proxelo_snapshot::{Balancing, BodyInFile, Proxy, ProxyEdits, Route, Sticky};
+use proxelo_snapshot::{Balancing, BodyInFile, Proxy, ProxyEdits, Route, Sticky, TimeMetric};
 use tokio::io::AsyncRead;
 use tokio::time::timeout;
 
@@ -150,7 +150,7 @@ impl Conn {
             {
                 break;
             }
-            let Some(picked) = ups.pick(&mut choice, &self.x.tmpl) else {
+            let Some(mut picked) = ups.pick(&mut choice, &self.x.tmpl) else {
                 // Every target that could take it is at max_conns: wait in
                 // the queue (nginx queue), then pick again.
                 if ups.full(choice.tried) {
@@ -229,6 +229,7 @@ impl Conn {
                         ups.failed(i);
                     } else {
                         ups.succeeded(i);
+                        picked.reached(TimeMetric::Header);
                     }
                     if self.intercepts(p, route, st) {
                         active
@@ -267,6 +268,9 @@ impl Conn {
                     };
                     if complete && self.resp.keep_alive && keep_up && self.ubuf.end == 0 {
                         pool.put(up);
+                    }
+                    if complete && !failure {
+                        picked.reached(TimeMetric::LastByte);
                     }
                     let took = started.elapsed();
                     self.x.sent.upstream_response = Some(connect.elapsed().as_secs_f64());

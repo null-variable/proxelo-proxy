@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use proxelo_snapshot::Stream;
+use proxelo_snapshot::{Stream, TimeMetric};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -290,7 +290,7 @@ async fn connect<'a>(
         {
             return Err(502);
         }
-        let Some(picked) = ups.pick(&mut choice, &x.tmpl) else {
+        let Some(mut picked) = ups.pick(&mut choice, &x.tmpl) else {
             return Err(502);
         };
         tries += 1;
@@ -310,6 +310,7 @@ async fn connect<'a>(
             Ok(up) => {
                 x.sent.upstream_connect = Some(started.elapsed().as_secs_f64());
                 ups.succeeded(i);
+                picked.reached(TimeMetric::Connect);
                 return Ok((up, picked));
             }
             Err(_) => {
@@ -325,7 +326,7 @@ async fn connect<'a>(
 
 /// Relays bytes both ways until either side ends or neither sends for
 /// `idle`, as nginx without proxy_half_close.
-async fn relay<C, U>(client: C, up: U, idle: Duration, x: &mut Exchange)
+async fn relay<C, U>(client: C, up: U, idle: Duration, x: &mut Exchange, picked: &mut Picked<'_>)
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -357,6 +358,9 @@ where
                 s.upstream_sent += n as u64;
             }
             Ok(Side::Up(Ok(n))) => {
+                if session(x).upstream_received == 0 {
+                    picked.reached(TimeMetric::Header);
+                }
                 if !matches!(timeout(idle, cw.write_all(&ub[..n])).await, Ok(Ok(()))) {
                     break;
                 }
@@ -367,6 +371,7 @@ where
     }
     let _ = timeout(idle, cw.shutdown()).await;
     let _ = timeout(idle, uw.shutdown()).await;
+    picked.reached(TimeMetric::LastByte);
 }
 
 impl Server {
@@ -569,7 +574,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         Ok(u) => u,
         Err(status) => return status,
     };
-    let (mut up, _picked) = match connect(x, active, s, upstream).await {
+    let (mut up, mut picked) = match connect(x, active, s, upstream).await {
         Ok(c) => c,
         Err(status) => return status,
     };
@@ -584,7 +589,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         }
         session(x).upstream_sent += early.len() as u64;
     }
-    relay(client, up, s.timeout, x).await;
+    relay(client, up, s.timeout, x, &mut picked).await;
     200
 }
 

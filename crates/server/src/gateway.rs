@@ -14,7 +14,7 @@ use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use proxelo_http1::{HeaderKind, Method, parse_response, push_u64};
-use proxelo_snapshot::{Gateway, GatewayProtocol, Memcached, Proxy, ProxyEdits, Route};
+use proxelo_snapshot::{Gateway, GatewayProtocol, Memcached, Proxy, ProxyEdits, Route, TimeMetric};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -669,7 +669,7 @@ impl Conn {
         let mut tries = 0;
         let mut status = 502;
         loop {
-            let (picked, mut stream, started) = self
+            let (mut picked, mut stream, started) = self
                 .connect(
                     active,
                     p,
@@ -719,6 +719,7 @@ impl Conn {
                         ups.failed(i);
                     } else {
                         ups.succeeded(i);
+                        picked.reached(TimeMetric::Header);
                     }
                     if !last && p.next.on_status(st) {
                         active
@@ -754,8 +755,11 @@ impl Conn {
                         self.x.keeps_alive()
                     } else {
                         self.pace_upstream(p.limit_rate);
-                        let (keep, _) = self.relay(&mut up, route, p.read_timeout).await;
+                        let (keep, complete) = self.relay(&mut up, route, p.read_timeout).await;
                         self.pace_upstream(0);
+                        if complete && !failure {
+                            picked.reached(TimeMetric::LastByte);
+                        }
                         keep
                     };
                     self.x.sent.upstream_response = Some(started.elapsed().as_secs_f64());
@@ -818,7 +822,7 @@ impl Conn {
         let mut tries = 0;
         let mut status = 502;
         loop {
-            let (picked, mut stream, started) = self
+            let (mut picked, mut stream, started) = self
                 .connect(
                     active,
                     p,
@@ -840,6 +844,7 @@ impl Conn {
             match r {
                 Ok(found) => {
                     ups.succeeded(i);
+                    picked.reached(TimeMetric::Header);
                     self.x.sent.upstream_header = Some(started.elapsed().as_secs_f64());
                     let st = if found { 200 } else { 404 };
                     self.x.sent.upstream_status = st;
@@ -849,9 +854,12 @@ impl Conn {
                     if !found {
                         return Err(404);
                     }
-                    let (keep, _) = self
+                    let (keep, complete) = self
                         .relay(&mut tokio::io::empty(), route, p.read_timeout)
                         .await;
+                    if complete {
+                        picked.reached(TimeMetric::LastByte);
+                    }
                     self.x.sent.upstream_response = Some(started.elapsed().as_secs_f64());
                     return Ok(keep);
                 }
