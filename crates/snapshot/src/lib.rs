@@ -37,11 +37,11 @@ pub use http::{
 };
 pub use lookup::{GeoTable, Lookup, MapTable, SplitTable, Table, murmur2};
 pub use runtime::{
-    AccessLog, Action, Autoindex, AutoindexFormat, Balancing, BuildError, Captures, Certificate,
-    CheckKind, ClientAuth, ClientAuthMode, Dav, ErrorPage, ErrorTarget, Fallback, FileTest,
-    Gateway, GatewayParam, GatewayProtocol, HeaderOps, HeaderValue, HealthCheck, Listener,
-    ListenerTls, MatchError, Memcached, Mp4, NextOn, Pattern, Proxy, Resolved, Return, Rewrite,
-    RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime, Site, SocketOpts,
+    AccessLog, Action, Autoindex, AutoindexFormat, Balancing, Buffers, BuildError, Captures,
+    Certificate, CheckKind, ClientAuth, ClientAuthMode, Dav, ErrorPage, ErrorTarget, Fallback,
+    FileTest, Gateway, GatewayParam, GatewayProtocol, HeaderOps, HeaderValue, HealthCheck,
+    Listener, ListenerTls, MatchError, Memcached, Mp4, NextOn, Pattern, Proxy, Resolved, Return,
+    Rewrite, RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime, Site, SocketOpts,
     StaticHandlers, Sticky, StickyCookie, Stream, StreamRoute, Target, TryFiles, Upstream,
     UpstreamTls, discovered_key, resolve_key,
 };

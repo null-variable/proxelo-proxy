@@ -99,7 +99,7 @@ async fn sender(pool: &Pool, p: &Proxy) -> Result<SendRequest<Bytes>, u16> {
         }
         *slot = None;
     }
-    let connect = crate::upstream::tcp_connect(pool.addr, None, p.socket_keepalive);
+    let connect = crate::upstream::tcp_connect(pool.addr, None, p.socket_keepalive, p.socket);
     let tcp = match timeout(p.connect_timeout, connect).await {
         Ok(Ok(s)) => s,
         Ok(Err(_)) => return Err(502),

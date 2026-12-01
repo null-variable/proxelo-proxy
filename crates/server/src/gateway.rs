@@ -380,7 +380,7 @@ impl Conn {
             let local = crate::edits::bind(&mut self.x, edits);
             match timeout(
                 p.connect_timeout,
-                tcp_connect(addr, local, p.socket_keepalive),
+                tcp_connect(addr, local, p.socket_keepalive, p.socket),
             )
             .await
             {

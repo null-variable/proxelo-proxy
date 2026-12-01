@@ -257,10 +257,12 @@ pub struct SocketOpts {
     pub keep_count: Option<u32>,
     /// An IPv6 wildcard also accepts IPv4 (ipv6only=off).
     pub dual_stack: bool,
+    /// listen rcvbuf= and sndbuf=, set on the listening socket.
+    pub buffers: Buffers,
 }
 
 impl SocketOpts {
-    fn build(k: Option<&ir::SoKeepalive>, dual_stack: bool) -> Self {
+    fn build(k: Option<&ir::SoKeepalive>, dual_stack: bool, b: Option<&ir::SocketBuffers>) -> Self {
         let secs = |s: u32| (s != 0).then(|| Duration::from_secs(u64::from(s)));
         SocketOpts {
             keepalive: k.map(|k| k.on),
@@ -268,7 +270,28 @@ impl SocketOpts {
             keep_interval: k.and_then(|k| secs(k.interval_s)),
             keep_count: k.and_then(|k| (k.count != 0).then_some(k.count)),
             dual_stack,
+            buffers: Buffers::build(b),
         }
+    }
+}
+
+/// SO_RCVBUF and SO_SNDBUF of a socket; 0 keeps the system's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Buffers {
+    pub rcvbuf: u32,
+    pub sndbuf: u32,
+}
+
+impl Buffers {
+    fn build(b: Option<&ir::SocketBuffers>) -> Self {
+        b.map_or_else(Buffers::default, |b| Buffers {
+            rcvbuf: b.rcvbuf,
+            sndbuf: b.sndbuf,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Buffers::default()
     }
 }
 
@@ -558,6 +581,8 @@ pub struct Proxy {
     /// proxy_next_upstream_timeout).
     pub next_timeout: Option<Duration>,
     pub socket_keepalive: bool,
+    /// proxy_socket_rcvbuf and proxy_socket_sndbuf.
+    pub socket: Buffers,
     pub force_ranges: bool,
     pub ignore_client_abort: bool,
     /// The request body streams with the client's framing.
@@ -1060,6 +1085,7 @@ fn proxy(p: &ir::ProxyAction) -> Proxy {
         limit_rate: p.limit_rate,
         next_timeout: opt_ms(p.next_upstream_timeout_ms),
         socket_keepalive: p.socket_keepalive,
+        socket: Buffers::build(p.socket.as_ref()),
         force_ranges: p.force_ranges,
         ignore_client_abort: p.ignore_client_abort,
         stream_body: p.no_request_buffering,
@@ -1175,6 +1201,8 @@ pub struct Stream {
     pub tries: u32,
     pub next_timeout: Option<Duration>,
     pub socket_keepalive: bool,
+    /// Upstream proxy_socket_rcvbuf and proxy_socket_sndbuf.
+    pub upstream_socket: Buffers,
 }
 
 #[derive(Debug)]
@@ -1233,7 +1261,8 @@ fn stream(s: &ir::Stream, at: &str) -> Result<Stream, BuildError> {
         udp: s.udp,
         reuse_port: s.reuse_port,
         backlog: s.backlog,
-        socket: SocketOpts::build(s.so_keepalive.as_ref(), s.dual_stack),
+        socket: SocketOpts::build(s.so_keepalive.as_ref(), s.dual_stack, s.socket.as_ref()),
+        upstream_socket: Buffers::build(s.upstream_socket.as_ref()),
         accept_proxy_protocol: s.accept_proxy_protocol,
         proxy_protocol_timeout: ms(s.proxy_protocol_timeout_ms, Duration::from_secs(30)),
         real_ip_from: s
@@ -1301,7 +1330,7 @@ impl Runtime {
                 addrs,
                 reuse_port: l.reuse_port,
                 backlog: l.backlog,
-                socket: SocketOpts::build(l.so_keepalive.as_ref(), l.dual_stack),
+                socket: SocketOpts::build(l.so_keepalive.as_ref(), l.dual_stack, l.socket.as_ref()),
                 proxy_protocol: l.proxy_protocol,
                 tls,
                 http2: l.http2,

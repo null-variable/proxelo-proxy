@@ -931,10 +931,11 @@ impl State {
         limit: Duration,
         local: Option<SocketAddr>,
         keepalive: bool,
+        buffers: proxelo_snapshot::Buffers,
     ) -> Result<UpStream, ConnectError> {
         let addr = self.pools[i].addr;
         let run = async {
-            let s = tcp_connect(addr, local, keepalive)
+            let s = tcp_connect(addr, local, keepalive, buffers)
                 .await
                 .map_err(|_| ConnectError::Failed)?;
             let _ = s.set_nodelay(true);
@@ -976,13 +977,16 @@ impl State {
 
 /// Connects to `addr` from `local` (nginx proxy_bind), or from an address
 /// the system chooses, with SO_KEEPALIVE when `keepalive` (nginx
-/// proxy_socket_keepalive).
+/// proxy_socket_keepalive) and the buffer sizes of `buffers`
+/// (proxy_socket_rcvbuf, proxy_socket_sndbuf), set before connecting as
+/// nginx does.
 pub(crate) async fn tcp_connect(
     addr: SocketAddr,
     local: Option<SocketAddr>,
     keepalive: bool,
+    buffers: proxelo_snapshot::Buffers,
 ) -> std::io::Result<TcpStream> {
-    if local.is_none() && !keepalive {
+    if local.is_none() && !keepalive && buffers.is_empty() {
         return TcpStream::connect(addr).await;
     }
     let s = if addr.is_ipv4() {
@@ -993,6 +997,7 @@ pub(crate) async fn tcp_connect(
     if keepalive {
         s.set_keepalive(true)?;
     }
+    crate::set_buffers(&s, buffers);
     if let Some(local) = local {
         // A fixed port is shared by connections to different targets.
         if local.port() != 0 {

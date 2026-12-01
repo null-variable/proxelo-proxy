@@ -331,6 +331,21 @@ pub(crate) fn set_keepalive(stream: &tokio::net::TcpStream, o: &proxelo_snapshot
     let _ = s.set_tcp_keepalive(&k);
 }
 
+/// Sets SO_RCVBUF and SO_SNDBUF where they are not 0 on a socket. A size
+/// the system refuses is ignored, as nginx logs and ignores it.
+pub(crate) fn set_buffers<'a>(s: impl Into<socket2::SockRef<'a>>, b: proxelo_snapshot::Buffers) {
+    if b.is_empty() {
+        return;
+    }
+    let s = s.into();
+    if b.rcvbuf != 0 {
+        let _ = s.set_recv_buffer_size(b.rcvbuf as usize);
+    }
+    if b.sndbuf != 0 {
+        let _ = s.set_send_buffer_size(b.sndbuf as usize);
+    }
+}
+
 /// Runs `f` when dropped.
 pub(crate) fn scopeguard(f: fn()) -> impl Drop {
     struct Guard(fn());
@@ -410,14 +425,17 @@ pub fn bind_udp(
 
 /// Opens a non-blocking listening socket. `backlog` 0 means 511, the nginx
 /// default. An IPv6 socket takes IPv4 connections only with `dual_stack`
-/// (nginx ipv6only=off).
+/// (nginx ipv6only=off). `buffers` (listen rcvbuf=, sndbuf=) are set on it,
+/// so accepted connections inherit them.
 pub fn bind(
     addr: SocketAddr,
     reuse_port: bool,
     backlog: u32,
     dual_stack: bool,
+    buffers: proxelo_snapshot::Buffers,
 ) -> std::io::Result<TcpListener> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    set_buffers(&socket, buffers);
     socket.set_reuse_address(true)?;
     if reuse_port {
         socket.set_reuse_port(true)?;
@@ -448,6 +466,7 @@ mod tests {
             keep_interval: Some(Duration::from_secs(5)),
             keep_count: Some(3),
             dual_stack: false,
+            buffers: proxelo_snapshot::Buffers::default(),
         };
         set_keepalive(&s, &opts);
         let r = socket2::SockRef::from(&s);
@@ -455,6 +474,7 @@ mod tests {
         assert_eq!(r.tcp_keepalive_time().unwrap(), Duration::from_secs(30));
         assert_eq!(r.tcp_keepalive_interval().unwrap(), Duration::from_secs(5));
         assert_eq!(r.tcp_keepalive_retries().unwrap(), 3);
+
         set_keepalive(
             &s,
             &proxelo_snapshot::SocketOpts {
@@ -466,12 +486,68 @@ mod tests {
     }
 
     #[test]
+    fn listen_buffers() {
+        let b = proxelo_snapshot::Buffers {
+            rcvbuf: 32768,
+            sndbuf: 49152,
+        };
+        let l = bind("127.0.0.1:0".parse().unwrap(), false, 0, false, b).unwrap();
+        let r = socket2::SockRef::from(&l);
+        // Linux doubles the size it is given.
+        let (rcv, snd) = (r.recv_buffer_size().unwrap(), r.send_buffer_size().unwrap());
+        assert!(rcv == 32768 || rcv == 65536, "{rcv}");
+        assert!(snd == 49152 || snd == 98304, "{snd}");
+    }
+
+    #[tokio::test]
+    async fn upstream_buffers() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let sizes = |c: &tokio::net::TcpStream| {
+            let r = socket2::SockRef::from(c);
+            (r.recv_buffer_size().unwrap(), r.send_buffer_size().unwrap())
+        };
+        let set = proxelo_snapshot::Buffers {
+            rcvbuf: 32768,
+            sndbuf: 49152,
+        };
+        let (c, s) = tokio::join!(
+            crate::upstream::tcp_connect(addr, None, false, set),
+            l.accept()
+        );
+        let (c, _s) = (c.unwrap(), s.unwrap());
+        let none = proxelo_snapshot::Buffers::default();
+        let (d, s) = tokio::join!(
+            crate::upstream::tcp_connect(addr, None, false, none),
+            l.accept()
+        );
+        let (d, _s) = (d.unwrap(), s.unwrap());
+        // The system scales the sizes on connect (macOS, loopback), so the
+        // set ones are compared with a connection left at the default.
+        let ((rcv, snd), (drcv, dsnd)) = (sizes(&c), sizes(&d));
+        assert!(rcv < drcv && snd < dsnd, "{rcv} {snd} vs {drcv} {dsnd}");
+    }
+
+    #[test]
     fn ipv6only() {
-        let Ok(s) = bind("[::]:0".parse().unwrap(), false, 0, true) else {
+        let Ok(s) = bind(
+            "[::]:0".parse().unwrap(),
+            false,
+            0,
+            true,
+            Default::default(),
+        ) else {
             return; // No IPv6 here.
         };
         assert!(!Socket::from(s).only_v6().unwrap());
-        let s = bind("[::]:0".parse().unwrap(), false, 0, false).unwrap();
+        let s = bind(
+            "[::]:0".parse().unwrap(),
+            false,
+            0,
+            false,
+            Default::default(),
+        )
+        .unwrap();
         assert!(Socket::from(s).only_v6().unwrap());
     }
 }

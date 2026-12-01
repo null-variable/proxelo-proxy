@@ -327,7 +327,10 @@ impl Conn {
         let pool = &ups.pools()[i];
         let mut up = match pool.take() {
             Some(c) => c,
-            None => match ups.connect(i, f.timeout, None, false).await {
+            None => match ups
+                .connect(i, f.timeout, None, false, Default::default())
+                .await
+            {
                 Ok(s) => UpConn {
                     stream: s,
                     used: 0,

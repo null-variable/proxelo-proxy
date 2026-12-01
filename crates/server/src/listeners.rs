@@ -170,7 +170,7 @@ impl Listeners {
                 Kind::Http,
                 l.reuse_port,
                 l.backlog,
-                l.socket.dual_stack,
+                l.socket,
             )
         });
         let quic = rt
@@ -185,7 +185,7 @@ impl Listeners {
                     Kind::Quic,
                     l.reuse_port,
                     l.backlog,
-                    l.socket.dual_stack,
+                    l.socket,
                 )
             });
         let streams = rt.streams.iter().enumerate().map(|(i, s)| {
@@ -196,12 +196,10 @@ impl Listeners {
                 kind,
                 s.reuse_port,
                 s.backlog,
-                s.socket.dual_stack,
+                s.socket,
             )
         });
-        for (at, addrs, kind, reuse_port, backlog, dual_stack) in
-            listeners.chain(quic).chain(streams)
-        {
+        for (at, addrs, kind, reuse_port, backlog, socket) in listeners.chain(quic).chain(streams) {
             for &addr in addrs.iter() {
                 let key = (addr, kind);
                 if want.contains(&key) {
@@ -227,10 +225,16 @@ impl Listeners {
                     // Sockets bound so far close when `fresh` drops.
                     let s = match kind {
                         Kind::Udp | Kind::Quic => {
-                            bind_udp(addr, reuse_port, dual_stack).map(Socket::Udp)
+                            bind_udp(addr, reuse_port, socket.dual_stack).map(Socket::Udp)
                         }
-                        _ => bind(addr, reuse_port || self.per_worker, backlog, dual_stack)
-                            .map(Socket::Tcp),
+                        _ => bind(
+                            addr,
+                            reuse_port || self.per_worker,
+                            backlog,
+                            socket.dual_stack,
+                            socket.buffers,
+                        )
+                        .map(Socket::Tcp),
                     };
                     match s {
                         Ok(s) => sockets.push(s),

@@ -298,7 +298,13 @@ async fn connect<'a>(
         x.sent.upstream_addr = Some(ups.pools()[i].addr);
         let started = Instant::now();
         match ups
-            .connect(i, s.connect_timeout, None, s.socket_keepalive)
+            .connect(
+                i,
+                s.connect_timeout,
+                None,
+                s.socket_keepalive,
+                s.upstream_socket,
+            )
             .await
         {
             Ok(up) => {

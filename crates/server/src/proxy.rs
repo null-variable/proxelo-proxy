@@ -167,6 +167,7 @@ impl Conn {
                         p.connect_timeout,
                         crate::edits::bind(&mut self.x, route.edits.as_deref()),
                         p.socket_keepalive,
+                        p.socket,
                     )
                     .await
                 {

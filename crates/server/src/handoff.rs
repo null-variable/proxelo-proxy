@@ -274,7 +274,14 @@ mod tests {
         let mut all = Vec::new();
         let mut addrs = Vec::new();
         for _ in 0..(BATCH + 3) {
-            let l = crate::bind("127.0.0.1:0".parse().unwrap(), false, 0, false).unwrap();
+            let l = crate::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                false,
+                0,
+                false,
+                Default::default(),
+            )
+            .unwrap();
             let addr = l.local_addr().unwrap();
             addrs.push(addr);
             all.push(((addr, Kind::Http), OwnedFd::from(l)));

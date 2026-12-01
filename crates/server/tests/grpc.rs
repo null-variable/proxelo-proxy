@@ -27,16 +27,20 @@ fn upstream(rt: &tokio::runtime::Handle, status: u16) -> (SocketAddr, Arc<Atomic
             let count = count.clone();
             tokio::spawn(async move {
                 let mut c = h2::server::handshake(s).await.unwrap();
+                // Each stream in its own task: the connection must keep being
+                // polled (accept) for the stream's DATA frames to be read.
                 while let Some(Ok((req, mut respond))) = c.accept().await {
                     count.fetch_add(1, Ordering::SeqCst);
-                    let mut body = req.into_body();
-                    while let Some(d) = body.data().await {
-                        let _ = d;
-                    }
-                    let resp = http::Response::builder().status(status).body(()).unwrap();
-                    let mut send = respond.send_response(resp, false).unwrap();
-                    send.send_data(Bytes::from(format!("from {status}")), true)
-                        .unwrap();
+                    tokio::spawn(async move {
+                        let mut body = req.into_body();
+                        while let Some(d) = body.data().await {
+                            let _ = d;
+                        }
+                        let resp = http::Response::builder().status(status).body(()).unwrap();
+                        let mut send = respond.send_response(resp, false).unwrap();
+                        send.send_data(Bytes::from(format!("from {status}")), true)
+                            .unwrap();
+                    });
                 }
             });
         }
