@@ -14,6 +14,7 @@ use openssl::x509::store::X509StoreBuilderRef;
 use openssl_sys as ffi;
 
 unsafe extern "C" {
+    fn SSL_get_client_CA_list(ssl: *const ffi::SSL) -> *mut ffi::stack_st_X509_NAME;
     fn SSL_CTX_set_timeout(ctx: *mut ffi::SSL_CTX, t: c_long) -> c_long;
     fn X509_STORE_add_crl(store: *mut ffi::X509_STORE, crl: *mut ffi::X509_CRL) -> c_int;
     fn SSL_CTX_set_tlsext_ticket_key_evp_cb(
@@ -55,6 +56,22 @@ pub fn add_crl(store: &mut X509StoreBuilderRef, crl: &X509CrlRef) -> Result<(), 
         Ok(())
     } else {
         Err(ErrorStack::get())
+    }
+}
+
+/// The DER names a server listed in its certificate request, read on the
+/// client side after the handshake (SSL_get_client_CA_list). Empty when it
+/// listed none.
+pub fn client_ca_names(ssl: &SslRef) -> Vec<Vec<u8>> {
+    // SAFETY: the list is owned by `ssl`, which outlives this borrow; each
+    // name is copied out as DER before returning.
+    unsafe {
+        let list = SSL_get_client_CA_list(ssl.as_ptr());
+        if list.is_null() {
+            return Vec::new();
+        }
+        let list = openssl::stack::StackRef::<openssl::x509::X509Name>::from_ptr(list);
+        list.iter().filter_map(|n| n.to_der().ok()).collect()
     }
 }
 

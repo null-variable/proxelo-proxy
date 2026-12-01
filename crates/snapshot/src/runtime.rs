@@ -128,8 +128,10 @@ pub enum ClientAuthMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientAuth {
     pub mode: ClientAuthMode,
-    /// PEM CA certificates.
+    /// PEM CA certificates, named in the certificate request.
     pub ca: Box<str>,
+    /// PEM CA certificates that verify too but are not named.
+    pub trusted: Box<str>,
     pub depth: u32,
     /// PEM CRLs; empty: none.
     pub crl: Box<str>,
@@ -1210,6 +1212,7 @@ fn listener_tls(t: &ir::ListenerTls) -> Result<ListenerTls, String> {
             Some(ClientAuth {
                 mode,
                 ca: c.ca.as_str().into(),
+                trusted: c.trusted.as_str().into(),
                 depth: c.depth.max(1),
                 crl: c.crl.as_str().into(),
             })

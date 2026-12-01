@@ -81,17 +81,30 @@ fn version(v: u16) -> SslVersion {
     }
 }
 
-/// Makes the PEM certificates in `pem` the context's trust store, with the
-/// revocation lists in `crl`.
-fn trust(b: &mut SslContextBuilder, pem: &str, crl: &str) -> Result<Vec<X509>, ErrorStack> {
-    let certs = X509::stack_from_pem(pem.as_bytes())?;
+/// Makes the PEM certificates in `pem` and `more` the context's trust
+/// store, with the revocation lists in `crl`. Returns those of `pem`.
+fn trust(
+    b: &mut SslContextBuilder,
+    pem: &str,
+    more: &str,
+    crl: &str,
+) -> Result<Vec<X509>, ErrorStack> {
+    let certs = parse_certs(pem)?;
     let mut store = X509StoreBuilder::new()?;
-    for c in &certs {
+    for c in certs.iter().chain(&parse_certs(more)?) {
         store.add_cert(c.clone())?;
     }
     add_crls(&mut store, crl)?;
     b.set_verify_cert_store(store.build())?;
     Ok(certs)
+}
+
+/// The PEM certificates in `pem`; none when it is empty.
+fn parse_certs(pem: &str) -> Result<Vec<X509>, ErrorStack> {
+    if pem.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    X509::stack_from_pem(pem.as_bytes())
 }
 
 /// Adds the PEM revocation lists in `pem` to `store` and checks the whole
@@ -162,8 +175,10 @@ fn context(
         // certificate is answered with 400, as nginx does.
         b.set_verify_callback(SslVerifyMode::PEER, |_, _| true);
         b.set_verify_depth(ca.depth);
-        if !ca.ca.is_empty() {
-            for c in trust(&mut b, &ca.ca, &ca.crl)? {
+        // ssl_trusted_certificate verifies like ssl_client_certificate
+        // but its names are not sent in the certificate request.
+        if !ca.ca.is_empty() || !ca.trusted.is_empty() {
+            for c in trust(&mut b, &ca.ca, &ca.trusted, &ca.crl)? {
                 b.add_client_ca(&c)?;
             }
         }
@@ -469,7 +484,7 @@ pub(crate) fn connector(
         b.set_verify(SslVerifyMode::PEER);
         b.set_verify_depth(t.depth);
         if !t.ca.is_empty() {
-            trust(&mut b, &t.ca, &t.crl)?;
+            trust(&mut b, &t.ca, "", &t.crl)?;
         } else {
             add_crls(b.cert_store_mut(), &t.crl)?;
         }

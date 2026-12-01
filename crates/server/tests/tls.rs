@@ -265,6 +265,7 @@ fn client_certificate_revoked_by_crl() {
                 ca: CLIENT_CA.into(),
                 depth: 2,
                 crl: CLIENT_CRL.into(),
+                ..Default::default()
             }),
             ..Default::default()
         },
@@ -533,4 +534,59 @@ fn upstream_session_reuse() {
     assert_eq!(plain_get(addr), "full");
     assert_eq!(plain_get(addr), "full");
     assert_eq!(full.load(Ordering::SeqCst), 2);
+}
+
+/// ssl_trusted_certificate: its CAs verify a client certificate but are
+/// not named in the certificate request; ssl_client_certificate's are.
+#[test]
+fn trusted_client_ca_is_not_named() {
+    let server_crt = include_str!("data/example.com.crt");
+    let addr = tls_listener(
+        ListenerTls {
+            default_certificate: Some(0),
+            client_auth: Some(ClientAuth {
+                mode: client_auth::Mode::Require as i32,
+                ca: server_crt.into(),
+                trusted: CLIENT_CA.into(),
+                depth: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![],
+    );
+    let named = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let as_client = |name: Option<&str>| {
+        let mut b = connector();
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+        if let Some(name) = name {
+            b.set_certificate_file(format!("{dir}/client-{name}.crt"), SslFiletype::PEM)
+                .unwrap();
+            b.set_private_key_file(format!("{dir}/client-{name}.key"), SslFiletype::PEM)
+                .unwrap();
+        }
+        let c = b.build();
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut s = ssl_for(&c, Some("example.com")).connect(tcp).unwrap();
+        write!(
+            s,
+            "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        *named.lock().unwrap() = proxelo_ossl::client_ca_names(s.ssl());
+        out
+    };
+    let ok = as_client(Some("good"));
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    let names = named.lock().unwrap().clone();
+    let ca_subject = |pem: &str| {
+        let c = openssl::x509::X509::from_pem(pem.as_bytes()).unwrap();
+        c.subject_name().to_der().unwrap()
+    };
+    assert_eq!(names, vec![ca_subject(server_crt)]);
+    assert!(!names.contains(&ca_subject(CLIENT_CA)));
+    let none = as_client(None);
+    assert!(none.starts_with("HTTP/1.1 400"), "{none}");
 }
