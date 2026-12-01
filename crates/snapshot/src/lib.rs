@@ -33,7 +33,7 @@ pub use filters::{
 };
 pub use http::{
     Expires, ExpiresTime, Http, IfModifiedSince, KeepaliveDisable, LingeringClose, Referers,
-    RequestHead, ServerTokens,
+    RequestHead, ServerTokens, Symlinks,
 };
 pub use lookup::{GeoTable, Lookup, MapTable, SplitTable, Table, murmur2};
 pub use runtime::{

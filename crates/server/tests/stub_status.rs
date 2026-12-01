@@ -24,7 +24,7 @@ fn route(path: &str, kind: action::Kind) -> Route {
 }
 
 /// A plain listener and an HTTP/2 one.
-fn start() -> (SocketAddr, SocketAddr) {
+fn start() -> (std::sync::Arc<Server>, SocketAddr, SocketAddr) {
     let free = || {
         TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -94,7 +94,7 @@ fn start() -> (SocketAddr, SocketAddr) {
     listeners.apply(&server, rt).unwrap();
     std::mem::forget(listeners);
     std::mem::forget(workers);
-    (addr, tls)
+    (server, addr, tls)
 }
 
 fn connect(addr: SocketAddr) -> TcpStream {
@@ -147,7 +147,7 @@ fn numbers(body: &str) -> Vec<u64> {
 
 #[test]
 fn stub_status_counts() {
-    let (addr, tls) = start();
+    let (server, addr, tls) = start();
     // Two connections idle after a request, one in the middle of a head.
     let mut idle = connect(addr);
     get(&mut idle, "/");
@@ -247,6 +247,26 @@ fn stub_status_counts() {
     });
     // s and the HTTP/2 connection; one stream writing.
     assert_eq!(numbers(&got), vec![2, 0, 1, 1], "{got}");
+    drop(rt);
+    thread::sleep(Duration::from_millis(100));
+
+    // The connection limit: s is open, so a limit of 2 admits one more and
+    // closes the next at once; it counts as accepted but not handled.
+    server.set_max_connections(2);
+    let mut other = connect(addr);
+    get(&mut other, "/");
+    let mut over = connect(addr);
+    let mut b = [0u8; 16];
+    assert_eq!(over.read(&mut b).unwrap_or(0), 0);
+    let (_, body) = get(&mut s, "/status");
+    let n = numbers(&body);
+    assert_eq!(n[0], 2, "{body}");
+    assert_eq!(n[1] - n[2], 1, "{body}");
+    drop(other);
+    thread::sleep(Duration::from_millis(100));
+    let mut again = connect(addr);
+    assert!(get(&mut again, "/").0.starts_with("HTTP/1.1 200"));
+    server.set_max_connections(0);
 }
 
 async fn h2_connect(addr: SocketAddr) -> h2::client::SendRequest<bytes::Bytes> {

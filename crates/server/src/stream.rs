@@ -373,6 +373,7 @@ impl Server {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         loop {
             match listener.accept().await {
+                Ok(_) if !self.admits() => crate::metrics::connection_refused(),
                 Ok((stream, peer)) => {
                     tokio::spawn(self.clone().stream_connection(addr, stream, peer));
                 }

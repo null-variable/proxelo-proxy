@@ -2773,3 +2773,92 @@ fn response_trailers() {
     assert!(body.ends_with("0\r\nX-F: f\r\n\r\n"), "{body}");
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn disable_symlinks() {
+    use ir::disable_symlinks::Mode;
+    use path_match::Kind::Prefix;
+    use std::os::unix::fs::symlink;
+    // Canonical: the temp directory itself may be under a link.
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("proxelo-symlinks-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let tree = base.join("tree");
+    // Under each location prefix: a file, a link to it, a link to the
+    // directory, and an index that is a link.
+    for p in ["on", "from", "owner", "open"] {
+        let d = tree.join(p);
+        std::fs::create_dir_all(d.join("real")).unwrap();
+        std::fs::create_dir_all(d.join("ix")).unwrap();
+        std::fs::write(d.join("real/f.txt"), "file").unwrap();
+        symlink(d.join("real/f.txt"), d.join("real/l.txt")).unwrap();
+        symlink(d.join("real"), d.join("dir")).unwrap();
+        symlink(d.join("real/f.txt"), d.join("ix/index.html")).unwrap();
+        std::fs::write(d.join("ix/index.txt"), "second").unwrap();
+    }
+    // The roots go through a link, which from=$document_root leaves
+    // unchecked.
+    let root = base.join("root");
+    symlink(&tree, &root).unwrap();
+    // index.html is a link; index.txt is not.
+    let files = || {
+        action::Kind::Static(StaticAction {
+            root: root.to_str().unwrap().into(),
+            index: vec!["index.html".into(), "index.txt".into()],
+            ..Default::default()
+        })
+    };
+    let with = |path: &str, mode: Mode, from: &str| {
+        let mut r = route(Prefix, path, files());
+        r.http = Some(ir::Http {
+            disable_symlinks: Some(ir::DisableSymlinks {
+                mode: mode as i32,
+                from: from.into(),
+            }),
+            ..Default::default()
+        });
+        r
+    };
+    let routes = vec![
+        with("/on/", Mode::On, ""),
+        with("/from/", Mode::On, "$document_root"),
+        with("/owner/", Mode::IfNotOwner, ""),
+        route(Prefix, "/open/", files()),
+    ];
+    let (_, addr) = start(&snapshot(routes, vec![]));
+    let ask = |path: &str| {
+        let (head, body) = get(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
+        );
+        let st = status(&head);
+        (
+            st,
+            if st == 200 {
+                String::from_utf8(body).unwrap()
+            } else {
+                String::new()
+            },
+        )
+    };
+    let ok = (200, "file".to_owned());
+    // Off: links are followed.
+    assert_eq!(ask("/open/dir/f.txt"), ok);
+    assert_eq!(ask("/open/real/l.txt"), ok);
+    assert_eq!(ask("/open/ix/"), ok);
+    // On: the link to the root is refused already.
+    assert_eq!(ask("/on/real/f.txt").0, 403);
+    // from=$document_root: the root is not checked, what is below it is.
+    assert_eq!(ask("/from/real/f.txt"), ok);
+    assert_eq!(ask("/from/dir/f.txt").0, 403);
+    assert_eq!(ask("/from/real/l.txt").0, 403);
+    assert_eq!(ask("/from/real/none").0, 404);
+    assert_eq!(ask("/from/ix/").0, 403);
+    // A refused index stops the search, as in nginx.
+    assert_eq!(ask("/from/ix/").0, 403);
+    // if_not_owner: links to files of the same owner are followed.
+    assert_eq!(ask("/owner/dir/l.txt"), ok);
+    std::fs::remove_dir_all(&base).unwrap();
+}

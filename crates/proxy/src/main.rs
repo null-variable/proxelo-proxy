@@ -48,6 +48,8 @@ run and serve options:
   --metrics <addr>    serve Prometheus metrics at http://<addr>/metrics
                       (default 127.0.0.1:9145; \"off\" disables)
   --workers <n>       worker threads (default: number of CPUs)
+  --connections <n>   client connections open at most; beyond it new ones
+                      are closed as they are accepted (default 0: no limit)
   --runtime <kind>    shared: one multi-threaded runtime (default)
                       per-core: one single-threaded runtime per worker";
 
@@ -65,6 +67,7 @@ struct Options {
     socket: PathBuf,
     node_id: Option<String>,
     drain: std::time::Duration,
+    connections: u64,
 }
 
 fn main() -> ExitCode {
@@ -127,6 +130,7 @@ fn parse_options(mut opts: &[&str], run: bool) -> Option<Options> {
         socket: PathBuf::from("/run/proxelo/control.sock"),
         node_id: None,
         drain: std::time::Duration::from_secs(60),
+        connections: 0,
     };
     while let [flag, value, rest @ ..] = opts {
         match *flag {
@@ -144,6 +148,7 @@ fn parse_options(mut opts: &[&str], run: bool) -> Option<Options> {
             "--socket" if run => o.socket = PathBuf::from(value),
             "--node-id" if run && !value.is_empty() => o.node_id = Some((*value).to_owned()),
             "--drain" if run => o.drain = std::time::Duration::from_secs(value.parse().ok()?),
+            "--connections" => o.connections = value.parse().ok()?,
             _ => return None,
         }
         opts = rest;
@@ -314,6 +319,7 @@ fn serve(path: &Path, o: &Options) -> Result<(), String> {
     let server = Server::new(Runtime::empty(), o.workers);
     let mut listeners = Listeners::new(workers.handles, o.kind == RuntimeKind::PerCore);
     server.set_background(listeners.background());
+    server.set_max_connections(o.connections);
     listeners.apply(&server, rt).map_err(|e| e.to_string())?;
     eprintln!("serving revision {revision} with {}", describe(o));
     let main = main_runtime()?;
@@ -348,6 +354,7 @@ fn run(o: Options) -> Result<(), String> {
         names: Vec::new(),
     };
     node.server.set_background(node.listeners.background());
+    node.server.set_max_connections(o.connections);
     let predecessor = taken.map(|(p, sockets)| {
         eprintln!("binary upgrade: took over {} sockets", sockets.len());
         node.listeners.inherit(sockets);

@@ -10,7 +10,7 @@ repository = "https://github.com/null-variable/proxelo-proxy"
 publish = false
 
 [workspace.dependencies]
-proxelo-api = { git = "https://github.com/null-variable/proxelo-api", tag = "v0.40.0" }
+proxelo-api = { git = "https://github.com/null-variable/proxelo-api", tag = "v0.41.0" }
 prost = "0.14"
 arc-swap = "1.9"
 cel = { version = "0.16", default-features = false }
@@ -35,7 +35,7 @@ memchr = "2.8"
 pcre2 = "0.2"
 mimalloc = "0.1"
 socket2 = { version = "0.6", features = ["all"] }
-rustix = { version = "1.1", features = ["net"] }
+rustix = { version = "1.1", features = ["net", "fs"] }
 stats_alloc = "0.1"
 tikv-jemallocator = "0.7"
 tokio-stream = "0.1"

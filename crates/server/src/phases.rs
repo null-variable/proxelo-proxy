@@ -8,10 +8,8 @@
 //! sends it and the simulator reports it. Only a proxy outcome can come back:
 //! when the upstream fails, [`Phases::fail`] continues with the error pages.
 
-use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 
 use proxelo_http1::Method;
 use proxelo_snapshot::{
@@ -515,7 +513,7 @@ impl<'s> Phases<'s> {
             RewriteCond::Regex(_, re) => re.captures(&v, &mut x.caps)?,
             RewriteCond::File(_, test) => {
                 use std::os::unix::fs::PermissionsExt as _;
-                let m = std::fs::metadata(OsStr::from_bytes(&v));
+                let m = crate::symlinks::metadata(x, &v);
                 match test {
                     FileTest::File => m.is_ok_and(|m| m.is_file()),
                     FileTest::Directory => m.is_ok_and(|m| m.is_dir()),
@@ -587,7 +585,10 @@ impl<'s> Phases<'s> {
             file.extend_from_slice(root);
             file.extend_from_slice(&x.tmpl);
             let dir = x.tmpl.ends_with(b"/");
-            if std::fs::metadata(OsStr::from_bytes(file)).is_ok_and(|m| m.is_dir() == dir) {
+            let path = std::mem::take(file);
+            let found = crate::symlinks::metadata(x, &path).is_ok_and(|m| m.is_dir() == dir);
+            x.scratch = path;
+            if found {
                 if prefix != 0 {
                     x.tmpl.splice(0..0, x.path[..prefix].iter().copied());
                 }
@@ -652,7 +653,10 @@ fn gzip_static(x: &mut Exchange) -> Option<(File, Metadata)> {
     let ok = crate::compress::static_ok(x, c, &mut vary);
     let n = x.scratch.len();
     x.scratch.extend_from_slice(b".gz");
-    let opened = File::open(OsStr::from_bytes(&x.scratch))
+    let path = std::mem::take(&mut x.scratch);
+    let opened = crate::symlinks::open_for(x, &path);
+    x.scratch = path;
+    let opened = opened
         .ok()
         .and_then(|f| Some((f.metadata().ok().filter(|m| m.is_file())?, f)));
     if opened.is_some() {
@@ -702,7 +706,19 @@ pub(crate) fn push_file(out: &mut Vec<u8>, root: &[u8], alias: u32, uri: &[u8]) 
 
 /// nginx `root` + `index`. The file system path is left in `scratch`.
 fn resolve_static(x: &mut Exchange, root: &[u8], alias: u32, index: &[Box<[u8]>]) -> Static {
-    let file = &mut x.scratch;
+    let mut file = std::mem::take(&mut x.scratch);
+    let r = resolve_in(x, &mut file, root, alias, index);
+    x.scratch = file;
+    r
+}
+
+fn resolve_in(
+    x: &mut Exchange,
+    file: &mut Vec<u8>,
+    root: &[u8],
+    alias: u32,
+    index: &[Box<[u8]>],
+) -> Static {
     if !push_file(file, root, alias, &x.path) {
         return Static::Status(500);
     }
@@ -711,25 +727,32 @@ fn resolve_static(x: &mut Exchange, root: &[u8], alias: u32, index: &[Box<[u8]>]
         for name in index {
             file.truncate(dir);
             file.extend_from_slice(name);
-            if std::fs::metadata(OsStr::from_bytes(file)).is_ok_and(|m| !m.is_dir()) {
-                x.path.extend_from_slice(name);
-                return Static::Index;
+            match crate::symlinks::metadata(x, file) {
+                Ok(m) if !m.is_dir() => {
+                    x.path.extend_from_slice(name);
+                    return Static::Index;
+                }
+                // nginx index: a refused link is 403.
+                Err(e) if crate::symlinks::refused(&e) => return Static::Status(403),
+                _ => {}
             }
         }
         file.truncate(dir);
         // nginx answers 403 for an existing directory without an index.
-        return match std::fs::metadata(OsStr::from_bytes(file)) {
+        return match crate::symlinks::metadata(x, file) {
             Ok(m) if m.is_dir() => Static::Status(403),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Static::Status(403),
+            Err(e) if crate::symlinks::refused(&e) => Static::Status(403),
             _ => Static::Status(404),
         };
     }
-    match File::open(OsStr::from_bytes(file)) {
+    match crate::symlinks::open_for(x, file) {
         Ok(f) => match f.metadata() {
             Ok(m) if m.is_dir() => Static::Directory,
             Ok(m) => Static::File(f, m),
             Err(_) => Static::Status(500),
         },
+        Err(e) if crate::symlinks::refused(&e) => Static::Status(403),
         Err(e) => Static::Status(match e.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => 404,
             io::ErrorKind::PermissionDenied => 403,

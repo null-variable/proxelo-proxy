@@ -97,6 +97,8 @@ struct Registry {
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 static CONNECTIONS_ACCEPTED: AtomicU64 = AtomicU64::new(0);
+/// Connections closed at accept because the connection limit was reached.
+static CONNECTIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
 static CONNECTIONS_ACTIVE: AtomicU64 = AtomicU64::new(0);
 static TLS_HANDSHAKE_ERRORS: AtomicU64 = AtomicU64::new(0);
 static LOG_DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -245,6 +247,12 @@ pub(crate) fn connection_closed() {
     CONNECTIONS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
 }
 
+/// A connection accepted and closed at once: the limit was reached.
+pub(crate) fn connection_refused() {
+    CONNECTIONS_ACCEPTED.fetch_add(1, Ordering::Relaxed);
+    CONNECTIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
+}
+
 /// What a client connection is doing, for nginx stub_status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -316,6 +324,8 @@ impl Drop for Stat {
 pub(crate) struct Status {
     pub active: u64,
     pub accepted: u64,
+    /// Accepted less those closed at once for the connection limit.
+    pub handled: u64,
     pub requests: u64,
     pub reading: u64,
     pub writing: u64,
@@ -326,6 +336,8 @@ pub(crate) fn status() -> Status {
     Status {
         active: CONNECTIONS_ACTIVE.load(Ordering::Relaxed),
         accepted: CONNECTIONS_ACCEPTED.load(Ordering::Relaxed),
+        handled: CONNECTIONS_ACCEPTED.load(Ordering::Relaxed)
+            - CONNECTIONS_REFUSED.load(Ordering::Relaxed),
         requests: REQUESTS_READ.load(Ordering::Relaxed),
         reading: READING.load(Ordering::Relaxed),
         writing: WRITING.load(Ordering::Relaxed),
@@ -334,8 +346,8 @@ pub(crate) fn status() -> Status {
 }
 
 impl Status {
-    /// The stub_status page. "handled" equals "accepted": connections are
-    /// not dropped for lack of worker_connections.
+    /// The stub_status page. "handled" leaves out the connections closed
+    /// at accept for the connection limit (worker_connections).
     pub(crate) fn render(&self, out: &mut Vec<u8>) {
         use std::io::Write as _;
         _ = write!(
@@ -343,7 +355,7 @@ impl Status {
             "Active connections: {} \nserver accepts handled requests\n {} {} {} \nReading: {} Writing: {} Waiting: {} \n",
             self.active,
             self.accepted,
-            self.accepted,
+            self.handled,
             self.requests,
             self.reading,
             self.writing,
@@ -483,6 +495,12 @@ pub fn render(server: &Server) -> String {
         out,
         "proxelo_connections_accepted_total {}",
         CONNECTIONS_ACCEPTED.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(out, "# TYPE proxelo_connections_refused_total counter");
+    let _ = writeln!(
+        out,
+        "proxelo_connections_refused_total {}",
+        CONNECTIONS_REFUSED.load(Ordering::Relaxed)
     );
     let _ = writeln!(out, "# TYPE proxelo_connections_active gauge");
     let _ = writeln!(

@@ -126,6 +126,17 @@ pub struct Http {
     pub keepalive_min_timeout: Duration,
     /// valid_referers; `None`: every request is valid.
     pub referers: Option<Arc<Referers>>,
+    /// disable_symlinks; `None`: links are followed.
+    pub symlinks: Option<Symlinks>,
+}
+
+/// nginx disable_symlinks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symlinks {
+    /// Links whose owner is their target's are allowed (if_not_owner).
+    pub if_not_owner: bool,
+    /// The unchecked leading part of the path (from=), if any.
+    pub from: Option<Template>,
 }
 
 /// nginx valid_referers.
@@ -474,6 +485,7 @@ impl Default for Http {
             reset_timedout_connection: false,
             keepalive_min_timeout: Duration::ZERO,
             referers: None,
+            symlinks: None,
         }
     }
 }
@@ -574,6 +586,31 @@ impl Http {
                 Some(r) => Some(Arc::new(
                     Referers::build(r).map_err(|e| ("valid_referers", e))?,
                 )),
+                None => None,
+            },
+            symlinks: match &h.disable_symlinks {
+                Some(d) => {
+                    use ir::disable_symlinks::Mode;
+                    let if_not_owner = match d.mode() {
+                        Mode::Unspecified => None,
+                        Mode::On => Some(false),
+                        Mode::IfNotOwner => Some(true),
+                    };
+                    match if_not_owner {
+                        Some(if_not_owner) => Some(Symlinks {
+                            if_not_owner,
+                            from: if d.from.is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    Template::parse_in(&d.from, lookups)
+                                        .map_err(|e| ("disable_symlinks.from", e))?,
+                                )
+                            },
+                        }),
+                        None => None,
+                    }
+                }
                 None => None,
             },
         }))

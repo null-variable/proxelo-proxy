@@ -125,6 +125,11 @@ Both serve HTTP/1.1, and HTTP/2 and TLS on TLS listeners:
   start leaves the old one serving. SIGQUIT is the same graceful stop
   without a successor. Under systemd, run as `Type=notify` with
   `NotifyAccess=all`; the new process reports itself as `MAINPID`.
+- Connection limit: `--connections <n>` caps open client connections for
+  the whole process (HTTP and stream listeners). A connection over the cap
+  is closed at accept and counted in `proxelo_connections_refused_total`
+  and as accepted but not handled in stub_status. 0 (the default) is no
+  limit.
 - Live Tap: while the control plane asks, finished requests matching its
   filter (sites, routes, client CIDRs, sampling) are sent in batches with
   status, timing, upstream and the requested headers, at most 100 a second;

@@ -45,6 +45,7 @@ mod ssi;
 mod static_file;
 mod stream;
 mod subrequest;
+mod symlinks;
 mod tap;
 mod tls;
 mod upstream;
@@ -106,6 +107,9 @@ pub struct Server {
     shards: usize,
     /// Runtime for background tasks such as active health checks.
     background: std::sync::OnceLock<tokio::runtime::Handle>,
+    /// Client connections open at most (nginx worker_connections over all
+    /// workers); 0 is unlimited.
+    max_connections: std::sync::atomic::AtomicU64,
 }
 
 impl Server {
@@ -116,7 +120,24 @@ impl Server {
             active: ArcSwap::from_pointee(active),
             shards,
             background: std::sync::OnceLock::new(),
+            max_connections: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Sets how many client connections may be open at once; 0 is
+    /// unlimited. Beyond it new connections are closed as they are
+    /// accepted, as nginx does when worker_connections are not enough.
+    pub fn set_max_connections(&self, n: u64) {
+        self.max_connections
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether another client connection may be served.
+    pub(crate) fn admits(&self) -> bool {
+        let max = self
+            .max_connections
+            .load(std::sync::atomic::Ordering::Relaxed);
+        max == 0 || metrics::connections_active() < max
     }
 
     /// Sets the runtime background tasks run on when a snapshot is
@@ -197,6 +218,8 @@ impl Server {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         loop {
             match listener.accept().await {
+                // Over the limit: closed at once (the stream drops).
+                Ok(_) if !self.admits() => metrics::connection_refused(),
                 Ok((stream, peer)) => {
                     tokio::spawn(self.clone().connection(addr, stream, peer));
                 }
