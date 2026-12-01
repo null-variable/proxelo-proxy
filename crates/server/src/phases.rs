@@ -53,6 +53,8 @@ pub(crate) enum Outcome {
     Close,
     /// The stub_status page.
     StubStatus,
+    /// The empty_gif image; `true`: 304.
+    EmptyGif(bool),
     /// The route's access phase must run; continue with
     /// [`Phases::accessed`].
     Access(u32),
@@ -301,6 +303,15 @@ impl<'s> Phases<'s> {
                     Ok(Outcome::StubStatus)
                 } else {
                     Err(Next::Error(405))
+                }
+            }
+            Action::EmptyGif => {
+                if !matches!(x.req.method, Method::Get | Method::Head) {
+                    return Err(Next::Error(405));
+                }
+                match crate::special::empty_gif_precondition(x) {
+                    Some(412) => Err(Next::Error(412)),
+                    p => Ok(Outcome::EmptyGif(p == Some(304))),
                 }
             }
             Action::Static {

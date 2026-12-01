@@ -680,6 +680,7 @@ impl Conn {
                     self.extra(ops, 200, None);
                     self.send_text(200, Some(b"text/plain")).await
                 }
+                Outcome::EmptyGif(not_modified) => self.send_empty_gif(ops, not_modified).await,
                 Outcome::Redirect(status) => {
                     let st = self.x.status(status);
                     self.extra(ops, st, None);
@@ -794,6 +795,13 @@ impl Conn {
     /// scheme, host and port when it is a path (nginx `absolute_redirect on`).
     async fn send_redirect(&mut self, status: u16) -> KeepAlive {
         let status = self.x.status(status);
+        // nginx refreshes to the Location as given, before it is made
+        // absolute.
+        if self.refreshes(status) {
+            let location = std::mem::take(&mut self.x.tmpl);
+            let r = self.send_refresh(&location).await;
+            return r;
+        }
         let keep = self.x.keeps_alive() && keeps_alive(status);
         let out = &mut self.out;
         out.clear();
@@ -814,16 +822,21 @@ impl Conn {
     /// idiom `return 301 https://$host$request_uri`.
     async fn redirect_https(&mut self) -> KeepAlive {
         let keep = self.x.keeps_alive();
+        let mut location = b"https://".to_vec();
+        if self.x.host.is_empty() {
+            let _ = std::io::Write::write_fmt(&mut location, format_args!("{}", self.x.local.ip()));
+        } else {
+            location.extend_from_slice(&self.x.host);
+        }
+        location.extend_from_slice(self.x.req.target.get(&self.x.head));
+        if self.refreshes(301) {
+            return self.send_refresh(&location).await;
+        }
         let out = &mut self.out;
         out.clear();
         reply::start(out, self.x.http.server_tokens, 301, b"");
-        out.extend_from_slice(b"Location: https://");
-        if self.x.host.is_empty() {
-            let _ = std::io::Write::write_fmt(out, format_args!("{}", self.x.local.ip()));
-        } else {
-            out.extend_from_slice(&self.x.host);
-        }
-        out.extend_from_slice(self.x.req.target.get(&self.x.head));
+        out.extend_from_slice(b"Location: ");
+        out.extend_from_slice(&location);
         out.extend_from_slice(b"\r\n");
         let head = self.x.req.method == Method::Head;
         reply::page(out, &self.x, 301, keep, head, b"");

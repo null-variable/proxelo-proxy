@@ -498,6 +498,8 @@ pub enum Action {
     Grpc(Proxy),
     /// nginx stub_status.
     StubStatus,
+    /// nginx empty_gif.
+    EmptyGif,
 }
 
 /// How a gateway frames the request.
@@ -534,6 +536,8 @@ pub struct Memcached {
     pub proxy: Proxy,
     /// `None`: `$uri`.
     pub key: Option<Template>,
+    /// Flags sharing a bit with this mark a gzipped value; 0: none.
+    pub gzip_flag: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1828,6 +1832,7 @@ impl SiteBuilder<'_> {
                 } else {
                     Some(self.template(&m.key, &format!("{at}.action.memcached.key"))?)
                 },
+                gzip_flag: m.gzip_flag,
             }),
             Some(action::Kind::Grpc(g)) => {
                 Action::Grpc(proxy(g.proxy.as_ref().expect("validated")))
@@ -1836,6 +1841,7 @@ impl SiteBuilder<'_> {
                 Action::Return(self.ret(r, &format!("{at}.action.return"))?)
             }
             Some(action::Kind::StubStatus(_)) => Action::StubStatus,
+            Some(action::Kind::EmptyGif(_)) => Action::EmptyGif,
             None => unreachable!("validated"),
         };
         Ok(Route {

@@ -563,17 +563,27 @@ impl Conn {
     /// one, absolute, from the Host header and the listen port.
     pub async fn redirect_dir(&mut self) -> KeepAlive {
         let keep = self.x.keeps_alive();
+        let mut location = std::mem::take(&mut self.x.scratch);
+        location.clear();
+        reply::push_uri_path(&mut location, &self.x.path);
+        location.push(b'/');
+        if !self.x.args.is_empty() {
+            location.push(b'?');
+            location.extend_from_slice(&self.x.args);
+        }
+        // nginx refreshes to the Location before it is made absolute.
+        if self.refreshes(self.x.status(301)) {
+            let r = self.send_refresh(&location).await;
+            self.x.scratch = location;
+            return r;
+        }
         let out = &mut self.out;
         out.clear();
         reply::start(out, self.x.http.server_tokens, 301, b"");
         out.extend_from_slice(b"Location: ");
         reply::push_location_origin(out, &self.x);
-        reply::push_uri_path(out, &self.x.path);
-        out.push(b'/');
-        if !self.x.args.is_empty() {
-            out.push(b'?');
-            out.extend_from_slice(&self.x.args);
-        }
+        out.extend_from_slice(&location);
+        self.x.scratch = location;
         out.extend_from_slice(b"\r\n");
         let head = self.x.req.method == Method::Head;
         reply::page(out, &self.x, 301, keep, head, &self.x.resp_extra);

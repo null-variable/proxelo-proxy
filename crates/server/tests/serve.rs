@@ -2862,3 +2862,193 @@ fn disable_symlinks() {
     assert_eq!(ask("/owner/dir/l.txt"), ok);
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn empty_gif_secure_link_msie_refresh_memcached_gzip() {
+    use base64::Engine;
+    use path_match::Kind::Prefix;
+    let ret = |path: &str, status: u32, text: &str| {
+        route(
+            Prefix,
+            path,
+            action::Kind::Return(ir::ReturnAction {
+                status,
+                text: text.into(),
+            }),
+        )
+    };
+    let gif = route(
+        Prefix,
+        "/gif",
+        action::Kind::EmptyGif(ir::EmptyGifAction {}),
+    );
+    let mut link = ret("/s/", 200, "[$secure_link][$secure_link_expires]");
+    link.http = Some(ir::Http {
+        secure_link: Some(ir::SecureLink {
+            link: "$arg_md5,$arg_e".into(),
+            md5: "$arg_e$uri k".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut secret = ret("/p/", 200, "[$secure_link]");
+    secret.http = Some(ir::Http {
+        secure_link: Some(ir::SecureLink {
+            secret: "k".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut refresh = ret("/r", 302, "/to?a=\"b c\"");
+    refresh.http = Some(ir::Http {
+        msie_refresh: true,
+        ..Default::default()
+    });
+    // Other redirects are not refreshed.
+    let mut other = ret("/o", 307, "/to");
+    other.http = refresh.http.clone();
+    let plain = ret("/n", 302, "/to");
+    let mc = |path: &str, flag: u32| {
+        route(
+            Prefix,
+            path,
+            action::Kind::Memcached(ir::MemcachedAction {
+                proxy: Some(ProxyAction {
+                    upstream: 0,
+                    ..Default::default()
+                }),
+                key: "k".into(),
+                gzip_flag: flag,
+            }),
+        )
+    };
+    let up = canned(b"VALUE k 6 2\r\nhi\r\nEND\r\n");
+    let (_, addr) = start(&snapshot(
+        vec![
+            gif,
+            link,
+            secret,
+            refresh,
+            other,
+            plain,
+            mc("/mc", 2),
+            mc("/m0", 0),
+        ],
+        vec![upstream(&[up], 0)],
+    ));
+    let ask = |method: &str, path: &str, extra: &str| {
+        get(
+            addr,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: example.com\r\n{extra}Connection: close\r\n\r\n"
+            ),
+        )
+    };
+
+    // empty_gif and nginx's conditional handling of it.
+    let (head, body) = ask("GET", "/gif", "");
+    assert_eq!(status(&head), 200, "{head}");
+    assert!(head.contains("Content-Type: image/gif\r\n"), "{head}");
+    assert!(
+        head.contains("Last-Modified: Mon, 28 Sep 1970 06:00:00 GMT\r\n"),
+        "{head}"
+    );
+    assert_eq!(body.len(), 43);
+    assert_eq!(&body[..6], b"GIF89a");
+    let lm = "If-Modified-Since: Mon, 28 Sep 1970 06:00:00 GMT\r\n";
+    let (head, body) = ask("GET", "/gif", lm);
+    assert_eq!(status(&head), 304, "{head}");
+    assert!(body.is_empty() && !head.contains("Content-Type"), "{head}");
+    let (head, _) = ask("GET", "/gif", "If-None-Match: *\r\n");
+    assert_eq!(status(&head), 304, "{head}");
+    let (head, _) = ask("GET", "/gif", "If-None-Match: \"x\"\r\n");
+    assert_eq!(status(&head), 200, "{head}");
+    let (head, _) = ask("GET", "/gif", "If-Match: \"x\"\r\n");
+    assert_eq!(status(&head), 412, "{head}");
+    let (head, _) = ask(
+        "GET",
+        "/gif",
+        "If-Unmodified-Since: Fri, 02 Jan 1970 00:00:00 GMT\r\n",
+    );
+    assert_eq!(status(&head), 412, "{head}");
+    let ius = "If-Unmodified-Since: Mon, 28 Sep 1970 06:00:00 GMT\r\n";
+    assert_eq!(status(&ask("GET", "/gif", ius).0), 200);
+    let (head, body) = ask("HEAD", "/gif", "");
+    assert!(status(&head) == 200 && head.contains("Content-Length: 43\r\n") && body.is_empty());
+    let (head, _) = ask("POST", "/gif", "Content-Length: 0\r\n");
+    assert_eq!(status(&head), 405, "{head}");
+
+    // secure_link with md5 and expires.
+    let md5 = |s: &str| {
+        let d = openssl::hash::hash(openssl::hash::MessageDigest::md5(), s.as_bytes()).unwrap();
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(d)
+    };
+    let body = |path: &str| String::from_utf8(ask("GET", path, "").1).unwrap();
+    let future = "4102444800";
+    let good = md5(&format!("{future}/s/x k"));
+    assert_eq!(
+        body(&format!("/s/x?md5={good}&e={future}")),
+        format!("[1][{future}]")
+    );
+    let past = md5("1000/s/x k");
+    assert_eq!(body(&format!("/s/x?md5={past}&e=1000")), "[0][1000]");
+    // A wrong hash: empty, though the expires part is still set.
+    assert_eq!(
+        body(&format!("/s/y?md5={good}&e={future}")),
+        format!("[][{future}]")
+    );
+    assert_eq!(body(&format!("/s/x?md5={good}&e=0")), "[][]");
+    assert_eq!(
+        body(&format!("/s/x?md5=!!&e={future}")),
+        format!("[][{future}]")
+    );
+    // Without expires the link does not expire.
+    let plain_md5 = md5("/s/x k");
+    let (_, b) = get(
+        addr,
+        &format!("GET /s/x?md5={plain_md5} HTTP/1.1\r\nHost: e\r\nConnection: close\r\n\r\n"),
+    );
+    // $arg_md5,$arg_e is "<md5>," with an empty expires: not a number.
+    assert_eq!(String::from_utf8(b).unwrap(), "[][]");
+
+    // secure_link_secret.
+    let hex: String = openssl::hash::hash(openssl::hash::MessageDigest::md5(), b"a/b.txtk")
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(body(&format!("/p/{hex}/a/b.txt")), "[a/b.txt]");
+    assert_eq!(body(&format!("/p/{hex}/a/c.txt")), "[]");
+
+    // msie_refresh: MSIE gets a 200 page that refreshes, escaped.
+    let msie = "User-Agent: Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 6.1)\r\n";
+    let (head, b) = ask("GET", "/r", msie);
+    assert_eq!(status(&head), 200, "{head}");
+    assert!(!head.contains("Location"), "{head}");
+    assert!(head.contains("Content-Type: text/html\r\n"), "{head}");
+    assert_eq!(
+        String::from_utf8(b).unwrap(),
+        "<html><head><meta http-equiv=\"Refresh\" content=\"0; URL=/to?a=%22b%20c%22\"></head><body></body></html>\r\n"
+    );
+    let (head, _) = ask("GET", "/r", "User-Agent: Mozilla/5.0 Gecko/20100101\r\n");
+    assert_eq!(status(&head), 302, "{head}");
+    // Opera claiming MSIE is not MSIE; without msie_refresh MSIE is
+    // redirected.
+    let (head, _) = ask("GET", "/r", "User-Agent: Opera/9 (MSIE 6.0)\r\n");
+    assert_eq!(status(&head), 302, "{head}");
+    let (head, _) = ask("GET", "/n", msie);
+    assert_eq!(status(&head), 302, "{head}");
+    let (head, _) = ask("GET", "/o", msie);
+    assert_eq!(status(&head), 307, "{head}");
+
+    // memcached_gzip_flag: flags 6 share bit 2.
+    let (head, b) = ask("GET", "/mc", "");
+    assert_eq!(status(&head), 200, "{head}");
+    assert!(head.contains("Content-Encoding: gzip\r\n"), "{head}");
+    assert_eq!(b, b"hi");
+    let (head, _) = ask("GET", "/m0", "");
+    assert!(
+        status(&head) == 200 && !head.contains("Content-Encoding"),
+        "{head}"
+    );
+}

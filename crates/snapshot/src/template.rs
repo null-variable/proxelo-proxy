@@ -47,6 +47,9 @@ pub enum Var {
     ConnectionRequests,
     /// `$invalid_referer`: "1" unless valid_referers accepts the Referer.
     InvalidReferer,
+    /// `$secure_link` and `$secure_link_expires` (secure_link).
+    SecureLink,
+    SecureLinkExpires,
     /// `$connections_active` and the others of stub_status.
     ConnectionsActive,
     ConnectionsReading,
@@ -282,6 +285,8 @@ fn var(name: &str) -> Option<Part> {
         "connection" => Var::Connection,
         "connection_requests" => Var::ConnectionRequests,
         "invalid_referer" => Var::InvalidReferer,
+        "secure_link" => Var::SecureLink,
+        "secure_link_expires" => Var::SecureLinkExpires,
         "connections_active" => Var::ConnectionsActive,
         "connections_reading" => Var::ConnectionsReading,
         "connections_writing" => Var::ConnectionsWriting,

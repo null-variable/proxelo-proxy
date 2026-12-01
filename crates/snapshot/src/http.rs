@@ -105,6 +105,8 @@ pub struct Http {
     pub server_name_in_redirect: bool,
     pub absolute_redirect: bool,
     pub msie_padding: bool,
+    /// A 301 or 302 to MSIE is a 200 page with a Refresh meta tag.
+    pub msie_refresh: bool,
     pub etag: bool,
     pub if_modified_since: IfModifiedSince,
     /// Ranges at most; 0 disables ranges. `None` leaves the codec's limit.
@@ -128,6 +130,17 @@ pub struct Http {
     pub referers: Option<Arc<Referers>>,
     /// disable_symlinks; `None`: links are followed.
     pub symlinks: Option<Symlinks>,
+    /// secure_link; `None`: `$secure_link` is empty.
+    pub secure_link: Option<Arc<SecureLink>>,
+}
+
+/// nginx secure_link: `secret` (secure_link_secret) or `link` and `md5`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecureLink {
+    /// The URI is /<md5 hex>/<part>, the hex being MD5(part + secret).
+    Secret(Box<[u8]>),
+    /// `link` is "<base64url MD5>[,<expires>]", the hash being MD5(`md5`).
+    Md5 { link: Template, md5: Template },
 }
 
 /// nginx disable_symlinks.
@@ -471,6 +484,7 @@ impl Default for Http {
             server_name_in_redirect: false,
             absolute_redirect: true,
             msie_padding: true,
+            msie_refresh: false,
             etag: true,
             if_modified_since: IfModifiedSince::Exact,
             max_ranges: None,
@@ -486,6 +500,7 @@ impl Default for Http {
             keepalive_min_timeout: Duration::ZERO,
             referers: None,
             symlinks: None,
+            secure_link: None,
         }
     }
 }
@@ -559,6 +574,7 @@ impl Http {
             server_name_in_redirect: h.server_name_in_redirect,
             absolute_redirect: !h.relative_redirect,
             msie_padding: !h.no_msie_padding,
+            msie_refresh: h.msie_refresh,
             etag: !h.no_etag,
             if_modified_since: match h.if_modified_since() {
                 ir::IfModifiedSince::Off => IfModifiedSince::Off,
@@ -612,6 +628,21 @@ impl Http {
                     }
                 }
                 None => None,
+            },
+            secure_link: match &h.secure_link {
+                Some(l) if !l.secret.is_empty() => {
+                    Some(Arc::new(SecureLink::Secret(l.secret.as_bytes().into())))
+                }
+                Some(l) if !l.link.is_empty() || !l.md5.is_empty() => {
+                    let t = |v: &str, at: &'static str| {
+                        Template::parse_in(v, lookups).map_err(|e| (at, e))
+                    };
+                    Some(Arc::new(SecureLink::Md5 {
+                        link: t(&l.link, "secure_link.link")?,
+                        md5: t(&l.md5, "secure_link.md5")?,
+                    }))
+                }
+                _ => None,
             },
         }))
     }

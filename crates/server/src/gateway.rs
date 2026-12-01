@@ -811,7 +811,10 @@ impl Conn {
             let i = picked.index;
             let last = !ups.has_next(choice.tried) || (p.tries != 0 && tries >= p.tries);
             let r = match write_timeout(&mut stream, &self.gw_buf, p.send_timeout).await {
-                Ok(()) => self.memcached_value(&mut stream, p.read_timeout).await,
+                Ok(()) => {
+                    self.memcached_value(&mut stream, p.read_timeout, m.gzip_flag)
+                        .await
+                }
                 Err(e) => Err(upstream_fail(e)),
             };
             match r {
@@ -852,7 +855,14 @@ impl Conn {
 
     /// Reads a `get` reply. On a hit the whole response is left in `ubuf`
     /// and `resp`; `false` means the key is missing.
-    async fn memcached_value(&mut self, s: &mut TcpStream, t: Duration) -> Result<bool, Fail> {
+    /// A value whose flags share a bit with `gzip_flag` is marked
+    /// Content-Encoding: gzip.
+    async fn memcached_value(
+        &mut self,
+        s: &mut TcpStream,
+        t: Duration,
+        gzip_flag: u32,
+    ) -> Result<bool, Fail> {
         self.ubuf.end = 0;
         let line = loop {
             if let Some(n) = self.ubuf.filled().windows(2).position(|w| w == b"\r\n") {
@@ -868,7 +878,7 @@ impl Conn {
         }
         // VALUE <key> <flags> <bytes>
         let mut f = first.split(|&c| c == b' ');
-        let (Some(b"VALUE"), Some(key), Some(_flags), Some(len)) =
+        let (Some(b"VALUE"), Some(key), Some(flags), Some(len)) =
             (f.next(), f.next(), f.next(), f.next())
         else {
             return Err(Fail::Upstream);
@@ -880,6 +890,14 @@ impl Conn {
             .ok()
             .and_then(|l| l.parse().ok())
             .ok_or(Fail::Upstream)?;
+        // nginx reads the flags only with memcached_gzip_flag set.
+        let gzip = gzip_flag != 0
+            && std::str::from_utf8(flags)
+                .ok()
+                .and_then(|f| f.parse::<u32>().ok())
+                .ok_or(Fail::Upstream)?
+                & gzip_flag
+                != 0;
         let start = line + 2;
         let need = start + len + b"\r\nEND\r\n".len();
         while self.ubuf.end < need {
@@ -896,6 +914,9 @@ impl Conn {
         out.extend_from_slice(reply::mime_for(&self.x.http, &self.x.path));
         out.extend_from_slice(b"\r\nContent-Length: ");
         push_u64(&mut out, len as u64);
+        if gzip {
+            out.extend_from_slice(b"\r\nContent-Encoding: gzip");
+        }
         out.extend_from_slice(b"\r\n\r\n");
         out.extend_from_slice(&self.ubuf.data[start..start + len]);
         std::mem::swap(&mut self.ubuf.data, &mut out);

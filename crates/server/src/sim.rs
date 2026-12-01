@@ -163,6 +163,10 @@ pub fn simulate(rt: &Runtime, r: &HttpRequest) -> SimResult {
             out.kind = Kind::Response as i32;
             out.status = 200;
         }
+        Outcome::EmptyGif(not_modified) => {
+            out.kind = Kind::Response as i32;
+            out.status = if not_modified { 304 } else { 200 };
+        }
         Outcome::Redirect(s) => {
             out.kind = Kind::Redirect as i32;
             out.status = x.status(s).into();

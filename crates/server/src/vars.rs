@@ -304,6 +304,8 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
                 out.push(b'1');
             }
         }
+        Var::SecureLink => crate::special::secure_link(x, out, false),
+        Var::SecureLinkExpires => crate::special::secure_link(x, out, true),
         Var::ConnectionsActive => push_u64(out, crate::metrics::status().active),
         Var::ConnectionsReading => push_u64(out, crate::metrics::status().reading),
         Var::ConnectionsWriting => push_u64(out, crate::metrics::status().writing),
