@@ -228,6 +228,8 @@ pub struct Listener {
     pub proxy_protocol: bool,
     pub tls: Option<ListenerTls>,
     pub http2: bool,
+    /// http2_max_concurrent_streams.
+    pub h2_streams: u32,
     /// HTTP/3 over QUIC on the same addresses (UDP).
     pub http3: bool,
     /// How request heads are read on this listener.
@@ -486,6 +488,8 @@ pub enum Action {
     Gateway(Box<Gateway>),
     Memcached(Memcached),
     Grpc(Proxy),
+    /// nginx stub_status.
+    StubStatus,
 }
 
 /// How a gateway frames the request.
@@ -1286,6 +1290,11 @@ impl Runtime {
                 proxy_protocol: l.proxy_protocol,
                 tls,
                 http2: l.http2,
+                h2_streams: if l.http2_max_concurrent_streams == 0 {
+                    128
+                } else {
+                    l.http2_max_concurrent_streams
+                },
                 http3: l.http3,
                 head: RequestHead::build(l.head.as_ref()),
                 hosts: Hosts::default(),
@@ -1812,6 +1821,7 @@ impl SiteBuilder<'_> {
             Some(action::Kind::Return(r)) => {
                 Action::Return(self.ret(r, &format!("{at}.action.return"))?)
             }
+            Some(action::Kind::StubStatus(_)) => Action::StubStatus,
             None => unreachable!("validated"),
         };
         Ok(Route {

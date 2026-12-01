@@ -25,8 +25,6 @@ use crate::io::Stream;
 use crate::tls::TlsInfo;
 use crate::{Active, Server, drain};
 
-/// nginx http2_max_concurrent_streams.
-const MAX_STREAMS: u32 = 128;
 /// nginx keepalive_requests, which also bounds streams per HTTP/2 connection.
 const KEEPALIVE_REQUESTS: u64 = 1000;
 const PIPE: usize = 64 * 1024;
@@ -43,9 +41,15 @@ pub(crate) async fn serve(
     info: TlsInfo,
     proxy: Option<crate::pp::Header>,
 ) {
+    // nginx http2_max_concurrent_streams.
+    let max_streams = server
+        .active()
+        .rt
+        .listener(listener)
+        .map_or(128, |l| l.h2_streams);
     let mut builder = h2::server::Builder::new();
     builder
-        .max_concurrent_streams(MAX_STREAMS)
+        .max_concurrent_streams(max_streams)
         .max_header_list_size(32 * 1024)
         .max_send_buffer_size(PIPE);
     let Ok(mut conn) = builder.handshake::<_, Bytes>(tls).await else {
@@ -85,10 +89,10 @@ pub(crate) async fn serve(
             conn.graceful_shutdown();
             closing = true;
         }
-        if in_flight.load(Ordering::Relaxed) >= MAX_STREAMS {
+        if in_flight.load(Ordering::Relaxed) >= max_streams {
             respond.send_reset(h2::Reason::REFUSED_STREAM);
             refused += 1;
-            if refused > MAX_STREAMS {
+            if refused > max_streams {
                 conn.abrupt_shutdown(h2::Reason::ENHANCE_YOUR_CALM);
             }
             continue;

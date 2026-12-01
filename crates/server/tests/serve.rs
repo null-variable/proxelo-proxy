@@ -2596,3 +2596,50 @@ fn closing_connections() {
         .unwrap();
     assert_eq!(s.read(&mut [0u8; 16]).unwrap(), 0);
 }
+
+#[test]
+fn invalid_referer() {
+    use path_match::Kind::Prefix;
+    let mut r = route(
+        Prefix,
+        "/img/",
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: "[$invalid_referer]".into(),
+        }),
+    );
+    r.http = Some(ir::Http {
+        valid_referers: Some(ir::Referers {
+            none: true,
+            hosts: vec!["*.example.com".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let open = route(
+        Prefix,
+        "/",
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: "[$invalid_referer]".into(),
+        }),
+    );
+    let (_, addr) = start(&snapshot(vec![r, open], vec![]));
+    let ask = |path: &str, referer: Option<&str>| {
+        let extra = referer.map_or(String::new(), |r| format!("Referer: {r}\r\n"));
+        let (head, body) = get(
+            addr,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: example.com\r\n{extra}Connection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(status(&head), 200);
+        String::from_utf8(body).unwrap()
+    };
+    assert_eq!(ask("/img/a", None), "[]");
+    assert_eq!(ask("/img/a", Some("https://www.example.com/page")), "[]");
+    assert_eq!(ask("/img/a", Some("http://evil.com/")), "[1]");
+    assert_eq!(ask("/img/a", Some("example.com")), "[1]");
+    // Without valid_referers every request is valid.
+    assert_eq!(ask("/other", Some("http://evil.com/")), "[]");
+}

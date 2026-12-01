@@ -18,6 +18,7 @@ use proxelo_snapshot::{Action, HeaderOps, Http, LingeringClose, MatchError};
 use crate::buf::Buf;
 use crate::exchange::Exchange;
 use crate::io::{Stream, write_timeout};
+use crate::metrics::Phase;
 use crate::phases::{Outcome, Phases};
 use crate::{Active, acme, drain, headers, log, reply};
 
@@ -136,6 +137,8 @@ pub(crate) type KeepAlive = bool;
 pub(crate) struct Conn {
     pub client: Stream,
     served: bool,
+    /// How stub_status counts the connection; off for subrequests.
+    stat: crate::metrics::Stat,
     /// How request heads are read: the listener's limits, nginx's defaults
     /// until the first request finds the listener.
     pub head: proxelo_snapshot::RequestHead,
@@ -203,6 +206,7 @@ impl Conn {
         Self {
             client,
             served: false,
+            stat: crate::metrics::Stat::new(),
             head: proxelo_snapshot::RequestHead::default(),
             keepalive_timeout: Duration::from_secs(75),
             buf: Buf::new(),
@@ -228,6 +232,7 @@ impl Conn {
     /// snapshot, read once per request.
     pub async fn serve(mut self, active: impl Fn() -> std::sync::Arc<Active>) {
         let answered = self.requests(active).await;
+        self.stat.enter(Phase::Off);
         let h = std::sync::Arc::clone(&self.x.http);
         // A client that timed out, or return 444: closed at once, reset
         // with reset_timedout_connection, and without close_notify.
@@ -306,7 +311,16 @@ impl Conn {
                 self.head = l.head;
                 self.x.keep_slashes = l.head.keep_slashes;
             }
-            match self.read_head().await {
+            self.stat.enter(if self.buf.end > 0 {
+                Phase::Reading
+            } else {
+                Phase::Waiting
+            });
+            let head = self.read_head().await;
+            if !matches!(head, Ok(false)) {
+                self.stat.enter(Phase::Writing);
+            }
+            match head {
                 Ok(true) => {}
                 Ok(false) => return false,
                 Err(e) => {
@@ -437,7 +451,8 @@ impl Conn {
                 read.await
             };
             match r {
-                Ok(Ok(n)) if n > 0 => {}
+                // Subrequests (serve_sub) are never counted.
+                Ok(Ok(n)) if n > 0 => self.stat.to(Phase::Reading),
                 Err(_) if self.buf.end > 0 => {
                     // client_header_timeout in a request that began; nginx
                     // closes a connection that sent nothing without a reset.
@@ -531,7 +546,7 @@ impl Conn {
             && matches!(self.x.req.method, Method::Get | Method::Head)
             && acme::http_answer(&self.x.path, &mut self.x.tmpl)
         {
-            return self.send_text(200).await;
+            return self.send_text(200, None).await;
         }
         // The listener was removed by a swap after this connection was
         // accepted. Its socket is closed; close the connection too.
@@ -657,7 +672,13 @@ impl Conn {
                 Outcome::Text(status) => {
                     let st = self.x.status(status);
                     self.extra(ops, st, None);
-                    self.send_text(status).await
+                    self.send_text(status, None).await
+                }
+                Outcome::StubStatus => {
+                    self.x.tmpl.clear();
+                    crate::metrics::status().render(&mut self.x.tmpl);
+                    self.extra(ops, 200, None);
+                    self.send_text(200, Some(b"text/plain")).await
                 }
                 Outcome::Redirect(status) => {
                     let st = self.x.status(status);
@@ -738,7 +759,9 @@ impl Conn {
     }
 
     /// Answers `status` with the body in `tmpl`.
-    pub async fn send_text(&mut self, status: u16) -> KeepAlive {
+    /// Sends `tmpl` as the body, typed `ctype` or else like a file of the
+    /// URI.
+    pub async fn send_text(&mut self, status: u16, ctype: Option<&[u8]>) -> KeepAlive {
         let status = self.x.status(status);
         let keep = self.x.keeps_alive();
         let out = &mut self.out;
@@ -748,7 +771,9 @@ impl Conn {
             // nginx types the body by the URI's extension, like a file,
             // falling back to default_type.
             out.extend_from_slice(b"Content-Type: ");
-            out.extend_from_slice(reply::mime_for(&self.x.http, &self.x.path));
+            out.extend_from_slice(
+                ctype.unwrap_or_else(|| reply::mime_for(&self.x.http, &self.x.path)),
+            );
             out.extend_from_slice(b"\r\n");
         }
         out.extend_from_slice(b"Content-Length: ");

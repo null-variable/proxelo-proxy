@@ -53,6 +53,8 @@ pub(crate) enum Outcome {
     Pass(proxelo_snapshot::Proxy),
     /// Close without a response (444).
     Close,
+    /// The stub_status page.
+    StubStatus,
     /// The route's access phase must run; continue with
     /// [`Phases::accessed`].
     Access(u32),
@@ -197,6 +199,9 @@ impl<'s> Phases<'s> {
         let site = self.site;
         self.pages = &site.error_pages;
         self.route = None;
+        if !std::sync::Arc::ptr_eq(&x.http, &site.http) {
+            x.http = std::sync::Arc::clone(&site.http);
+        }
         x.compression = site.compression;
         x.filters.clone_from(&site.filters);
         match self.rewrite(x, &site.rewrites) {
@@ -225,6 +230,11 @@ impl<'s> Phases<'s> {
         }
         x.compression = route.compression;
         x.filters.clone_from(&route.filters);
+        // The route's core settings hold from its rewrites on, as for an
+        // nginx location ($invalid_referer, for one).
+        if !std::sync::Arc::ptr_eq(&x.http, &route.http) {
+            x.http = std::sync::Arc::clone(&route.http);
+        }
     }
 
     fn route(&mut self, x: &mut Exchange, r: u32, named: bool) -> Step {
@@ -286,6 +296,13 @@ impl<'s> Phases<'s> {
             Action::Gateway(g) => Ok(Outcome::Pass(g.proxy)),
             Action::Memcached(m) => Ok(Outcome::Pass(m.proxy)),
             Action::Grpc(p) => Ok(Outcome::Pass(*p)),
+            Action::StubStatus => {
+                if matches!(x.req.method, Method::Get | Method::Head) {
+                    Ok(Outcome::StubStatus)
+                } else {
+                    Err(Next::Error(405))
+                }
+            }
             Action::Static {
                 root,
                 index,

@@ -297,6 +297,17 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         Var::BodyBytesSent => push_u64(out, x.sent.body_bytes),
         Var::Connection => push_u64(out, x.conn_id),
         Var::ConnectionRequests => push_u64(out, x.requests),
+        Var::InvalidReferer => {
+            if let Some(r) = x.http.referers.clone()
+                && r.invalid(x.request_header(b"referer")).unwrap_or(true)
+            {
+                out.push(b'1');
+            }
+        }
+        Var::ConnectionsActive => push_u64(out, crate::metrics::status().active),
+        Var::ConnectionsReading => push_u64(out, crate::metrics::status().reading),
+        Var::ConnectionsWriting => push_u64(out, crate::metrics::status().writing),
+        Var::ConnectionsWaiting => push_u64(out, crate::metrics::status().waiting),
         Var::UpstreamAddr => {
             if let Some(a) = x.sent.upstream_addr {
                 _ = write!(out, "{a}");

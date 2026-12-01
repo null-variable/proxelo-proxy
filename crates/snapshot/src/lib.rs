@@ -32,8 +32,8 @@ pub use filters::{
     Addition, Charset, Filters, Mirror, Recode, Ssi, SubFilter, Types, Userid, UseridMode,
 };
 pub use http::{
-    Expires, ExpiresTime, Http, IfModifiedSince, KeepaliveDisable, LingeringClose, RequestHead,
-    ServerTokens,
+    Expires, ExpiresTime, Http, IfModifiedSince, KeepaliveDisable, LingeringClose, Referers,
+    RequestHead, ServerTokens,
 };
 pub use lookup::{GeoTable, Lookup, MapTable, SplitTable, Table, murmur2};
 pub use runtime::{
@@ -198,6 +198,7 @@ impl SiteCheck {
             }
             Some(action::Kind::Memcached(m)) => self.upstream(m.proxy.as_ref(), at, "memcached")?,
             Some(action::Kind::Grpc(g)) => self.upstream(g.proxy.as_ref(), at, "grpc")?,
+            Some(action::Kind::StubStatus(_)) => {}
         }
         check_rewrites(&route.rewrites, &format!("{at}.rewrites"))?;
         self.if_routes(&route.rewrites, &format!("{at}.rewrites"))?;

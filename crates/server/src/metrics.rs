@@ -101,6 +101,11 @@ static CONNECTIONS_ACTIVE: AtomicU64 = AtomicU64::new(0);
 static TLS_HANDSHAKE_ERRORS: AtomicU64 = AtomicU64::new(0);
 static LOG_DROPPED: AtomicU64 = AtomicU64::new(0);
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
+/// Client requests whose head was read (nginx stub_status "requests").
+static REQUESTS_READ: AtomicU64 = AtomicU64::new(0);
+static READING: AtomicU64 = AtomicU64::new(0);
+static WRITING: AtomicU64 = AtomicU64::new(0);
+static WAITING: AtomicU64 = AtomicU64::new(0);
 static SERVER_ERRORS: AtomicU64 = AtomicU64::new(0);
 static UPSTREAM_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static UPSTREAM_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -238,6 +243,113 @@ pub(crate) fn connection_opened() {
 
 pub(crate) fn connection_closed() {
     CONNECTIONS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// What a client connection is doing, for nginx stub_status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// Not counted: a subrequest, or a connection being closed.
+    Off,
+    /// Idle, waiting for a request.
+    Waiting,
+    /// Reading a request head.
+    Reading,
+    /// Handling a request.
+    Writing,
+}
+
+impl Phase {
+    fn counter(self) -> Option<&'static AtomicU64> {
+        match self {
+            Phase::Off => None,
+            Phase::Waiting => Some(&WAITING),
+            Phase::Reading => Some(&READING),
+            Phase::Writing => Some(&WRITING),
+        }
+    }
+}
+
+/// The phase a connection is counted in, uncounted when dropped.
+#[derive(Debug)]
+pub(crate) struct Stat(Phase);
+
+impl Stat {
+    pub(crate) const fn new() -> Self {
+        Self(Phase::Off)
+    }
+
+    /// Counts the connection in `p`.
+    pub(crate) fn enter(&mut self, p: Phase) {
+        if self.0 == p {
+            return;
+        }
+        if let Some(c) = self.0.counter() {
+            c.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(c) = p.counter() {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        self.0 = p;
+        if p == Phase::Writing {
+            REQUESTS_READ.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Stat {
+    /// Moves to `p` if the connection is counted now.
+    pub(crate) fn to(&mut self, p: Phase) {
+        if self.0 != Phase::Off {
+            self.enter(p);
+        }
+    }
+}
+
+impl Drop for Stat {
+    fn drop(&mut self) {
+        self.enter(Phase::Off);
+    }
+}
+
+/// nginx stub_status and its variables.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Status {
+    pub active: u64,
+    pub accepted: u64,
+    pub requests: u64,
+    pub reading: u64,
+    pub writing: u64,
+    pub waiting: u64,
+}
+
+pub(crate) fn status() -> Status {
+    Status {
+        active: CONNECTIONS_ACTIVE.load(Ordering::Relaxed),
+        accepted: CONNECTIONS_ACCEPTED.load(Ordering::Relaxed),
+        requests: REQUESTS_READ.load(Ordering::Relaxed),
+        reading: READING.load(Ordering::Relaxed),
+        writing: WRITING.load(Ordering::Relaxed),
+        waiting: WAITING.load(Ordering::Relaxed),
+    }
+}
+
+impl Status {
+    /// The stub_status page. "handled" equals "accepted": connections are
+    /// not dropped for lack of worker_connections.
+    pub(crate) fn render(&self, out: &mut Vec<u8>) {
+        use std::io::Write as _;
+        _ = write!(
+            out,
+            "Active connections: {} \nserver accepts handled requests\n {} {} {} \nReading: {} Writing: {} Waiting: {} \n",
+            self.active,
+            self.accepted,
+            self.accepted,
+            self.requests,
+            self.reading,
+            self.writing,
+            self.waiting
+        );
+    }
 }
 
 pub(crate) fn tls_handshake_error() {

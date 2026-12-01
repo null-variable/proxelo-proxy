@@ -44,7 +44,8 @@ fn slow_upstream(delay: Duration) -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, seen)
 }
 
-fn start(upstream: SocketAddr) -> SocketAddr {
+/// `streams` is http2_max_concurrent_streams; zero is the default.
+fn start(upstream: SocketAddr, streams: u32) -> SocketAddr {
     let addr = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -58,6 +59,7 @@ fn start(upstream: SocketAddr) -> SocketAddr {
                 ..Default::default()
             }),
             http2: true,
+            http2_max_concurrent_streams: streams,
             ..Default::default()
         }],
         certificates: vec![Certificate {
@@ -141,7 +143,7 @@ fn get() -> http::Request<()> {
 #[tokio::test]
 async fn serves_requests() {
     let (up, _) = slow_upstream(Duration::ZERO);
-    let (mut send, _conn) = connect(start(up)).await;
+    let (mut send, _conn) = connect(start(up, 0)).await;
     for _ in 0..3 {
         send = send.ready().await.unwrap();
         let (resp, _) = send.send_request(get(), true).unwrap();
@@ -159,7 +161,7 @@ async fn serves_requests() {
 #[tokio::test]
 async fn rapid_reset_is_bounded() {
     let (up, seen) = slow_upstream(Duration::from_secs(3));
-    let (mut send, conn) = connect(start(up)).await;
+    let (mut send, conn) = connect(start(up, 0)).await;
     // Fill the stream limit with requests the upstream holds, then reset them
     // all once they reached it.
     let mut open = Vec::new();
@@ -209,5 +211,34 @@ async fn rapid_reset_is_bounded() {
     match ended {
         Ok(Ok(Err(e))) => assert_eq!(e.reason(), Some(h2::Reason::ENHANCE_YOUR_CALM), "{e}"),
         other => panic!("connection did not end with ENHANCE_YOUR_CALM: {other:?}"),
+    }
+}
+
+/// http2_max_concurrent_streams: announced in SETTINGS, and streams beyond
+/// it are refused.
+#[tokio::test]
+async fn concurrent_streams_limit() {
+    let (up, seen) = slow_upstream(Duration::from_secs(2));
+    let (mut send, _conn) = connect(start(up, 4)).await;
+    // The server's SETTINGS arrive with its first frames.
+    send = send.ready().await.unwrap();
+    let (first, _) = send.send_request(get(), true).unwrap();
+    assert_eq!(first.await.unwrap().status(), 200);
+    assert_eq!(send.current_max_send_streams(), 4);
+    seen.store(0, Ordering::SeqCst);
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        send = send.ready().await.unwrap();
+        open.push(send.send_request(get(), true).unwrap());
+    }
+    for _ in 0..100 {
+        if seen.load(Ordering::SeqCst) == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen.load(Ordering::SeqCst), 4);
+    for (resp, _) in open {
+        assert_eq!(resp.await.unwrap().status(), 200);
     }
 }

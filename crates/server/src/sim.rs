@@ -159,6 +159,10 @@ pub fn simulate(rt: &Runtime, r: &HttpRequest) -> SimResult {
             out.status = x.status(s).into();
             out.body = text(&x.tmpl);
         }
+        Outcome::StubStatus => {
+            out.kind = Kind::Response as i32;
+            out.status = 200;
+        }
         Outcome::Redirect(s) => {
             out.kind = Kind::Redirect as i32;
             out.status = x.status(s).into();

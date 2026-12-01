@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use proxelo_api::snapshot::v1 as ir;
 
+use crate::runtime::{MatchError, Pattern};
 use crate::template::Template;
 
 /// How a request head is read before a site is known.
@@ -123,6 +124,164 @@ pub struct Http {
     /// An idle keepalive connection stays at least this long after a
     /// response, even while draining.
     pub keepalive_min_timeout: Duration,
+    /// valid_referers; `None`: every request is valid.
+    pub referers: Option<Arc<Referers>>,
+}
+
+/// nginx valid_referers.
+#[derive(Debug)]
+pub struct Referers {
+    none: bool,
+    blocked: bool,
+    /// Exact lowercase hosts.
+    exact: Box<[RefererHost]>,
+    /// `*.example.com` and `.example.com` as ".example.com", longest
+    /// first.
+    head: Box<[RefererHost]>,
+    /// `www.example.*` as "www.example.", longest first.
+    tail: Box<[RefererHost]>,
+    regex: Box<[Pattern]>,
+    host_regex: Box<[Pattern]>,
+}
+
+/// A valid_referers host entry.
+#[derive(Debug)]
+struct RefererHost {
+    name: Box<[u8]>,
+    /// The bare name after the dot matches too (`.example.com`).
+    bare: bool,
+    /// Path prefix the Referer must have; empty: any.
+    path: Box<[u8]>,
+}
+
+impl PartialEq for Referers {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for Referers {}
+
+impl Referers {
+    pub fn build(r: &ir::Referers) -> Result<Self, String> {
+        let (mut exact, mut head, mut tail) = (Vec::new(), Vec::new(), Vec::new());
+        let mut seen = std::collections::HashSet::new();
+        for h in &r.hosts {
+            let (name, path) = match h.find('/') {
+                Some(i) => h.split_at(i),
+                None => (h.as_str(), ""),
+            };
+            let name = name.to_ascii_lowercase();
+            if name.is_empty() || name.contains(':') {
+                return Err(format!("invalid host {h:?}"));
+            }
+            // nginx: "conflicting parameter", whatever the paths.
+            if !seen.insert(name.clone()) {
+                return Err(format!("repeated host {h:?}"));
+            }
+            let entry = |name: String, bare| RefererHost {
+                name: name.into_bytes().into(),
+                bare,
+                path: path.as_bytes().into(),
+            };
+            if let Some(rest) = name.strip_prefix("*.") {
+                head.push(entry(format!(".{rest}"), false));
+            } else if let Some(rest) = name.strip_prefix('.') {
+                head.push(entry(format!(".{rest}"), true));
+            } else if let Some(rest) = name.strip_suffix(".*") {
+                tail.push(entry(format!("{rest}."), false));
+            } else if name.contains('*') {
+                return Err(format!("invalid wildcard {h:?}"));
+            } else {
+                exact.push(entry(name, false));
+            }
+        }
+        if (r.none || r.blocked)
+            && exact.is_empty()
+            && head.is_empty()
+            && tail.is_empty()
+            && r.regex.is_empty()
+            && r.host_regex.is_empty()
+        {
+            return Err("none or blocked needs a valid referer".into());
+        }
+        head.sort_by_key(|e| std::cmp::Reverse(e.name.len()));
+        tail.sort_by_key(|e| std::cmp::Reverse(e.name.len()));
+        let pats = |v: &[String], caseless| {
+            v.iter()
+                .map(|p| Pattern::new(p, caseless))
+                .collect::<Result<Box<[_]>, _>>()
+        };
+        Ok(Self {
+            none: r.none,
+            blocked: r.blocked,
+            exact: exact.into(),
+            head: head.into(),
+            tail: tail.into(),
+            regex: pats(&r.regex, true)?,
+            host_regex: pats(&r.host_regex, false)?,
+        })
+    }
+
+    /// `$invalid_referer`: whether `referer` (the header, if sent) is not
+    /// one of the valid ones.
+    pub fn invalid(&self, referer: Option<&[u8]>) -> Result<bool, MatchError> {
+        let Some(r) = referer else {
+            return Ok(!self.none);
+        };
+        let rest = if r.len() < "http://i.ru".len() {
+            None
+        } else if r[..7].eq_ignore_ascii_case(b"http://") {
+            Some(&r[7..])
+        } else if r[..8].eq_ignore_ascii_case(b"https://") {
+            Some(&r[8..])
+        } else {
+            None
+        };
+        let Some(rest) = rest else {
+            return Ok(!self.blocked);
+        };
+        let end = rest
+            .iter()
+            .position(|&c| c == b'/' || c == b':')
+            .unwrap_or(rest.len());
+        // nginx copies at most 256 bytes of host.
+        if end > 256 {
+            return Ok(true);
+        }
+        let host = rest[..end].to_ascii_lowercase();
+        if let Some(prefix) = self.find(&host) {
+            let path = &rest[end..];
+            let path = &path[path.iter().position(|&c| c == b'/').unwrap_or(path.len())..];
+            return Ok(!path.starts_with(prefix));
+        }
+        for p in &self.host_regex {
+            if p.is_match(&host)? {
+                return Ok(false);
+            }
+        }
+        for p in &self.regex {
+            if p.is_match(rest)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The path prefix of the entry `host` matches: exact, then the
+    /// longest `*.` / `.` wildcard, then the longest `.*` one.
+    fn find(&self, host: &[u8]) -> Option<&[u8]> {
+        let suffix = |e: &&RefererHost| {
+            host.len() > e.name.len() && host.ends_with(&e.name) || e.bare && host == &e.name[1..]
+        };
+        let prefix = |e: &&RefererHost| host.len() > e.name.len() && host.starts_with(&e.name);
+        self.exact
+            .iter()
+            .find(|e| *e.name == *host)
+            .or_else(|| self.head.iter().find(suffix))
+            .or_else(|| self.tail.iter().find(prefix))
+            .map(|e| &*e.path)
+    }
 }
 
 /// nginx lingering_close.
@@ -314,6 +473,7 @@ impl Default for Http {
             lingering_timeout: Duration::from_secs(5),
             reset_timedout_connection: false,
             keepalive_min_timeout: Duration::ZERO,
+            referers: None,
         }
     }
 }
@@ -410,6 +570,12 @@ impl Http {
             lingering_timeout: millis(h.lingering_timeout_ms, d.lingering_timeout),
             reset_timedout_connection: h.reset_timedout_connection,
             keepalive_min_timeout: Duration::from_millis(h.keepalive_min_timeout_ms.into()),
+            referers: match &h.valid_referers {
+                Some(r) => Some(Arc::new(
+                    Referers::build(r).map_err(|e| ("valid_referers", e))?,
+                )),
+                None => None,
+            },
         }))
     }
 
@@ -439,6 +605,82 @@ fn millis(ms: u32, default: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_referers() {
+        let r = Referers::build(&ir::Referers {
+            none: true,
+            blocked: true,
+            hosts: vec![
+                "Example.com".into(),
+                "*.img.example.com".into(),
+                ".cdn.example.net".into(),
+                "www.example.*".into(),
+                "example.org/pics/".into(),
+            ],
+            regex: vec![r"^google\.".into()],
+            host_regex: vec![r"^\w+\.partner\.io$".into()],
+        })
+        .unwrap();
+        let bad = |v: &str| r.invalid(Some(v.as_bytes())).unwrap();
+        assert!(!r.invalid(None).unwrap());
+        for ok in [
+            "http://example.com/a",
+            "HTTPS://EXAMPLE.COM:8443/",
+            "http://example.com",
+            "http://a.img.example.com/x",
+            "http://cdn.example.net/",
+            "http://x.y.cdn.example.net/",
+            "http://www.example.co.uk/",
+            "http://example.org/pics/1.jpg",
+            "http://Google.de/search",
+            "http://a1.partner.io/",
+            // blocked: no http(s) scheme, or too short to have one.
+            "example.com",
+            "ftp://example.com/",
+            "http://a",
+        ] {
+            assert!(!bad(ok), "{ok}");
+        }
+        for no in [
+            "http://evil.com/",
+            "http://img.example.com/",
+            "http://www.example/",
+            "http://www.example./",
+            "http://example.org/",
+            "http://example.org/pic",
+            "http://notexample.com/",
+            "http://a.b.partner.io/",
+            "http://example.com.evil.com/",
+        ] {
+            assert!(bad(no), "{no}");
+        }
+        let long = format!("http://{}.example.com/", "a".repeat(300));
+        assert!(bad(&long));
+
+        // Without none or blocked.
+        let r = Referers::build(&ir::Referers {
+            hosts: vec!["example.com".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(r.invalid(None).unwrap());
+        assert!(r.invalid(Some(b"example.com")).unwrap());
+
+        for (hosts, none) in [
+            (vec![], true),
+            (vec!["a.*.com".into()], false),
+            (vec!["a:80".into()], false),
+            (vec!["a.com".into(), "A.com/img/".into()], false),
+        ] {
+            let e = Referers::build(&ir::Referers {
+                none,
+                hosts,
+                ..Default::default()
+            });
+            assert!(e.is_err(), "{e:?}");
+        }
+    }
 
     #[test]
     fn defaults_fill_zeroes() {

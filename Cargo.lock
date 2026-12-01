@@ -1979,8 +1979,8 @@ dependencies = [
 
 [[package]]
 name = "proxelo-api"
-version = "0.38.0"
-source = "git+https://github.com/null-variable/proxelo-api?tag=v0.38.0#424494c9ca02f9f6d21cd758d0cc815a76993822"
+version = "0.39.0"
+source = "git+https://github.com/null-variable/proxelo-api?tag=v0.39.0#0d1678f0d94a3bbec443e99f062129e2e2818553"
 dependencies = [
  "prost",
  "protox",
