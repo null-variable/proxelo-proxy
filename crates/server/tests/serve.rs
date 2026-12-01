@@ -1163,6 +1163,61 @@ fn gzip_disable_msie6_and_line_size() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// nginx geo proxy and proxy_recursive: from a listed proxy the address
+/// looked up is the one X-Forwarded-For reports.
+#[test]
+fn geo_proxy() {
+    use path_match::Kind::Prefix;
+    let ret = action::Kind::Return(ir::ReturnAction {
+        status: 200,
+        text: "$g $r".into(),
+    });
+    let mut snap = snapshot(vec![route(Prefix, "/", ret)], vec![]);
+    let geo = |name: &str, recursive: bool| ir::Lookup {
+        name: name.into(),
+        kind: Some(ir::lookup::Kind::Geo(ir::LookupGeo {
+            default: "far".into(),
+            entries: vec![
+                ir::LookupGeoEntry {
+                    cidr: "10.0.0.0/8".into(),
+                    value: "ten".into(),
+                    ..Default::default()
+                },
+                ir::LookupGeoEntry {
+                    cidr: "192.168.0.1".into(),
+                    value: "lan".into(),
+                    ..Default::default()
+                },
+                ir::LookupGeoEntry {
+                    cidr: "127.0.0.1".into(),
+                    value: "lo".into(),
+                    ..Default::default()
+                },
+            ],
+            proxies: vec!["127.0.0.0/8".into(), "10.0.0.0/8".into()],
+            proxy_recursive: recursive,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    snap.lookups = vec![geo("g", false), geo("r", true)];
+    let (_, addr) = start(&snap);
+    let ask = |xff: &str| {
+        let (h, b) = get(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: example.com\r\n{xff}\r\n"),
+        );
+        assert_eq!(status(&h), 200, "{h}");
+        String::from_utf8(b).unwrap()
+    };
+    assert_eq!(ask(""), "lo lo");
+    assert_eq!(ask("X-Forwarded-For: 192.168.0.1\r\n"), "lan lan");
+    // Recursive skips trusted addresses from the right.
+    assert_eq!(ask("X-Forwarded-For: 192.168.0.1, 10.1.1.1\r\n"), "ten lan");
+    assert_eq!(ask("X-Forwarded-For: 8.8.8.8, 10.1.1.1\r\n"), "ten far");
+    assert_eq!(ask("X-Forwarded-For: bogus\r\n"), "lo lo");
+}
+
 /// nginx proxy_redirect, proxy_cookie_* and proxy_intercept_errors.
 #[test]
 fn proxy_header_edits() {

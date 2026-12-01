@@ -160,16 +160,26 @@ fn lookup(x: &mut Exchange, i: u32) -> (u32, u32) {
             }
         }
         Table::Geo(t) => {
-            let v = if l.source.parts().is_empty() {
-                t.find(x.peer.ip())
+            let ip = if l.source.parts().is_empty() {
+                Some(x.peer.ip())
             } else {
-                match std::str::from_utf8(&src)
+                std::str::from_utf8(&src)
                     .ok()
                     .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-                {
-                    Some(ip) => t.find(ip),
-                    None => t.find_none(),
+            };
+            // nginx geo proxy: from a listed proxy, the address
+            // X-Forwarded-For reports.
+            let ip = match (ip, &t.proxy) {
+                (Some(ip), Some(ri)) => {
+                    let mut a = std::net::SocketAddr::new(ip, 0);
+                    crate::access::forwarded_for(x, &mut a, ri);
+                    Some(a.ip())
                 }
+                (ip, _) => ip,
+            };
+            let v = match ip {
+                Some(ip) => t.find(ip),
+                None => t.find_none(),
             };
             src.clear();
             src.extend_from_slice(v);

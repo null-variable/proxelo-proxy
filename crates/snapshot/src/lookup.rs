@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use foldhash::fast::FixedState;
 use proxelo_api::snapshot::v1::{self as ir, lookup, lookup_map_entry};
 
-use crate::access::Cidr;
+use crate::access::{Cidr, RealIp};
 use crate::runtime::{Captures, MatchError, Pattern};
 use crate::template::{self, Template};
 
@@ -97,14 +97,119 @@ impl MapTable {
     }
 }
 
-/// nginx geo with CIDRs: the longest prefix that contains the address.
+/// nginx geo: with CIDRs the longest prefix that contains the address,
+/// with ranges the IPv4 range that does.
 #[derive(Debug)]
 pub struct GeoTable {
     /// Per prefix length, longest first: masked address to value index.
     v4: Box<[Prefixes<u32>]>,
     v6: Box<[Prefixes<u128>]>,
+    /// nginx geo ranges: per upper 16 bits of the address, the disjoint
+    /// ranges of the lower 16 in order, with their value index.
+    ranges: Option<HashMap<u16, Box<[Chunk]>, FixedState>>,
     values: Box<[Box<[u8]>]>,
     pub default: Box<[u8]>,
+    /// nginx geo proxy and proxy_recursive: the address X-Forwarded-For
+    /// reports when it comes from one of these.
+    pub proxy: Option<RealIp>,
+}
+
+/// A range of the lower 16 bits of addresses and its value index.
+type Chunk = (u16, u16, u32);
+
+/// Adds `start..=end` as nginx ngx_http_geo_add_range does, one 64k block
+/// at a time: a range equal to one there replaces its value, one inside it
+/// splits it, and any other overlap is an error naming the block's range.
+fn add_range(
+    blocks: &mut HashMap<u16, Vec<Chunk>, FixedState>,
+    start: u32,
+    end: u32,
+    value: u32,
+) -> Result<(), String> {
+    let mut n = start;
+    loop {
+        let h = (n >> 16) as u16;
+        let s = if n == start { n as u16 } else { 0 };
+        let e = if n | 0xffff > end { end as u16 } else { 0xffff };
+        let list = blocks.entry(h).or_default();
+        if let Err((rs, re)) = add_chunk(list, s, e, value) {
+            let [a, b] = h.to_be_bytes();
+            let ([c, d], [f, g]) = (rs.to_be_bytes(), re.to_be_bytes());
+            return Err(format!("overlaps {a}.{b}.{c}.{d}-{a}.{b}.{f}.{g}"));
+        }
+        if h == 0xffff {
+            return Ok(());
+        }
+        n = (n + 0x10000) & 0xffff_0000;
+        if n > end {
+            return Ok(());
+        }
+    }
+}
+
+fn add_chunk(list: &mut Vec<Chunk>, s: u16, e: u16, v: u32) -> Result<(), (u16, u16)> {
+    for i in (0..list.len()).rev() {
+        let (rs, re, rv) = list[i];
+        if e < rs {
+            continue;
+        }
+        if s > re {
+            list.insert(i + 1, (s, e, v));
+        } else if s == rs && e == re {
+            list[i].2 = v;
+        } else if s > rs && e < re {
+            list[i].1 = s - 1;
+            list.insert(i + 1, (s, e, v));
+            list.insert(i + 2, (e + 1, re, rv));
+        } else if s == rs && e < re {
+            list[i] = (s, e, v);
+            list.insert(i + 1, (e + 1, re, rv));
+        } else if s > rs && e == re {
+            list[i].1 = s - 1;
+            list.insert(i + 1, (s, e, v));
+        } else {
+            return Err((rs, re));
+        }
+        return Ok(());
+    }
+    list.insert(0, (s, e, v));
+    Ok(())
+}
+
+/// nginx ngx_http_geo_delete_range: removes, block by block, the ranges
+/// equal to the parts of `start..=end`; nginx only warns about the rest.
+fn delete_range(blocks: &mut HashMap<u16, Vec<Chunk>, FixedState>, start: u32, end: u32) {
+    let mut n = start;
+    loop {
+        let h = (n >> 16) as u16;
+        let s = if n == start { n as u16 } else { 0 };
+        let e = if n | 0xffff > end { end as u16 } else { 0xffff };
+        if let Some(list) = blocks.get_mut(&h)
+            && let Some(i) = list.iter().position(|&(rs, re, _)| rs == s && re == e)
+        {
+            list.remove(i);
+        }
+        if h == 0xffff {
+            return;
+        }
+        n = (n + 0x10000) & 0xffff_0000;
+        if n > end {
+            return;
+        }
+    }
+}
+
+/// An nginx geo range, "start-end" in dotted IPv4.
+fn parse_range(s: &str) -> Result<(u32, u32), String> {
+    let bad = || format!("{s:?} is not a range of IPv4 addresses");
+    let (a, b) = s.split_once('-').ok_or_else(bad)?;
+    let a: std::net::Ipv4Addr = a.parse().map_err(|_| bad())?;
+    let b: std::net::Ipv4Addr = b.parse().map_err(|_| bad())?;
+    let (a, b) = (u32::from(a), u32::from(b));
+    if a > b {
+        return Err(bad());
+    }
+    Ok((a, b))
 }
 
 fn mask4(a: u32, bits: u8) -> u32 {
@@ -116,12 +221,26 @@ fn mask6(a: u128, bits: u8) -> u128 {
 }
 
 impl GeoTable {
-    /// The value for `ip`. IPv4-mapped IPv6 addresses look up as IPv4.
+    /// The value for `ip`. IPv4-mapped IPv6 addresses look up as IPv4;
+    /// with ranges, other IPv6 addresses as 255.255.255.255.
     pub fn find(&self, ip: IpAddr) -> &[u8] {
         let ip = match ip {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
             v4 => v4,
         };
+        if let Some(blocks) = &self.ranges {
+            let a = match ip {
+                IpAddr::V4(a) => u32::from(a),
+                IpAddr::V6(_) => u32::MAX,
+            };
+            let low = a as u16;
+            let found = blocks.get(&((a >> 16) as u16)).and_then(|l| {
+                l.iter()
+                    .find(|&&(s, e, _)| s <= low && low <= e)
+                    .map(|&(_, _, i)| i)
+            });
+            return found.map_or(&self.default, |i| &self.values[i as usize]);
+        }
         let found = match ip {
             IpAddr::V4(a) => {
                 let a = u32::from(a);
@@ -290,38 +409,84 @@ pub(crate) fn build(vars: &[String], list: &[ir::Lookup]) -> Result<Built, Inval
             Some(lookup::Kind::Geo(g)) => {
                 let mut v4: Vec<Prefixes<u32>> = Vec::new();
                 let mut v6: Vec<Prefixes<u128>> = Vec::new();
+                let mut blocks = HashMap::default();
                 let mut values = Vec::with_capacity(g.entries.len());
+                // Entries apply in order: a later duplicate replaces the
+                // value, and delete removes what came before.
                 for (e, entry) in g.entries.iter().enumerate() {
-                    let c = Cidr::parse(&entry.cidr)
-                        .map_err(|err| (at(&format!("geo.entries[{e}].cidr")), err))?;
+                    let field = || at(&format!("geo.entries[{e}].cidr"));
                     let idx = values.len() as u32;
-                    values.push(entry.value.as_bytes().into());
+                    if g.ranges {
+                        let (start, end) =
+                            parse_range(&entry.cidr).map_err(|err| (field(), err))?;
+                        if entry.delete {
+                            delete_range(&mut blocks, start, end);
+                        } else {
+                            values.push(entry.value.as_bytes().into());
+                            add_range(&mut blocks, start, end, idx)
+                                .map_err(|err| (field(), err))?;
+                        }
+                        continue;
+                    }
+                    let c = Cidr::parse(&entry.cidr).map_err(|err| (field(), err))?;
                     let bits = c.bits();
-                    // nginx: a later duplicate network replaces the value.
+                    if !entry.delete {
+                        values.push(entry.value.as_bytes().into());
+                    }
                     match c.addr() {
                         IpAddr::V4(a) => {
                             let k = mask4(u32::from(a), bits);
-                            match v4.iter_mut().find(|(b, _)| *b == bits) {
-                                Some((_, m)) => _ = m.insert(k, idx),
-                                None => v4.push((bits, [(k, idx)].into_iter().collect())),
+                            let level = v4.iter_mut().find(|(b, _)| *b == bits);
+                            match (level, entry.delete) {
+                                (Some((_, m)), true) => _ = m.remove(&k),
+                                (Some((_, m)), false) => _ = m.insert(k, idx),
+                                (None, true) => {}
+                                (None, false) => v4.push((bits, [(k, idx)].into_iter().collect())),
                             }
                         }
                         IpAddr::V6(a) => {
                             let k = mask6(u128::from(a), bits);
-                            match v6.iter_mut().find(|(b, _)| *b == bits) {
-                                Some((_, m)) => _ = m.insert(k, idx),
-                                None => v6.push((bits, [(k, idx)].into_iter().collect())),
+                            let level = v6.iter_mut().find(|(b, _)| *b == bits);
+                            match (level, entry.delete) {
+                                (Some((_, m)), true) => _ = m.remove(&k),
+                                (Some((_, m)), false) => _ = m.insert(k, idx),
+                                (None, true) => {}
+                                (None, false) => v6.push((bits, [(k, idx)].into_iter().collect())),
                             }
                         }
                     }
                 }
                 v4.sort_by_key(|p| std::cmp::Reverse(p.0));
                 v6.sort_by_key(|p| std::cmp::Reverse(p.0));
+                let proxy = if g.proxies.is_empty() {
+                    None
+                } else {
+                    let from = g
+                        .proxies
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            Cidr::parse(p).map_err(|err| (at(&format!("geo.proxies[{i}]")), err))
+                        })
+                        .collect::<Result<_, _>>()?;
+                    Some(RealIp {
+                        from,
+                        header: b"x-forwarded-for".as_slice().into(),
+                        recursive: g.proxy_recursive,
+                    })
+                };
                 Table::Geo(GeoTable {
                     v4: v4.into(),
                     v6: v6.into(),
+                    ranges: g.ranges.then(|| {
+                        blocks
+                            .into_iter()
+                            .map(|(h, l): (u16, Vec<Chunk>)| (h, l.into_boxed_slice()))
+                            .collect()
+                    }),
                     values: values.into(),
                     default: g.default.as_bytes().into(),
+                    proxy,
                 })
             }
             Some(lookup::Kind::Split(s)) => {
@@ -468,10 +633,139 @@ mod tests {
     }
 
     #[test]
+    fn geo_ranges_delete_and_proxy() {
+        let geo = |cidr: &str, value: &str| ir::LookupGeoEntry {
+            cidr: cidr.into(),
+            value: value.into(),
+            ..Default::default()
+        };
+        let del = |cidr: &str| ir::LookupGeoEntry {
+            cidr: cidr.into(),
+            delete: true,
+            ..Default::default()
+        };
+        let table = |g: ir::LookupGeo| {
+            build(
+                &[],
+                &[ir::Lookup {
+                    name: "g".into(),
+                    kind: Some(lookup::Kind::Geo(g)),
+                    ..Default::default()
+                }],
+            )
+            .map(|(ls, _)| {
+                let Table::Geo(t) = ls.into_vec().remove(0).table else {
+                    panic!()
+                };
+                t
+            })
+        };
+        let t = table(ir::LookupGeo {
+            ranges: true,
+            default: "d".into(),
+            entries: vec![
+                geo("10.0.0.0-10.0.255.255", "a"),
+                // Inside: splits a.
+                geo("10.0.1.0-10.0.1.255", "b"),
+                // Spans blocks.
+                geo("10.1.255.0-10.2.0.255", "c"),
+                // Same as one: replaces its value.
+                geo("10.0.1.0-10.0.1.255", "b2"),
+                geo("127.0.0.1-127.0.0.1", "lo"),
+                del("127.0.0.1-127.0.0.1"),
+                // Sharing the start, then the end, of an existing range.
+                geo("172.16.0.0-172.16.0.255", "e"),
+                geo("172.16.0.0-172.16.0.9", "s"),
+                geo("172.16.0.250-172.16.0.255", "t"),
+                geo("255.255.255.255-255.255.255.255", "none"),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        let f = |ip: &str| String::from_utf8_lossy(t.find(ip.parse().unwrap())).into_owned();
+        assert_eq!(f("10.0.0.9"), "a");
+        assert_eq!(f("10.0.1.9"), "b2");
+        assert_eq!(f("10.0.2.0"), "a");
+        assert_eq!(f("10.0.255.255"), "a");
+        assert_eq!(f("10.1.254.255"), "d");
+        assert_eq!(f("10.1.255.0"), "c");
+        assert_eq!(f("10.2.0.255"), "c");
+        assert_eq!(f("10.2.1.0"), "d");
+        assert_eq!(f("127.0.0.1"), "d");
+        assert_eq!(f("172.16.0.9"), "s");
+        assert_eq!(f("172.16.0.10"), "e");
+        assert_eq!(f("172.16.0.249"), "e");
+        assert_eq!(f("172.16.0.250"), "t");
+        assert_eq!(f("::ffff:10.0.0.1"), "a");
+        // Not IPv4: 255.255.255.255, as nginx's INADDR_NONE.
+        assert_eq!(f("2001:db8::1"), "none");
+        // A partial overlap is nginx's error.
+        let err = table(ir::LookupGeo {
+            ranges: true,
+            entries: vec![
+                geo("10.0.0.0-10.0.0.100", "a"),
+                geo("10.0.0.50-10.0.0.200", "b"),
+            ],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.1.contains("overlaps 10.0.0.0-10.0.0.100"), "{err:?}");
+        assert!(
+            table(ir::LookupGeo {
+                ranges: true,
+                entries: vec![geo("10.0.0.9-10.0.0.1", "a")],
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            table(ir::LookupGeo {
+                ranges: true,
+                entries: vec![geo("10.0.0.0/8", "a")],
+                ..Default::default()
+            })
+            .is_err()
+        );
+        // CIDR delete: only that network goes.
+        let t = table(ir::LookupGeo {
+            default: "d".into(),
+            entries: vec![
+                geo("10.0.0.0/8", "ten"),
+                geo("10.1.0.0/16", "ten-one"),
+                geo("2001:db8::/32", "doc"),
+                del("10.1.0.0/16"),
+                del("2001:db8::/32"),
+                del("192.168.0.0/16"),
+            ],
+            proxies: vec!["10.0.0.0/8".into()],
+            proxy_recursive: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let f = |ip: &str| String::from_utf8_lossy(t.find(ip.parse().unwrap())).into_owned();
+        assert_eq!(f("10.1.0.1"), "ten");
+        assert_eq!(f("2001:db8::1"), "d");
+        let p = t.proxy.as_ref().unwrap();
+        assert!(
+            p.recursive
+                && p.trusted("10.9.9.9".parse().unwrap())
+                && &*p.header == b"x-forwarded-for"
+        );
+        assert!(
+            table(ir::LookupGeo {
+                proxies: vec!["nope".into()],
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
     fn geo_longest_prefix() {
         let geo = |cidr: &str, value: &str| ir::LookupGeoEntry {
             cidr: cidr.into(),
             value: value.into(),
+            ..Default::default()
         };
         let (ls, _) = build(
             &[],
@@ -486,6 +780,7 @@ mod tests {
                         geo("255.255.255.255", "none"),
                     ],
                     default: "other".into(),
+                    ..Default::default()
                 })),
             }],
         )

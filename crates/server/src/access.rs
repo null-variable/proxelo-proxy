@@ -63,6 +63,31 @@ fn forwarded_in(addr: &mut SocketAddr, value: &[u8], ri: &RealIp) -> Found {
     }
 }
 
+/// nginx ngx_http_get_forwarded_addr over the X-Forwarded-For headers,
+/// from the last: whether `addr` changed.
+pub(crate) fn forwarded_for(x: &Exchange, addr: &mut SocketAddr, ri: &RealIp) -> bool {
+    let mut rc = Found::Declined;
+    let mut found = false;
+    for h in x.req.headers.iter().rev() {
+        if !h.name.get(&x.head).eq_ignore_ascii_case(b"x-forwarded-for") {
+            continue;
+        }
+        rc = forwarded_in(addr, h.value.get(&x.head), ri);
+        if !ri.recursive {
+            break;
+        }
+        if matches!(rc, Found::Declined) && found {
+            rc = Found::Done;
+            break;
+        }
+        if !matches!(rc, Found::Ok) {
+            break;
+        }
+        found = true;
+    }
+    !matches!(rc, Found::Declined)
+}
+
 /// nginx realip: replaces the client address with the one the trusted proxy
 /// in front reported. X-Forwarded-For headers are read from the last.
 pub(crate) fn real_ip(x: &mut Exchange, ri: &RealIp) {
@@ -78,26 +103,7 @@ pub(crate) fn real_ip(x: &mut Exchange, ri: &RealIp) {
             _ => false,
         }
     } else if &*ri.header == b"x-forwarded-for" {
-        let mut rc = Found::Declined;
-        let mut found = false;
-        for h in x.req.headers.iter().rev() {
-            if !h.name.get(&x.head).eq_ignore_ascii_case(b"x-forwarded-for") {
-                continue;
-            }
-            rc = forwarded_in(&mut addr, h.value.get(&x.head), ri);
-            if !ri.recursive {
-                break;
-            }
-            if matches!(rc, Found::Declined) && found {
-                rc = Found::Done;
-                break;
-            }
-            if !matches!(rc, Found::Ok) {
-                break;
-            }
-            found = true;
-        }
-        !matches!(rc, Found::Declined)
+        forwarded_for(x, &mut addr, ri)
     } else {
         match x.request_header(&ri.header) {
             Some(v) => !matches!(forwarded_in(&mut addr, v, ri), Found::Declined),
