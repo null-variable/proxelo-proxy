@@ -18,15 +18,28 @@ pub use path::{normalize_path, normalize_path_with};
 
 use memchr::memchr;
 
-/// Maximum number of header lines in one message.
-pub const MAX_HEADERS: usize = 100;
+/// nginx's default `max_headers`.
+pub const MAX_HEADERS: usize = 1000;
 
-/// What a request head may contain: nginx's `max_headers`,
-/// `underscores_in_headers` and `ignore_invalid_headers`.
+/// nginx's default `large_client_header_buffers` size.
+pub const LINE_SIZE: usize = 8 * 1024;
+
+/// nginx's default `client_header_buffer_size`.
+pub const BUFFER_SIZE: usize = 1024;
+
+/// What a request head may contain: nginx's `max_headers`, the size of
+/// its `large_client_header_buffers`, `underscores_in_headers` and
+/// `ignore_invalid_headers`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeadRules {
-    /// Header lines at most, up to [`MAX_HEADERS`]; one more is a 400.
+    /// Header lines at most; one more is a 400.
     pub max_headers: usize,
+    /// One line with its ending at most once the head outgrows
+    /// `buffer_size`: a longer request line is a 414, a longer header line
+    /// a 400.
+    pub line_size: usize,
+    /// nginx's `client_header_buffer_size`: lines within it are free.
+    pub buffer_size: usize,
     /// Header names may contain `_`. nginx accepts letters, digits and `-`
     /// in names; anything else makes the header invalid.
     pub underscores: bool,
@@ -38,13 +51,18 @@ impl HeadRules {
     /// nginx's defaults.
     pub const DEFAULT: HeadRules = HeadRules {
         max_headers: MAX_HEADERS,
+        line_size: LINE_SIZE,
+        buffer_size: BUFFER_SIZE,
         underscores: false,
         strict_names: false,
     };
 
-    /// Any token is a valid name, as for upstream responses.
+    /// Any token is a valid name and only the buffer limits the head, as
+    /// for upstream responses.
     const LENIENT: HeadRules = HeadRules {
-        max_headers: MAX_HEADERS,
+        max_headers: usize::MAX,
+        line_size: usize::MAX,
+        buffer_size: usize::MAX,
         underscores: true,
         strict_names: true,
     };
@@ -221,7 +239,9 @@ pub enum Error {
 impl Error {
     pub fn status(self) -> u16 {
         match self {
-            Self::BadRequest | Self::HeaderTooLarge => 400,
+            Self::BadRequest => 400,
+            // nginx's internal code for its own 400 page; 400 on the wire.
+            Self::HeaderTooLarge => 494,
             Self::UriTooLong => 414,
             Self::NotImplemented => 501,
             Self::VersionNotSupported => 505,
@@ -230,38 +250,28 @@ impl Error {
 }
 
 /// Fields shared by request and response parsing.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Headers {
-    list: [Header; MAX_HEADERS],
-    len: usize,
-}
-
-impl Default for Headers {
-    fn default() -> Self {
-        Self {
-            list: [Header::default(); MAX_HEADERS],
-            len: 0,
-        }
-    }
+    list: Vec<Header>,
 }
 
 impl Headers {
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Header> {
-        self.list[..self.len].iter()
+        self.list.iter()
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.list.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.list.is_empty()
     }
 
     /// Forgets the headers, as after a head that failed to parse: their
     /// spans point into a buffer that no longer holds them.
     pub fn clear(&mut self) {
-        self.len = 0;
+        self.list.clear();
     }
 }
 
@@ -335,14 +345,29 @@ pub fn is_token(b: &[u8]) -> bool {
 
 /// Splits `buf[pos..]` at the next line ending. Returns the line without its
 /// ending and the position after it, or `None` if no full line is buffered.
-/// A bare CR anywhere in the line is an error.
-fn next_line(buf: &[u8], pos: usize) -> Result<Option<(usize, usize, usize)>, Error> {
+/// A bare CR anywhere in the line is an error, as is a line, whole or not,
+/// that reaches past `rules.buffer_size` and is over `rules.line_size`
+/// bytes with its ending: `too_long` then. nginx moves a line it is reading
+/// to a large buffer only when the first buffer fills.
+fn next_line(
+    buf: &[u8],
+    pos: usize,
+    rules: &HeadRules,
+    too_long: Error,
+) -> Result<Option<(usize, usize, usize)>, Error> {
     let Some(lf) = memchr(b'\n', &buf[pos..]) else {
         if memchr(b'\r', &buf[pos..]).is_some_and(|cr| pos + cr + 1 < buf.len()) {
             return Err(Error::BadRequest);
         }
+        // The ending would not fit either.
+        if buf.len() >= rules.buffer_size && buf.len() - pos >= rules.line_size {
+            return Err(too_long);
+        }
         return Ok(None);
     };
+    if pos + lf + 1 > rules.buffer_size && lf + 1 > rules.line_size {
+        return Err(too_long);
+    }
     let lf = pos + lf;
     let end = if lf > pos && buf[lf - 1] == b'\r' {
         lf - 1
@@ -415,10 +440,9 @@ fn parse_headers(
     rules: &HeadRules,
     mut on_header: impl FnMut(&Header) -> Result<(), Error>,
 ) -> Result<Option<usize>, Error> {
-    headers.len = 0;
-    let max_headers = rules.max_headers.min(MAX_HEADERS);
+    headers.list.clear();
     loop {
-        let Some((start, end, next)) = next_line(buf, pos)? else {
+        let Some((start, end, next)) = next_line(buf, pos, rules, Error::HeaderTooLarge)? else {
             return Ok(None);
         };
         pos = next;
@@ -443,7 +467,7 @@ fn parse_headers(
             Some(false) if !rules.strict_names => continue,
             _ => return Err(Error::BadRequest),
         }
-        if headers.len == max_headers {
+        if headers.list.len() == rules.max_headers {
             return Err(Error::HeaderTooLarge);
         }
         let h = Header {
@@ -484,8 +508,7 @@ fn parse_headers(
             _ => {}
         }
         on_header(&h)?;
-        headers.list[headers.len] = h;
-        headers.len += 1;
+        headers.list.push(h);
     }
 }
 
@@ -503,7 +526,7 @@ pub fn parse_request_with(buf: &[u8], req: &mut Request, rules: &HeadRules) -> R
     while pos < buf.len() && matches!(buf[pos], b'\r' | b'\n') {
         pos += 1;
     }
-    let Some((start, end, next)) = next_line(buf, pos)? else {
+    let Some((start, end, next)) = next_line(buf, pos, rules, Error::UriTooLong)? else {
         return Ok(false);
     };
     let line = &buf[start..end];
@@ -624,7 +647,8 @@ fn valid_host(h: &[u8]) -> bool {
 /// Returns `Ok(false)` when more bytes are needed. Interim 1xx responses other
 /// than 101 are returned like any other; callers skip them.
 pub fn parse_response(buf: &[u8], head_request: bool, resp: &mut Response) -> Result<bool, Error> {
-    let Some((start, end, next)) = next_line(buf, 0)? else {
+    let Some((start, end, next)) = next_line(buf, 0, &HeadRules::LENIENT, Error::BadRequest)?
+    else {
         return Ok(false);
     };
     let line = &buf[start..end];

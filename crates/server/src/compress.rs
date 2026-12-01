@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use proxelo_http1::Version;
 use proxelo_snapshot::{Compression, Encoding};
 
-use crate::exchange::Exchange;
+use crate::exchange::{Browser, Exchange};
 
 /// nginx gzip_quantity: the q value of a coding, in thousandths; 0 for a
 /// malformed one.
@@ -148,6 +148,9 @@ fn request_ok(x: &Exchange, c: &Compression, resp: &RespFacts) -> bool {
                 return false;
             }
         }
+    }
+    if c.disable_msie6 && x.browser() == Browser::Msie6 {
+        return false;
     }
     if let (Some(re), Some(ua)) = (&c.disable, x.request_header(b"user-agent")) {
         // A regex that fails to run does not disable.

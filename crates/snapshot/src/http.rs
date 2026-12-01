@@ -14,9 +14,11 @@ use crate::template::Template;
 pub struct RequestHead {
     /// First read buffer (client_header_buffer_size).
     pub buffer_size: usize,
-    /// Head size at most (large_client_header_buffers, as one limit).
+    /// Head size at most (large_client_header_buffers number × size).
     pub max_size: usize,
-    /// Header lines at most; the server caps it at its codec's table.
+    /// One line at most (large_client_header_buffers size).
+    pub line_size: usize,
+    /// Header lines at most (max_headers).
     pub max_headers: usize,
     /// client_header_timeout.
     pub timeout: Duration,
@@ -33,7 +35,8 @@ impl Default for RequestHead {
         Self {
             buffer_size: 1024,
             max_size: 4 * 8 * 1024,
-            max_headers: 100,
+            line_size: 8 * 1024,
+            max_headers: 1000,
             timeout: Duration::from_secs(60),
             underscores: false,
             strict_names: false,
@@ -52,6 +55,7 @@ impl RequestHead {
         Self {
             buffer_size: or(h.buffer_size, d.buffer_size),
             max_size: or(h.max_size, d.max_size),
+            line_size: or(h.line_size, d.line_size),
             max_headers: or(h.max_headers, d.max_headers),
             timeout: millis(h.timeout_ms, d.timeout),
             underscores: h.underscores,
@@ -870,10 +874,14 @@ mod tests {
         let h = RequestHead::build(Some(&ir::RequestHead {
             max_headers: 5000,
             max_size: 16,
+            line_size: 4,
             ..Default::default()
         }));
         assert_eq!(h.max_headers, 5000);
         assert_eq!(h.max_size, 16);
+        assert_eq!(h.line_size, 4);
+        let d = RequestHead::build(Some(&ir::RequestHead::default()));
+        assert_eq!((d.max_headers, d.line_size), (1000, 8192));
         assert_eq!(h.buffer_size, 1024);
         assert_eq!(RequestHead::build(None), RequestHead::default());
     }

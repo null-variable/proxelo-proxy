@@ -377,7 +377,7 @@ impl Conn {
                 Ok(true) => {}
                 Ok(false) => return false,
                 Err(e) => {
-                    self.error(e.status()).await;
+                    self.error(&active(), e.status()).await;
                     return true;
                 }
             }
@@ -414,7 +414,7 @@ impl Conn {
                 Ok(true) => {}
                 Ok(false) => return false,
                 Err(e) => {
-                    self.error(e.status()).await;
+                    self.error(&active, e.status()).await;
                     return true;
                 }
             }
@@ -463,6 +463,8 @@ impl Conn {
     async fn read_head(&mut self) -> Result<bool, ParseError> {
         let rules = HeadRules {
             max_headers: self.head.max_headers,
+            line_size: self.head.line_size,
+            buffer_size: self.head.buffer_size,
             underscores: self.head.underscores,
             strict_names: self.head.strict_names,
         };
@@ -518,11 +520,17 @@ impl Conn {
     }
 
     /// Answers a request that could not be parsed and closes.
-    async fn error(&mut self, status: u16) {
+    async fn error(&mut self, active: &Active, status: u16) {
         // A head that failed to parse leaves spans into `buf`, not `x.head`.
         self.x.req.headers.clear();
+        // nginx answers with the default server's settings: server_tokens,
+        // send_timeout.
+        if let Some(Ok(Some(i))) = active.rt.listener(self.x.listener).map(|l| l.site(None)) {
+            self.x.http = std::sync::Arc::clone(&active.rt.sites[i as usize].http);
+        }
         self.out.clear();
-        reply::start(&mut self.out, self.x.http.server_tokens, status, b"");
+        let wire = if status == 494 { 400 } else { status };
+        reply::start(&mut self.out, self.x.http.server_tokens, wire, b"");
         reply::page(&mut self.out, &self.x, status, false, false, b"");
         let _ = self.client.send(&self.out, self.x.http.send_timeout).await;
     }

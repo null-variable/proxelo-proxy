@@ -74,6 +74,8 @@ pub struct Compression {
     pub gunzip: bool,
     pub http10: bool,
     pub disable: Option<Pattern>,
+    /// gzip_disable msie6: MSIE 4 to 6 before SP2 get plain responses.
+    pub disable_msie6: bool,
 }
 
 impl Compression {
@@ -160,5 +162,6 @@ pub(crate) fn build(c: &ir::Compression) -> Result<Compression, Invalid> {
         } else {
             Some(Pattern::new(&c.disable, true).map_err(|e| ("disable".to_string(), e))?)
         },
+        disable_msie6: c.disable_msie6,
     })
 }

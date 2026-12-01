@@ -82,7 +82,8 @@ pub fn simulate(rt: &Runtime, r: &HttpRequest) -> SimResult {
         Ok(false) => return page(out, 400),
         Err(e) => {
             out.trace.push(format!("parse: {e:?}"));
-            return page(out, e.status());
+            // 494 is nginx's internal code; clients see 400.
+            return page(out, if e.status() == 494 { 400 } else { e.status() });
         }
     }
     if let Err(status) = x.begin() {

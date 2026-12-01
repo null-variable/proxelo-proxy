@@ -1104,6 +1104,65 @@ fn charset_table() {
     assert_eq!(out, b"ab\xe1?cd");
 }
 
+/// nginx gzip_disable msie6 and the large_client_header_buffers line limit.
+#[test]
+fn gzip_disable_msie6_and_line_size() {
+    use path_match::Kind::Prefix;
+    let root = std::env::temp_dir().join(format!("proxelo-msie6-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.html"), b"hello hello hello").unwrap();
+    let mut r = route(Prefix, "/", static_root(&root));
+    r.compression = Some(ir::Compression {
+        encodings: vec![ir::compression::Encoding::Gzip.into()],
+        min_length: 1,
+        disable_msie6: true,
+        ..Default::default()
+    });
+    let mut snap = snapshot(vec![r], vec![]);
+    snap.listeners[0].head = Some(ir::RequestHead {
+        line_size: 80,
+        buffer_size: 64,
+        ..Default::default()
+    });
+    let (_, addr) = start(&snap);
+    let gz = |ua: &str| {
+        let (h, _) = get(
+            addr,
+            &format!(
+                "GET /a.html HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip\r\nUser-Agent: {ua}\r\n\r\n"
+            ),
+        );
+        assert_eq!(status(&h), 200, "{h}");
+        h.contains("Content-Encoding: gzip")
+    };
+    // MSIE 4 to 6 before SP2 is plain; 6 with SV1, 7 and Opera are not.
+    assert!(!gz("Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.0)"));
+    assert!(!gz("Mozilla/4.0 (compatible; MSIE 5.5; Windows 98)"));
+    assert!(gz(
+        "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)"
+    ));
+    assert!(gz("Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 6.0)"));
+    assert!(gz("Opera/9.0 (MSIE 6.0; Windows NT 5.0)"));
+    // A request line past 80 bytes is 414, a header line 400.
+    let (h, _) = get(
+        addr,
+        &format!(
+            "GET /{} HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "a".repeat(70)
+        ),
+    );
+    assert_eq!(status(&h), 414, "{h}");
+    let (h, _) = get(
+        addr,
+        &format!(
+            "GET /a.html HTTP/1.1\r\nHost: example.com\r\nX: {}\r\n\r\n",
+            "v".repeat(77)
+        ),
+    );
+    assert_eq!(status(&h), 400, "{h}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// nginx proxy_redirect, proxy_cookie_* and proxy_intercept_errors.
 #[test]
 fn proxy_header_edits() {

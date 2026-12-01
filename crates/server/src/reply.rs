@@ -102,8 +102,10 @@ pub(crate) fn page(
     } else {
         b""
     };
-    // ssl_verify_client failures: 400 with nginx's explanation.
+    // Oversized heads and ssl_verify_client failures: 400 with nginx's
+    // explanation.
     let detail: &[u8] = match status {
+        494 => b"Request Header Or Cookie Too Large",
         495 => b"The SSL certificate error",
         496 => b"No required SSL certificate was sent",
         _ => b"",

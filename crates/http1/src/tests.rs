@@ -130,6 +130,20 @@ fn header_limit() {
     }
     raw.extend_from_slice(b"\r\n");
     assert_eq!(req(&raw).err(), Some(Error::HeaderTooLarge));
+    // nginx's default of 1000 counts Host too.
+    let mut raw = b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec();
+    for _ in 1..MAX_HEADERS {
+        raw.extend_from_slice(b"X: y\r\n");
+    }
+    raw.extend_from_slice(b"\r\n");
+    assert_eq!(req(&raw).unwrap().unwrap().headers.len(), 1000);
+    // Responses are not counted.
+    let mut raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n".to_vec();
+    for _ in 0..MAX_HEADERS {
+        raw.extend_from_slice(b"X: y\r\n");
+    }
+    raw.extend_from_slice(b"\r\n");
+    assert_eq!(resp(&raw, false).unwrap().unwrap().headers.len(), 1001);
     let mut r = Request::default();
     let rules = HeadRules {
         max_headers: 2,
@@ -142,6 +156,106 @@ fn header_limit() {
         parse_request_with(three, &mut r, &rules),
         Err(Error::HeaderTooLarge)
     );
+}
+
+#[test]
+fn line_size_like_nginx_large_buffers() {
+    let rules = HeadRules {
+        line_size: 32,
+        buffer_size: 16,
+        ..HeadRules::DEFAULT
+    };
+    let mut r = Request::default();
+    // 30 bytes and CRLF: 32 fits.
+    let line = format!("GET /{} HTTP/1.1\r\n", "a".repeat(16));
+    assert_eq!(line.len(), 32);
+    let ok = format!("{line}Host: a\r\n\r\n");
+    assert_eq!(parse_request_with(ok.as_bytes(), &mut r, &rules), Ok(true));
+    let long = format!("GET /{} HTTP/1.1\r\nHost: a\r\n\r\n", "a".repeat(17));
+    assert_eq!(
+        parse_request_with(long.as_bytes(), &mut r, &rules),
+        Err(Error::UriTooLong)
+    );
+    // Without its end yet: known too long once the ending cannot fit.
+    let partial = format!("GET /{}", "a".repeat(26));
+    assert_eq!(partial.len(), 31);
+    assert_eq!(
+        parse_request_with(partial.as_bytes(), &mut r, &rules),
+        Ok(false)
+    );
+    assert_eq!(
+        parse_request_with(format!("{partial}a").as_bytes(), &mut r, &rules),
+        Err(Error::UriTooLong)
+    );
+    // A header line is a 400; the head as a whole is not limited here.
+    let h = |v: usize| {
+        format!(
+            "GET / HTTP/1.1\r\nHost: a\r\nX: {}\r\nY: 1\r\n\r\n",
+            "v".repeat(v)
+        )
+    };
+    assert_eq!(
+        parse_request_with(h(27).as_bytes(), &mut r, &rules),
+        Ok(true)
+    );
+    assert_eq!(
+        parse_request_with(h(28).as_bytes(), &mut r, &rules),
+        Err(Error::HeaderTooLarge)
+    );
+    assert_eq!(
+        parse_request_with(
+            format!("GET / HTTP/1.1\r\nX: {}", "v".repeat(29)).as_bytes(),
+            &mut r,
+            &rules
+        ),
+        Err(Error::HeaderTooLarge)
+    );
+    // Lines wholly within client_header_buffer_size are free.
+    let first = HeadRules {
+        buffer_size: 128,
+        ..rules
+    };
+    let h = |v: usize| format!("GET / HTTP/1.1\r\nX: {}\r\nHost: a\r\n\r\n", "v".repeat(v));
+    assert_eq!(
+        parse_request_with(h(100).as_bytes(), &mut r, &first),
+        Ok(true)
+    );
+    assert_eq!(
+        parse_request_with(h(110).as_bytes(), &mut r, &first),
+        Err(Error::HeaderTooLarge)
+    );
+    // Partial lines too: free while the first buffer is not full.
+    let partial = format!("GET / HTTP/1.1\r\nX: {}", "v".repeat(60));
+    assert_eq!(
+        parse_request_with(partial.as_bytes(), &mut r, &first),
+        Ok(false)
+    );
+    // The boundary: a line ending exactly at buffer_size fits it.
+    let edge = HeadRules {
+        buffer_size: 16 + 64,
+        ..rules
+    };
+    let h = |v: usize| format!("GET / HTTP/1.1\r\nX: {}\r\nHost: a\r\n\r\n", "v".repeat(v));
+    // "GET / HTTP/1.1\r\n" is 16 bytes; "X: " + 59 + CRLF is 64.
+    assert_eq!(
+        parse_request_with(h(59).as_bytes(), &mut r, &edge),
+        Ok(true)
+    );
+    assert_eq!(
+        parse_request_with(h(60).as_bytes(), &mut r, &edge),
+        Err(Error::HeaderTooLarge)
+    );
+    // The default is nginx's 8k; responses are not limited per line.
+    let big = format!(
+        "GET / HTTP/1.1\r\nHost: a\r\nX: {}\r\n\r\n",
+        "v".repeat(8190)
+    );
+    assert_eq!(req(big.as_bytes()).err(), Some(Error::HeaderTooLarge));
+    let big = format!(
+        "HTTP/1.1 200 OK\r\nX: {}\r\nContent-Length: 0\r\n\r\n",
+        "v".repeat(20000)
+    );
+    assert!(resp(big.as_bytes(), false).unwrap().is_some());
 }
 
 #[test]
