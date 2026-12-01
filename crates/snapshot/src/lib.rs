@@ -37,6 +37,7 @@ pub use http::{
 };
 pub use lookup::{GeoTable, Lookup, MapTable, SplitTable, Table, murmur2};
 pub use runtime::{
+    ALIAS_ALL, alias_rest,
     AccessLog, Action, Autoindex, AutoindexFormat, Balancing, Buffers, BuildError, Captures,
     Certificate, CheckKind, ClientAuth, ClientAuthMode, Dav, ErrorPage, ErrorTarget, Fallback,
     FileTest, Gateway, GatewayParam, GatewayProtocol, HeaderOps, HeaderValue, HealthCheck,

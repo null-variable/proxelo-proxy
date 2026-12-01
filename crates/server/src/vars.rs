@@ -486,10 +486,9 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         Var::DocumentRoot => out.extend_from_slice(&x.doc_root),
         Var::RequestFilename => {
             // nginx leaves it empty when the path is shorter than the alias.
-            let cut = x.doc_alias as usize;
-            if cut <= x.path.len() {
+            if let Some(rest) = proxelo_snapshot::alias_rest(x.doc_alias, &x.path) {
                 out.extend_from_slice(&x.doc_root);
-                out.extend_from_slice(&x.path[cut..]);
+                out.extend_from_slice(rest);
             }
         }
         Var::ContentLength => match x.request_header(b"content-length") {

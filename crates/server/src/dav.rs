@@ -136,17 +136,19 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 impl Conn {
     /// Runs the request's DAV method on the static route `route`.
     pub async fn dav(&mut self, action: &Action) -> Result<KeepAlive, u16> {
-        let Action::Static { root, handlers, .. } = action else {
+        let Action::Static { handlers, .. } = action else {
             unreachable!("dav outcomes come from static routes")
         };
         let d = handlers.dav.expect("dav outcome");
         let m = method(&self.x, &d).expect("dav outcome");
         let dir_uri = self.x.path.ends_with(b"/");
-        let alias = handlers.alias as usize;
-        if alias > self.x.path.len() {
+        // The route's root and alias, a regex location's root expanded.
+        let alias = self.x.doc_alias;
+        let root: &[u8] = &self.x.doc_root.clone();
+        let Some(rest) = proxelo_snapshot::alias_rest(alias, &self.x.path) else {
             return Err(500);
-        }
-        let file = path(root, &self.x.path[alias..]);
+        };
+        let file = path(root, rest);
         let (status, location) = match m {
             DavMethod::Put => {
                 if dir_uri {
@@ -328,7 +330,7 @@ impl Conn {
     fn copy_move(
         &self,
         root: &[u8],
-        alias: usize,
+        alias: u32,
         src: &Path,
         is_move: bool,
         dir_uri: bool,
@@ -367,10 +369,10 @@ impl Conn {
             return Err(403);
         }
         // nginx maps the destination like the URI: under the same alias.
-        if alias > t.len() {
+        let Some(rest) = proxelo_snapshot::alias_rest(alias, &t) else {
             return Err(500);
-        }
-        let dst = path(root, &t[alias..]);
+        };
+        let dst = path(root, rest);
         let (overwrite, dst_dir) = match fs::symlink_metadata(&dst) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (false, false),
             Err(e) => return Err(error(&e, 404)),

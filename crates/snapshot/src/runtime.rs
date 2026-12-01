@@ -518,6 +518,9 @@ pub enum Action {
         try_files: Option<TryFiles>,
         /// The content handlers besides the file itself.
         handlers: Box<StaticHandlers>,
+        /// nginx alias in a regex location: the root, expanded per request
+        /// with the location's captures. It names the file itself.
+        root_template: Option<Template>,
     },
     Proxy(Proxy),
     Return(Return),
@@ -742,7 +745,21 @@ pub struct StaticHandlers {
     pub mp4: Option<Mp4>,
     /// nginx alias: the length of the location prefix the root replaces.
     /// The root is then kept as written, trailing `/` included.
+    /// [`ALIAS_ALL`] in a regex location.
     pub alias: u32,
+}
+
+/// [`StaticHandlers::alias`] when the expanded root replaces the whole path.
+pub const ALIAS_ALL: u32 = u32::MAX;
+
+/// The part of `uri` that follows the root under `alias`: all of it
+/// without alias, none of it with [`ALIAS_ALL`], else what follows the
+/// location prefix. None, as nginx's 500, when uri is shorter than that.
+pub fn alias_rest(alias: u32, uri: &[u8]) -> Option<&[u8]> {
+    match alias {
+        ALIAS_ALL => Some(b""),
+        a => uri.get(a as usize..),
+    }
 }
 
 /// nginx mp4 settings.
@@ -1864,7 +1881,7 @@ impl SiteBuilder<'_> {
                     return Err(self.err(format!("{at}.dav.access"), "must be at most 0777"));
                 }
                 Action::Static {
-                    root: if st.alias != 0 {
+                    root: if st.alias != 0 || st.alias_regex {
                         st.root.as_bytes().into()
                     } else {
                         st.root.trim_end_matches('/').as_bytes().into()
@@ -1902,8 +1919,13 @@ impl SiteBuilder<'_> {
                             },
                             start_key_frame: m.start_key_frame,
                         }),
-                        alias: st.alias,
+                        alias: if st.alias_regex { ALIAS_ALL } else { st.alias },
                     }),
+                    root_template: if st.alias_regex {
+                        Some(self.template(&st.root, &format!("{at}.root"))?)
+                    } else {
+                        None
+                    },
                 }
             }
             Some(action::Kind::Proxy(p)) => Action::Proxy(proxy(p)),

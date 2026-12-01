@@ -14,7 +14,7 @@ use std::io;
 use proxelo_http1::Method;
 use proxelo_snapshot::{
     Action, ErrorPage, ErrorTarget, Fallback, FileTest, MatchError, Return, Rewrite, RewriteCond,
-    RewriteFlag, RewriteRule, Site, Template, TryFiles,
+    ALIAS_ALL, RewriteFlag, RewriteRule, Site, Template, TryFiles, alias_rest,
 };
 
 use crate::exchange::{Exchange, to_get};
@@ -230,9 +230,24 @@ impl<'s> Phases<'s> {
         let route = &self.site.routes[r as usize];
         self.route = Some(r);
         self.pages = &route.error_pages;
-        if let Action::Static { root, handlers, .. } = &route.action {
-            x.doc_root.clear();
-            x.doc_root.extend_from_slice(root);
+        if let Action::Static {
+            root,
+            handlers,
+            root_template,
+            ..
+        } = &route.action
+        {
+            // A regex location's alias takes the captures its match left.
+            match root_template {
+                Some(t) => {
+                    expand(x, t);
+                    std::mem::swap(&mut x.doc_root, &mut x.tmpl);
+                }
+                None => {
+                    x.doc_root.clear();
+                    x.doc_root.extend_from_slice(root);
+                }
+            }
             x.doc_alias = handlers.alias;
         }
         x.compression = route.compression;
@@ -325,27 +340,41 @@ impl<'s> Phases<'s> {
                 index,
                 try_files,
                 handlers,
+                root_template,
             } => {
+                // nginx expands a regex location's alias when it maps the
+                // URI to a file, with the captures of then.
+                let expanded;
+                let root: &[u8] = match root_template {
+                    Some(t) => {
+                        expand(x, t);
+                        x.doc_root.clone_from(&x.tmpl);
+                        expanded = x.tmpl.clone();
+                        &expanded
+                    }
+                    None => root,
+                };
                 if let Some(d) = &handlers.dav
                     && crate::dav::method(x, d).is_some()
                 {
                     return Ok(Outcome::Dav);
                 }
                 if !matches!(x.req.method, Method::Get | Method::Head) {
+                    let alias = x.doc_alias;
                     // POST to a directory: nginx index takes it; with no
                     // index file every handler declines and the answer is
                     // 403. POST to a file is 405 only when it exists, as
                     // nginx's static handler opens it first; other methods
                     // are 405 at once.
                     if x.req.method == Method::Post && x.path.ends_with(b"/") {
-                        if let Static::Index = resolve_static(x, root, handlers.alias, index) {
+                        if let Static::Index = resolve_static(x, root, alias, index) {
                             x.uri_changed = true;
                             return Err(Next::Server);
                         }
                         return Err(Next::Error(403));
                     }
                     if x.req.method == Method::Post && try_files.is_none() {
-                        match resolve_static(x, root, handlers.alias, index) {
+                        match resolve_static(x, root, alias, index) {
                             Static::Status(s) => return Err(Next::Error(s)),
                             Static::Directory => return Ok(Outcome::Directory),
                             _ => {}
@@ -354,7 +383,7 @@ impl<'s> Phases<'s> {
                     return Err(Next::Error(405));
                 }
                 if let Some(t) = try_files
-                    && !self.try_files(x, root, handlers.alias, t)
+                    && !self.try_files(x, root, t)
                 {
                     return Err(match &t.fallback {
                         Fallback::Uri(u) => {
@@ -374,9 +403,11 @@ impl<'s> Phases<'s> {
                 if try_files.is_some() {
                     self.mirror(x, r);
                 }
+                // try_files may have put the file's name in the path.
+                let alias = x.doc_alias;
                 if handlers.random_index
                     && x.path.ends_with(b"/")
-                    && crate::autoindex::random_file(x, root, handlers.alias)
+                    && crate::autoindex::random_file(x, root, alias)
                 {
                     x.uri_changed = true;
                     self.note(|| format!("random_index {}", String::from_utf8_lossy(&x.path)));
@@ -385,14 +416,14 @@ impl<'s> Phases<'s> {
                 if handlers.flv
                     && !x.path.ends_with(b"/")
                     && let Some(start) = flv_start(x)
-                    && let Static::File(f, m) = resolve_static(x, root, handlers.alias, index)
+                    && let Static::File(f, m) = resolve_static(x, root, alias, index)
                 {
                     if start < m.len() {
                         return Ok(Outcome::Flv(f, m, start));
                     }
                     return Ok(Outcome::File(f, m, false));
                 }
-                match resolve_static(x, root, handlers.alias, index) {
+                match resolve_static(x, root, alias, index) {
                     Static::Status(403)
                         if x.path.ends_with(b"/") && handlers.autoindex.is_some() =>
                     {
@@ -584,14 +615,17 @@ impl<'s> Phases<'s> {
 
     /// nginx try_files: the first name that exists under `root` becomes the
     /// path; a name ending in `/` must be a directory, any other a file.
-    fn try_files(&mut self, x: &mut Exchange, root: &[u8], alias: u32, t: &TryFiles) -> bool {
+    fn try_files(&mut self, x: &mut Exchange, root: &[u8], t: &TryFiles) -> bool {
+        let alias = x.doc_alias;
         for name in &t.files {
             expand(x, name);
             let file = &mut x.scratch;
             // With alias nginx drops the location prefix from a name that
             // starts with it, puts the rest right after the alias root, and
             // the URI becomes the location prefix followed by that rest.
-            let prefix = alias as usize;
+            // A regex location's alias root takes the name as it is; a file
+            // found becomes the URI and is then looked up under the root.
+            let prefix = if alias == ALIAS_ALL { 0 } else { alias as usize };
             if prefix > x.path.len() {
                 return false;
             }
@@ -606,6 +640,13 @@ impl<'s> Phases<'s> {
             let found = crate::symlinks::metadata(x, &path).is_ok_and(|m| m.is_dir() == dir);
             x.scratch = path;
             if found {
+                if alias == ALIAS_ALL {
+                    if dir {
+                        self.note(|| "try_files directory".into());
+                        return true;
+                    }
+                    x.doc_alias = 0;
+                }
                 if prefix != 0 {
                     x.tmpl.splice(0..0, x.path[..prefix].iter().copied());
                 }
@@ -711,13 +752,12 @@ fn flv_start(x: &Exchange) -> Option<u64> {
 /// in place of the first `alias` bytes of uri. False, as nginx's 500, when
 /// uri is shorter than the aliased part.
 pub(crate) fn push_file(out: &mut Vec<u8>, root: &[u8], alias: u32, uri: &[u8]) -> bool {
-    let cut = alias as usize;
-    if cut > uri.len() {
+    let Some(rest) = alias_rest(alias, uri) else {
         return false;
-    }
+    };
     out.clear();
     out.extend_from_slice(root);
-    out.extend_from_slice(&uri[cut..]);
+    out.extend_from_slice(rest);
     true
 }
 

@@ -3551,3 +3551,65 @@ fn post_action() {
     assert!(r.starts_with("HTTP/1.1 404"), "{r}");
     assert_eq!(next(), "GET /again HTTP/1.1");
 }
+
+/// nginx alias in a regex location: the root, with the location's captures,
+/// names the file itself; try_files names are files under it as written.
+#[test]
+fn alias_regex_captures() {
+    use path_match::Kind::Regex;
+    let root = www();
+    let dir = root.to_str().unwrap();
+    let regex = |path: &str, alias: String, try_files: Option<ir::TryFiles>| {
+        let mut r = route(
+            Regex,
+            path,
+            action::Kind::Static(StaticAction {
+                root: alias,
+                index: vec!["index.html".into()],
+                alias_regex: true,
+                try_files,
+                ..Default::default()
+            }),
+        );
+        r.id = path.into();
+        r
+    };
+    let snap = snapshot(
+        vec![
+            regex("^/img/(.+)$", format!("{dir}/$1"), None),
+            regex("^/dir/(\\w+)/$", format!("{dir}/$1/"), None),
+            regex(
+                "^/t/(.*)$",
+                format!("{dir}/$1"),
+                Some(ir::TryFiles {
+                    files: vec!["/docs/index.html".into()],
+                    fallback: Some(ir::try_files::Fallback::Status(404)),
+                }),
+            ),
+            regex("^/fn/(.*)$", format!("{dir}/$1"), Some(ir::TryFiles {
+                files: vec!["$uri".into()],
+                fallback: Some(ir::try_files::Fallback::Status(418)),
+            })),
+        ],
+        vec![],
+    );
+    let (_, addr) = start(&snap);
+    let host = "Host: example.com\r\n";
+    let (h, b) = get(addr, &format!("GET /img/docs/index.html HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!((status(&h), &b[..]), (200, &b"docs"[..]), "{h}");
+    let (h, b) = get(addr, &format!("GET /img/a%20b.txt HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!((status(&h), &b[..]), (200, &b"space"[..]), "{h}");
+    // The index file is an internal redirect to /dir/docs/index.html,
+    // which the location no longer matches, as in nginx.
+    let (h, _) = get(addr, &format!("GET /dir/docs/ HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 404, "{h}");
+    let (h, _) = get(addr, &format!("GET /img/nope HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 404, "{h}");
+    // A try_files name is under the expanded root; the file found is then
+    // the URI under the plain root.
+    let (h, b) = get(addr, &format!("GET /t/ HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!((status(&h), &b[..]), (200, &b"docs"[..]), "{h}");
+    // $uri under the expanded root: a file named like the full path.
+    let (h, _) = get(addr, &format!("GET /fn/index.html HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 418, "{h}");
+}
