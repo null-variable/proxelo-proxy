@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use proxelo_http1::{Body, ChunkedDecoder, HeaderKind, Method, Version, parse_response, push_hex};
-use proxelo_snapshot::{Balancing, Proxy, ProxyEdits, Route, Sticky};
+use proxelo_snapshot::{Balancing, BodyInFile, Proxy, ProxyEdits, Route, Sticky};
 use tokio::io::AsyncRead;
 use tokio::time::timeout;
 
@@ -116,6 +116,13 @@ impl Conn {
             && let Some(keep) = self.spool_body().await
         {
             return Ok(keep);
+        }
+        // nginx client_body_in_file_only names a file for an empty body too.
+        if !client_body && self.x.http.body_in_file != BodyInFile::Off {
+            self.x.spool.clear();
+            self.x
+                .spool
+                .begin_named(self.x.http.body_in_file == BodyInFile::Clean);
         }
         self.x.unbuffered = p.unbuffered;
         self.x.ignore_abort = p.ignore_client_abort;
@@ -424,6 +431,11 @@ impl Conn {
     /// client_max_body_size, 500 when the temporary file fails.
     async fn spool_body(&mut self) -> Option<KeepAlive> {
         self.x.spool.clear();
+        match self.x.http.body_in_file {
+            BodyInFile::Off => {}
+            BodyInFile::On => self.x.spool.begin_named(false),
+            BodyInFile::Clean => self.x.spool.begin_named(true),
+        }
         if self.x.req.expect_continue && !matches!(self.body, BodyLeft::None) && self.buf.end == 0 {
             if self
                 .client

@@ -75,10 +75,22 @@ pub(crate) struct Spool {
     pub len: u64,
     /// Writing the file failed.
     pub failed: bool,
+    /// client_body_in_file_only: the whole body goes to a file with this
+    /// path, `$request_body_file`.
+    pub named: Option<std::path::PathBuf>,
+    /// The named file is removed when the request ends.
+    pub clean: bool,
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        self.remove_named();
+    }
 }
 
 impl Spool {
     pub fn clear(&mut self) {
+        self.remove_named();
         self.active = false;
         self.mem.clear();
         self.file = None;
@@ -86,7 +98,28 @@ impl Spool {
         self.failed = false;
     }
 
-    fn push(&mut self, data: &[u8]) {
+    /// Starts a spool whose body goes to a named file, created now, so an
+    /// empty body has one too (nginx client_body_in_file_only).
+    pub fn begin_named(&mut self, clean: bool) {
+        match named_file() {
+            Ok((f, p)) => {
+                self.file = Some(f);
+                self.named = Some(p);
+                self.clean = clean;
+            }
+            Err(_) => self.failed = true,
+        }
+    }
+
+    fn remove_named(&mut self) {
+        if let Some(p) = self.named.take()
+            && self.clean
+        {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    pub(crate) fn push(&mut self, data: &[u8]) {
         use std::io::Write as _;
         self.len += data.len() as u64;
         if self.file.is_none() && self.mem.len() + data.len() <= SPOOL_MEM {
@@ -129,6 +162,23 @@ fn spool_file() -> io::Result<std::fs::File> {
         .open(&path)?;
     std::fs::remove_file(&path)?;
     Ok(f)
+}
+
+/// A new temporary file that keeps its name, $request_body_file.
+fn named_file() -> io::Result<(std::fs::File, std::path::PathBuf)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let path = std::env::temp_dir().join(format!(
+        "proxelo-body-{}-{:016x}",
+        std::process::id(),
+        crate::upstream::rand()
+    ));
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    Ok((f, path))
 }
 
 /// Whether the client connection stays open for another request.
@@ -489,7 +539,18 @@ impl Conn {
             self.wasm_done();
         }
         self.finish(active, &done);
+        // client_body_in_file_only clean: the file goes with the request.
+        self.x.spool.clear();
         keep
+    }
+
+    /// Whether a client_body_early_read predicate of `site` holds: one
+    /// expands to neither empty nor "0".
+    fn early_read(&mut self, site: &proxelo_snapshot::Site) -> bool {
+        site.early_read.iter().any(|t| {
+            crate::vars::expand(&mut self.x, t);
+            !self.x.tmpl.is_empty() && self.x.tmpl != b"0"
+        })
     }
 
     /// Logs the request and counts it.
@@ -584,6 +645,25 @@ impl Conn {
         }
         if let Some(ri) = &site.real_ip {
             crate::access::real_ip(&mut self.x, ri);
+        }
+        // nginx client_body_early_read: the body is read before the server's
+        // rewrites, against the server's client_max_body_size.
+        if !matches!(self.body, BodyLeft::None) && self.early_read(site) {
+            if let Body::Length(n) = self.x.req.body
+                && n > self.x.http.max_body
+            {
+                self.x.req.keep_alive = false;
+                return self.page(413).await;
+            }
+            match self.peek_body(self.x.http.max_body).await {
+                // $request_body: nginx keeps a body past its buffer in a
+                // file, and the variable is then empty.
+                Ok(b) => {
+                    self.x.early_body =
+                        Some(b.filter(|b| b.len() <= SPOOL_MEM).unwrap_or_default());
+                }
+                Err(status) => return self.page(status).await,
+            }
         }
         let mut phases = Phases::new(site, false);
         // client_max_body_size is checked once, against the first location

@@ -132,6 +132,20 @@ pub struct Http {
     pub symlinks: Option<Symlinks>,
     /// secure_link; `None`: `$secure_link` is empty.
     pub secure_link: Option<Arc<SecureLink>>,
+    /// client_body_in_file_only.
+    pub body_in_file: BodyInFile,
+}
+
+/// nginx client_body_in_file_only: proxied request bodies go to a named
+/// file, `$request_body_file`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BodyInFile {
+    #[default]
+    Off,
+    /// The file stays after the request.
+    On,
+    /// The file is removed when the request ends.
+    Clean,
 }
 
 /// nginx secure_link: `secret` (secure_link_secret) or `link` and `md5`.
@@ -501,6 +515,7 @@ impl Default for Http {
             referers: None,
             symlinks: None,
             secure_link: None,
+            body_in_file: BodyInFile::Off,
         }
     }
 }
@@ -643,6 +658,11 @@ impl Http {
                     }))
                 }
                 _ => None,
+            },
+            body_in_file: match h.body_in_file() {
+                ir::BodyInFile::Unspecified => BodyInFile::Off,
+                ir::BodyInFile::On => BodyInFile::On,
+                ir::BodyInFile::Clean => BodyInFile::Clean,
             },
         }))
     }

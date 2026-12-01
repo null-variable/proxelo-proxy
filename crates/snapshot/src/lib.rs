@@ -32,8 +32,8 @@ pub use filters::{
     Addition, Charset, Filters, Mirror, Recode, Ssi, SubFilter, Types, Userid, UseridMode,
 };
 pub use http::{
-    Expires, ExpiresTime, Http, IfModifiedSince, KeepaliveDisable, LingeringClose, Referers,
-    RequestHead, SecureLink, ServerTokens, Symlinks,
+    BodyInFile, Expires, ExpiresTime, Http, IfModifiedSince, KeepaliveDisable, LingeringClose,
+    Referers, RequestHead, SecureLink, ServerTokens, Symlinks,
 };
 pub use lookup::{GeoTable, Lookup, MapTable, SplitTable, Table, murmur2};
 pub use runtime::{

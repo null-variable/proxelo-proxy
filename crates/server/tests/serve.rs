@@ -3157,3 +3157,134 @@ fn upstream_store() {
     assert_eq!(left, 0);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn body_in_file_and_early_read() {
+    use path_match::Kind::Prefix;
+    let (up, seen) = scripted(|_, s| {
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    });
+    let in_file = |path: &str, mode: ir::BodyInFile| {
+        let mut r = route(Prefix, path, proxy(0));
+        r.request_headers = Some(ir::HeaderOps {
+            set: vec![ir::HeaderValue {
+                name: "X-File".into(),
+                value: "[$request_body_file]".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        r.http = Some(ir::Http {
+            max_body: 1 << 20,
+            body_in_file: mode.into(),
+            ..Default::default()
+        });
+        r
+    };
+    let ret = route(
+        Prefix,
+        "/ret/",
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: "[$request_body]".into(),
+        }),
+    );
+    let mut snap = snapshot(
+        vec![
+            in_file("/keep/", ir::BodyInFile::On),
+            in_file("/clean/", ir::BodyInFile::Clean),
+            in_file("/plain/", ir::BodyInFile::Unspecified),
+            ret,
+        ],
+        vec![upstream(&[up], 0)],
+    );
+    snap.sites[0].body_early_read = vec!["$http_x_early".into()];
+    snap.sites[0].http = Some(ir::Http {
+        max_body: 100,
+        ..Default::default()
+    });
+    let (_, addr) = start(&snap);
+    let post = |path: &str, extra: &str, body: &str| {
+        let mut s = client(addr);
+        write!(
+            s,
+            "POST {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let file_seen = || -> String {
+        let req = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        let line = req
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("X-File: ")
+                    .or_else(|| l.strip_prefix("x-file: "))
+            })
+            .unwrap_or("")
+            .to_owned();
+        line.trim_matches(['[', ']']).to_owned()
+    };
+
+    // client_body_in_file_only on: the file stays, holding the body.
+    assert!(post("/keep/a", "", "hello").starts_with("HTTP/1.1 200"));
+    let kept = file_seen();
+    assert!(!kept.is_empty());
+    assert_eq!(std::fs::read(&kept).unwrap(), b"hello");
+    std::fs::remove_file(&kept).unwrap();
+    // An empty body has a file too.
+    assert!(post("/keep/e", "", "").starts_with("HTTP/1.1 200"));
+    let empty = file_seen();
+    assert_eq!(std::fs::read(&empty).unwrap(), b"");
+    std::fs::remove_file(&empty).unwrap();
+    // clean: removed when the request ends.
+    assert!(post("/clean/a", "", "hello").starts_with("HTTP/1.1 200"));
+    let cleaned = file_seen();
+    assert!(!cleaned.is_empty());
+    let mut gone = false;
+    for _ in 0..50 {
+        if !std::path::Path::new(&cleaned).exists() {
+            gone = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(gone, "{cleaned} left");
+    // Also while the connection stays open for another request.
+    let mut ka = client(addr);
+    ka.write_all(b"POST /clean/k HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello")
+        .unwrap();
+    let (head, _) = read_response(&mut ka);
+    assert_eq!(status(&head), 200);
+    let open_file = file_seen();
+    let mut gone = false;
+    for _ in 0..50 {
+        if !std::path::Path::new(&open_file).exists() {
+            gone = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(gone, "{open_file} left on a kept-alive connection");
+    drop(ka);
+    // Off: no file.
+    assert!(post("/plain/a", "", "hello").starts_with("HTTP/1.1 200"));
+    assert_eq!(file_seen(), "");
+
+    // client_body_early_read: $request_body is set before the route
+    // reads anything; without the predicate a return never reads it.
+    let early = post("/ret/", "X-Early: 1\r\n", "early body");
+    assert!(early.ends_with("\r\n\r\n[early body]"), "{early}");
+    let late = post("/ret/", "X-Early: 0\r\n", "early body");
+    assert!(late.ends_with("\r\n\r\n[]"), "{late}");
+    // The site's max_body_size applies before any route.
+    let big = "x".repeat(200);
+    assert!(post("/keep/b", "X-Early: yes\r\n", &big).starts_with("HTTP/1.1 413"));
+    // Without the early read the route's limit applies.
+    assert!(post("/keep/b", "", &big).starts_with("HTTP/1.1 200"));
+    let big_file = file_seen();
+    let _ = std::fs::remove_file(big_file);
+}

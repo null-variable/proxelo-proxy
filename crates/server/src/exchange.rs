@@ -145,6 +145,8 @@ pub(crate) struct Exchange {
     /// The request body read in full before going upstream (nginx
     /// proxy_request_buffering on).
     pub spool: crate::conn::Spool,
+    /// The body client_body_early_read read, for `$request_body`.
+    pub early_body: Option<Vec<u8>>,
     pub script_name: Vec<u8>,
     pub path_info: Vec<u8>,
     /// The request body was read in full with this length.
@@ -278,6 +280,7 @@ impl Exchange {
             client_gone: false,
             force_ranges: false,
             spool: crate::conn::Spool::default(),
+            early_body: None,
             script_name: Vec::new(),
             path_info: Vec::new(),
             body_len: None,
@@ -385,6 +388,7 @@ impl Exchange {
         self.client_gone = false;
         self.force_ranges = false;
         self.spool.clear();
+        self.early_body = None;
         self.script_name.clear();
         self.path_info.clear();
         self.body_len = None;

@@ -275,6 +275,19 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
             out.extend_from_slice(line.strip_suffix(b"\r").unwrap_or(line));
         }
         Var::RequestLength => push_u64(out, x.req.head_len as u64),
+        // nginx has it only while the body is in memory.
+        Var::RequestBody => {
+            if let Some(b) = &x.early_body {
+                out.extend_from_slice(b);
+            } else if x.spool.active && x.spool.file.is_none() {
+                out.extend_from_slice(&x.spool.mem);
+            }
+        }
+        Var::RequestBodyFile => {
+            if let Some(p) = &x.spool.named {
+                out.extend_from_slice(p.as_os_str().as_encoded_bytes());
+            }
+        }
         Var::RequestId => {
             let id = *x.request_id();
             out.extend_from_slice(&id);

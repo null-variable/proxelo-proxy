@@ -328,6 +328,25 @@ impl Conn {
         if matches!(self.x.req.body, proxelo_http1::Body::Chunked) {
             self.x.body_len = Some(body.len() as u64);
         }
+        // nginx client_body_in_file_only: the body is also in a named file,
+        // $request_body_file; the request is built from memory.
+        let in_file = self.x.http.body_in_file;
+        if r.is_ok() && in_file != proxelo_snapshot::BodyInFile::Off {
+            self.x.spool.clear();
+            self.x
+                .spool
+                .begin_named(in_file == proxelo_snapshot::BodyInFile::Clean);
+            self.x.spool.push(&body);
+            if let Some(f) = &mut self.x.spool.file
+                && std::io::Write::flush(f).is_err()
+            {
+                self.x.spool.failed = true;
+            }
+            if self.x.spool.failed {
+                self.gw_body = body;
+                return Some(self.page(500).await);
+            }
+        }
         self.gw_body = body;
         match r {
             Ok(()) => None,

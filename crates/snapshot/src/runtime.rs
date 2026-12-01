@@ -473,6 +473,9 @@ pub struct Site {
     pub server_name: Box<[u8]>,
     /// ssl_reject_handshake: TLS handshakes for this site fail.
     pub reject_handshake: bool,
+    /// client_body_early_read: the body is read before the site's
+    /// rewrites when any expands to neither empty nor "0".
+    pub early_read: Box<[Template]>,
 }
 
 #[derive(Debug)]
@@ -1386,6 +1389,12 @@ impl Runtime {
                 let r = b.route(route, &format!("named_routes[{n}]"))?;
                 b.routes.push(r);
             }
+            let early_read = site
+                .body_early_read
+                .iter()
+                .enumerate()
+                .map(|(i, t)| b.template(t, &format!("body_early_read[{i}]")))
+                .collect::<Result<_, _>>()?;
             sites.push(Site {
                 id: site.id.as_str().into(),
                 top,
@@ -1422,6 +1431,7 @@ impl Runtime {
                     .unwrap_or_default(),
                 routes: b.routes.into(),
                 reject_handshake: site.reject_handshake,
+                early_read,
             });
         }
 

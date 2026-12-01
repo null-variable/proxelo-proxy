@@ -33,6 +33,11 @@ pub enum Var {
     /// `$request`: the request line.
     Request,
     RequestLength,
+    /// The request body read in full, when it is kept in memory.
+    RequestBody,
+    /// The path of the named file the request body was written to
+    /// (client_body_in_file_only).
+    RequestBodyFile,
     RequestId,
     /// `$request_time`: seconds with milliseconds since the request began.
     RequestTime,
@@ -274,6 +279,8 @@ fn var(name: &str) -> Option<Part> {
         "ssl_server_name" => Var::SslServerName,
         "request" => Var::Request,
         "request_length" => Var::RequestLength,
+        "request_body" => Var::RequestBody,
+        "request_body_file" => Var::RequestBodyFile,
         "request_id" => Var::RequestId,
         "request_time" => Var::RequestTime,
         "msec" => Var::Msec,

@@ -340,3 +340,61 @@ fn fastcgi_settings() {
     seen.recv().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn body_in_file() {
+    let (up, seen) = fcgi();
+    let mut g = gateway(ProxyAction::default());
+    g.params.push(GatewayParam {
+        name: "BODY_FILE".into(),
+        value: "$request_body_file".into(),
+        ..Default::default()
+    });
+    let mut keep = route("/keep/", g.clone(), None);
+    keep.http = Some(ir::Http {
+        body_in_file: ir::BodyInFile::On.into(),
+        ..Default::default()
+    });
+    let mut clean = route("/clean/", g, None);
+    clean.http = Some(ir::Http {
+        body_in_file: ir::BodyInFile::Clean.into(),
+        ..Default::default()
+    });
+    let snap = snapshot(up, "/nonexistent", vec![keep, clean]);
+    let (addr, _server) = start(&snap);
+    let post = |path: &str| {
+        send(
+            addr,
+            format!("POST {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello")
+                .as_bytes(),
+            None,
+        )
+    };
+
+    let (head, _) = post("/keep/a");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let s = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(s.stdin, b"hello");
+    let file = s.param("BODY_FILE").unwrap().to_owned();
+    assert_eq!(std::fs::read(&file).unwrap(), b"hello");
+    std::fs::remove_file(&file).unwrap();
+
+    let (head, _) = post("/clean/a");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let file = seen
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .param("BODY_FILE")
+        .unwrap()
+        .to_owned();
+    assert!(!file.is_empty());
+    let mut gone = false;
+    for _ in 0..50 {
+        if !std::path::Path::new(&file).exists() {
+            gone = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(gone, "{file} left");
+}
