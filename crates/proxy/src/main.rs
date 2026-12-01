@@ -115,6 +115,8 @@ fn fail(e: &str) -> ExitCode {
 }
 
 fn exit(r: Result<(), String>) -> ExitCode {
+    // Buffered access log lines are written on the way out, as nginx does.
+    proxelo_server::flush_logs(std::time::Duration::from_secs(5));
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(&e),

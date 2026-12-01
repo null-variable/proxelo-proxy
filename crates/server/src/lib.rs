@@ -71,7 +71,7 @@ pub use handoff::{
 };
 pub use health::{Answer, ResolveName, resolve, resolve_all, resolve_names, resolved_map};
 pub use listeners::{BindError, Listeners};
-pub use log::reopen as reopen_logs;
+pub use log::{flush as flush_logs, reopen as reopen_logs};
 pub use sim::simulate;
 pub use tap::{set_filter as set_tap_filter, take as take_tap_events};
 pub use tls::set_tls_challenges;

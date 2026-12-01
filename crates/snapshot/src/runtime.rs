@@ -90,6 +90,14 @@ pub struct AccessLog {
     /// A request this expands to "" or "0" for is not logged (access_log
     /// if=).
     pub condition: Option<Template>,
+    /// Lines collect in a buffer of this many bytes per file (access_log
+    /// buffer=); zero: written one by one.
+    pub buffer: usize,
+    /// How long a buffered line waits at most (access_log flush=).
+    pub flush: Option<Duration>,
+    /// Each write is one gzip member at this level (access_log gzip); zero:
+    /// plain.
+    pub gzip: u32,
 }
 
 /// TLS settings of a listener.
@@ -1655,9 +1663,41 @@ impl Runtime {
                             }
                         })?)
                     },
+                    // gzip without buffer= has nginx's 64k buffer.
+                    buffer: match (l.buffer_size, l.gzip_level) {
+                        (0, 0) => 0,
+                        (0, _) => 64 * 1024,
+                        (n, _) => n as usize,
+                    },
+                    flush: (l.flush_ms > 0).then(|| Duration::from_millis(l.flush_ms.into())),
+                    gzip: l.gzip_level,
                 })
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<AccessLog>, _>>()?;
+        // nginx: logs to one file share its buffer, so they must agree.
+        for (i, l) in access_logs.iter().enumerate() {
+            if l.flush.is_some() && l.buffer == 0 {
+                return Err(BuildError::Field {
+                    field: format!("access_logs[{i}].flush_ms"),
+                    error: "needs buffer_size".into(),
+                });
+            }
+            if l.gzip > 9 {
+                return Err(BuildError::Field {
+                    field: format!("access_logs[{i}].gzip_level"),
+                    error: "must be 1 to 9".into(),
+                });
+            }
+            if access_logs[..i].iter().any(|o| {
+                o.path == l.path && (o.buffer, o.flush, o.gzip) != (l.buffer, l.flush, l.gzip)
+            }) {
+                return Err(BuildError::Field {
+                    field: format!("access_logs[{i}]"),
+                    error: format!("{} is already used with other buffer, flush or gzip", l.path),
+                });
+            }
+        }
+        let access_logs: Box<[AccessLog]> = access_logs.into();
         let rate_zones = snap
             .rate_zones
             .iter()
@@ -2958,5 +2998,53 @@ mod tests {
                 ..
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod access_log_tests {
+    use super::*;
+
+    fn build(logs: Vec<ir::AccessLog>) -> Result<Runtime, BuildError> {
+        Runtime::build(&ir::Snapshot {
+            revision: 1,
+            access_logs: logs,
+            ..Default::default()
+        })
+    }
+
+    fn log(buffer: u32, flush: u32, gzip: u32) -> ir::AccessLog {
+        ir::AccessLog {
+            path: "/var/log/a.log".into(),
+            format: "$status".into(),
+            buffer_size: buffer,
+            flush_ms: flush,
+            gzip_level: gzip,
+            ..Default::default()
+        }
+    }
+
+    fn field(r: Result<Runtime, BuildError>) -> String {
+        match r {
+            Err(BuildError::Field { field, .. }) => field,
+            r => panic!("{:?}", r.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn buffer_flush_gzip() {
+        let rt = build(vec![log(0, 0, 1), log(0, 0, 1)]).unwrap();
+        // gzip alone has nginx's 64k buffer.
+        assert_eq!((rt.access_logs[0].buffer, rt.access_logs[0].gzip), (64 * 1024, 1));
+        let rt = build(vec![log(4096, 2000, 0)]).unwrap();
+        assert_eq!(rt.access_logs[0].flush, Some(Duration::from_secs(2)));
+        assert_eq!(rt.access_logs[0].buffer, 4096);
+        assert_eq!(field(build(vec![log(0, 1000, 0)])), "access_logs[0].flush_ms");
+        assert_eq!(field(build(vec![log(0, 0, 10)])), "access_logs[0].gzip_level");
+        // Two logs to one file share its buffer, as in nginx.
+        assert_eq!(field(build(vec![log(4096, 0, 0), log(0, 0, 0)])), "access_logs[1]");
+        let mut other = log(0, 0, 0);
+        other.path = "/var/log/b.log".into();
+        build(vec![log(4096, 0, 0), other]).unwrap();
     }
 }

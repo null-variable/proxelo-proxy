@@ -3613,3 +3613,75 @@ fn alias_regex_captures() {
     let (h, _) = get(addr, &format!("GET /fn/index.html HTTP/1.1\r\n{host}\r\n"));
     assert_eq!(status(&h), 418, "{h}");
 }
+
+/// access_log buffer= with flush= holds lines until the flush time; gzip
+/// writes gzip members that read back as the lines.
+#[test]
+fn access_log_buffer_flush_gzip() {
+    use std::io::Read;
+    let dir = std::env::temp_dir().join(format!("pxlogbuf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    let with_log = |p: &str, log: u32| Route {
+        access_log: Some(log),
+        ..route(
+            path_match::Kind::Prefix,
+            p,
+            action::Kind::Return(ir::ReturnAction {
+                status: 200,
+                text: "ok".into(),
+            }),
+        )
+    };
+    let mut snap = snapshot(vec![with_log("/buf/", 0), with_log("/gz/", 1)], vec![]);
+    snap.access_logs = vec![
+        ir::AccessLog {
+            path: path("buf.log"),
+            format: "$uri".into(),
+            buffer_size: 4096,
+            flush_ms: 600,
+            ..Default::default()
+        },
+        ir::AccessLog {
+            path: path("gz.log.gz"),
+            format: "$uri".into(),
+            buffer_size: 4096,
+            flush_ms: 100,
+            gzip_level: 9,
+            ..Default::default()
+        },
+    ];
+    let (_server, addr) = start(&snap);
+    let started = std::time::Instant::now();
+    for t in ["/buf/a", "/buf/b", "/gz/a", "/gz/b"] {
+        let (head, _) = get(
+            addr,
+            &format!("GET {t} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
+        );
+        assert_eq!(status(&head), 200, "{t}: {head}");
+    }
+    thread::sleep(Duration::from_millis(300));
+    // Well inside the flush time nothing was written.
+    if started.elapsed() < Duration::from_millis(500) {
+        assert_eq!(std::fs::read(dir.join("buf.log")).unwrap_or_default(), b"");
+    }
+    let mut buf = String::new();
+    for _ in 0..100 {
+        buf = std::fs::read_to_string(dir.join("buf.log")).unwrap_or_default();
+        if !buf.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(buf, "/buf/a\n/buf/b\n");
+    assert!(started.elapsed() >= Duration::from_millis(600));
+    let raw = std::fs::read(dir.join("gz.log.gz")).unwrap();
+    assert_eq!(&raw[..2], &[0x1f, 0x8b]);
+    let mut out = String::new();
+    flate2::read::MultiGzDecoder::new(&raw[..])
+        .read_to_string(&mut out)
+        .unwrap();
+    assert_eq!(out, "/gz/a\n/gz/b\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
