@@ -864,7 +864,7 @@ fn create(x: &mut Exchange, u: &Userid) {
             },
         };
         let seq = SEQ_V2
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
                 let n = s.wrapping_add(0x100);
                 Some(if n < 0x0303_0302 { 0x0303_0302 } else { n })
             })
