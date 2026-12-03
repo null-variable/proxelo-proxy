@@ -3684,7 +3684,13 @@ fn access_log_buffer_flush_gzip() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(buf, "/buf/a\n/buf/b\n");
+    // Workers log in the order requests finish, not the order sent.
+    let sorted = |s: &str| {
+        let mut l: Vec<&str> = s.lines().collect();
+        l.sort_unstable();
+        l.join("\n")
+    };
+    assert_eq!(sorted(&buf), "/buf/a\n/buf/b");
     assert!(started.elapsed() >= Duration::from_millis(600));
     let raw = std::fs::read(dir.join("gz.log.gz")).unwrap();
     assert_eq!(&raw[..2], &[0x1f, 0x8b]);
@@ -3692,6 +3698,7 @@ fn access_log_buffer_flush_gzip() {
     flate2::read::MultiGzDecoder::new(&raw[..])
         .read_to_string(&mut out)
         .unwrap();
-    assert_eq!(out, "/gz/a\n/gz/b\n");
+    assert!(out.ends_with('\n'), "{out:?}");
+    assert_eq!(sorted(&out), "/gz/a\n/gz/b");
     let _ = std::fs::remove_dir_all(&dir);
 }
