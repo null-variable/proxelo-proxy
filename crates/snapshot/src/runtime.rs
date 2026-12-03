@@ -59,13 +59,20 @@ pub struct Certificate {
 }
 
 impl Certificate {
-    /// Parses PEM and checks that the key belongs to the leaf.
-    pub fn parse(id: &str, chain_pem: &[u8], key_pem: &[u8]) -> Result<Self, String> {
+    /// Parses PEM and checks that the key belongs to the leaf. An encrypted
+    /// key is opened with the first of `passwords` that works, as nginx
+    /// ssl_password_file.
+    pub fn parse(
+        id: &str,
+        chain_pem: &[u8],
+        key_pem: &[u8],
+        passwords: &[String],
+    ) -> Result<Self, String> {
         let chain = X509::stack_from_pem(chain_pem).map_err(|e| format!("chain: {e}"))?;
         if chain.is_empty() {
             return Err("chain: no certificate".into());
         }
-        let key = PKey::private_key_from_pem(key_pem).map_err(|e| format!("key: {e}"))?;
+        let key = private_key(key_pem, passwords)?;
         let public = chain[0].public_key().map_err(|e| format!("chain: {e}"))?;
         if !public.public_eq(&key) {
             return Err("key does not match the certificate".into());
@@ -77,6 +84,33 @@ impl Certificate {
             ocsp: Box::default(),
         })
     }
+}
+
+/// The key in `pem`, decrypted with the first of `passwords` that opens it.
+fn private_key(pem: &[u8], passwords: &[String]) -> Result<PKey<Private>, String> {
+    if passwords.is_empty() {
+        return PKey::private_key_from_pem(pem).map_err(|e| format!("key: {e}"));
+    }
+    let mut last = None;
+    for p in passwords {
+        match PKey::private_key_from_pem_passphrase(pem, p.as_bytes()) {
+            Ok(k) => return Ok(k),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(format!(
+        "key: no password opens it: {}",
+        last.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+/// One OpenSSL SSL_CONF_cmd (nginx ssl_conf_command).
+pub type ConfCommand = (Box<str>, Box<str>);
+
+fn conf_commands(list: &[ir::ConfCommand]) -> Box<[ConfCommand]> {
+    list.iter()
+        .map(|c| (c.name.as_str().into(), c.value.as_str().into()))
+        .collect()
 }
 
 #[derive(Debug)]
@@ -123,6 +157,8 @@ pub struct ListenerTls {
     pub session_timeout: Duration,
     /// 48 or 80 bytes each; the first encrypts. Empty: OpenSSL's key.
     pub ticket_keys: Box<[Box<[u8]>]>,
+    /// Applied last, in order (ssl_conf_command).
+    pub conf_commands: Box<[ConfCommand]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +200,11 @@ pub struct UpstreamTls {
     pub crl: Box<str>,
     /// Resume each target's last session (proxy_ssl_session_reuse).
     pub session_reuse: bool,
+    /// ALPN wire format, length-prefixed names (stream proxy_ssl_alpn);
+    /// empty: none.
+    pub alpn: Box<[u8]>,
+    /// Applied last, in order (proxy_ssl_conf_command).
+    pub conf_commands: Box<[ConfCommand]>,
 }
 
 fn tls_version(v: listener_tls::Version, default: u16) -> u16 {
@@ -176,8 +217,14 @@ fn tls_version(v: listener_tls::Version, default: u16) -> u16 {
     }
 }
 
-fn upstream_tls(t: &ir::UpstreamTls) -> UpstreamTls {
-    UpstreamTls {
+fn upstream_tls(t: &ir::UpstreamTls, at: &str) -> Result<UpstreamTls, BuildError> {
+    if let Some(p) = t.alpn.iter().find(|p| p.is_empty() || p.len() > 255) {
+        return Err(BuildError::Field {
+            field: format!("{at}.alpn"),
+            error: format!("{p:?} must have 1 to 255 bytes"),
+        });
+    }
+    Ok(UpstreamTls {
         server_name: t.server_name.as_str().into(),
         sni: t.sni,
         verify: t.verify,
@@ -194,7 +241,13 @@ fn upstream_tls(t: &ir::UpstreamTls) -> UpstreamTls {
         ciphersuites: t.ciphersuites.as_str().into(),
         crl: t.crl.as_str().into(),
         session_reuse: !t.no_session_reuse,
-    }
+        alpn: t
+            .alpn
+            .iter()
+            .flat_map(|p| std::iter::once(p.len() as u8).chain(p.bytes()))
+            .collect(),
+        conf_commands: conf_commands(&t.conf_commands),
+    })
 }
 
 fn trailers(list: Box<[HeaderValue]>) -> Option<Arc<[HeaderValue]>> {
@@ -1272,6 +1325,7 @@ fn listener_tls(t: &ir::ListenerTls) -> Result<ListenerTls, String> {
             u64::from(t.session_timeout_s)
         }),
         ticket_keys: ticket_keys(&t.session_ticket_keys)?,
+        conf_commands: conf_commands(&t.conf_commands),
     })
 }
 
@@ -1598,6 +1652,11 @@ impl Runtime {
                 .as_ref()
                 .map(|s| sticky(s, &format!("{at}.sticky"), &names))
                 .transpose()?;
+            let tls = up
+                .tls
+                .as_ref()
+                .map(|t| upstream_tls(t, &format!("{at}.tls")))
+                .transpose()?;
             upstreams.push(Upstream {
                 id: up.id.as_str().into(),
                 targets: targets.into(),
@@ -1642,7 +1701,7 @@ impl Runtime {
                     up.keepalive_requests
                 },
                 host: up.host.as_str().into(),
-                tls: up.tls.as_ref().map(upstream_tls),
+                tls,
                 max_fails: up.max_fails,
                 fail_timeout: ms(up.fail_timeout_ms, Duration::from_secs(10)),
             });
@@ -1653,12 +1712,16 @@ impl Runtime {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let mut cert =
-                    Certificate::parse(&c.id, c.chain_pem.as_bytes(), c.key_pem.as_bytes())
-                        .map_err(|error| BuildError::Field {
-                            field: format!("certificates[{i}]"),
-                            error,
-                        })?;
+                let mut cert = Certificate::parse(
+                    &c.id,
+                    c.chain_pem.as_bytes(),
+                    c.key_pem.as_bytes(),
+                    &c.key_passwords,
+                )
+                .map_err(|error| BuildError::Field {
+                    field: format!("certificates[{i}]"),
+                    error,
+                })?;
                 if !c.ocsp_response.is_empty() {
                     openssl::ocsp::OcspResponse::from_der(&c.ocsp_response).map_err(|e| {
                         BuildError::Field {

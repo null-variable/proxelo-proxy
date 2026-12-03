@@ -43,7 +43,7 @@ pub fn set_tls_challenges(list: &[(String, String, String)]) -> Vec<String> {
     let mut map = HashMap::new();
     let mut errors = Vec::new();
     for (name, chain, key) in list {
-        match Certificate::parse(name, chain.as_bytes(), key.as_bytes()) {
+        match Certificate::parse(name, chain.as_bytes(), key.as_bytes(), &[]) {
             Ok(c) => {
                 map.insert(
                     name.to_ascii_lowercase().into(),
@@ -130,7 +130,19 @@ fn add_crls(store: &mut X509StoreBuilderRef, pem: &str) -> Result<(), ErrorStack
     store.set_flags(X509VerifyFlags::CRL_CHECK | X509VerifyFlags::CRL_CHECK_ALL)
 }
 
+/// The context of a TLS listener: its settings, then its OpenSSL
+/// configuration commands, applied last as nginx ssl_conf_command.
 fn context(
+    t: &ListenerTls,
+    http2: bool,
+    cert: Option<&Certificate>,
+) -> Result<SslContextBuilder, String> {
+    let mut b = settings(t, http2, cert).map_err(|e| e.to_string())?;
+    proxelo_ossl::conf_commands(&mut b, &t.conf_commands)?;
+    Ok(b)
+}
+
+fn settings(
     t: &ListenerTls,
     http2: bool,
     cert: Option<&Certificate>,
@@ -252,7 +264,7 @@ pub(crate) fn build(rt: &Arc<Runtime>) -> Result<Box<[Option<Acceptor>]>, String
             let Some(t) = &l.tls else {
                 return Ok(None);
             };
-            let err = |e: ErrorStack| format!("listeners[{li}].tls: {e}");
+            let err = |e: String| format!("listeners[{li}].tls: {e}");
             // A context per certificate any site of this listener offers.
             let mut by_cert: HashMap<u32, SslContext> = HashMap::new();
             for site in rt
@@ -278,7 +290,8 @@ pub(crate) fn build(rt: &Arc<Runtime>) -> Result<Box<[Option<Acceptor>]>, String
                     .keys()
                     .any(|&c| !rt.certificates[c as usize].ocsp.is_empty());
             if stapled && !default.is_some_and(|c| !c.ocsp.is_empty()) {
-                base.set_status_callback(|_| Ok(false)).map_err(err)?;
+                base.set_status_callback(|_| Ok(false))
+                    .map_err(|e| err(e.to_string()))?;
             }
             let rt = Arc::clone(rt);
             let has_default = default.is_some();
@@ -344,7 +357,7 @@ pub(crate) fn check(rt: &Runtime) -> Result<(), String> {
         let Some(t) = &l.tls else {
             continue;
         };
-        let err = |e: ErrorStack| format!("listeners[{li}].tls: {e}");
+        let err = |e: String| format!("listeners[{li}].tls: {e}");
         context(
             t,
             l.http2,
@@ -468,11 +481,21 @@ pub(crate) static SESSION_SLOT: LazyLock<openssl::ex_data::Index<openssl::ssl::S
     LazyLock::new(|| openssl::ssl::Ssl::new_ex_index().expect("SSL ex_data index"));
 
 /// The connector of an upstream with TLS: its settings, trust store and
-/// client certificate.
+/// client certificate, then its OpenSSL configuration commands, applied
+/// last as nginx proxy_ssl_conf_command.
 pub(crate) fn connector(
     t: &UpstreamTls,
     cert: Option<&Certificate>,
-) -> Result<SslConnector, ErrorStack> {
+) -> Result<SslConnector, String> {
+    let mut b = connector_settings(t, cert).map_err(|e| e.to_string())?;
+    proxelo_ossl::conf_commands(&mut b, &t.conf_commands)?;
+    Ok(b.build())
+}
+
+fn connector_settings(
+    t: &UpstreamTls,
+    cert: Option<&Certificate>,
+) -> Result<openssl::ssl::SslConnectorBuilder, ErrorStack> {
     let mut b = SslConnector::builder(SslMethod::tls_client())?;
     b.set_min_proto_version(Some(version(t.min_version)))?;
     b.set_max_proto_version(Some(version(t.max_version)))?;
@@ -511,7 +534,11 @@ pub(crate) fn connector(
         }
         b.set_private_key(&c.key)?;
     }
-    Ok(b.build())
+    if !t.alpn.is_empty() {
+        // stream proxy_ssl_alpn; gRPC sets h2 on each connection instead.
+        b.set_alpn_protos(&t.alpn)?;
+    }
+    Ok(b)
 }
 
 #[cfg(test)]

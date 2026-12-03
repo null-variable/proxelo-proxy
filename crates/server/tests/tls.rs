@@ -78,6 +78,7 @@ fn stapled() -> Certificate {
         chain_pem: STAPLED_CERT.into(),
         key_pem: STAPLED_KEY.into(),
         ocsp_response: OCSP.to_vec(),
+        ..Default::default()
     }
 }
 
@@ -589,4 +590,234 @@ fn trusted_client_ca_is_not_named() {
     assert!(!names.contains(&ca_subject(CLIENT_CA)));
     let none = as_client(None);
     assert!(none.starts_with("HTTP/1.1 400"), "{none}");
+}
+
+/// ssl_password_file: an encrypted key opens with the first password that
+/// fits; none fitting fails the snapshot.
+#[test]
+fn encrypted_key_passwords() {
+    let enc = include_str!("data/example.com.enc.key");
+    let snap = |passwords: &[&str]| ir::Snapshot {
+        revision: 1,
+        certificates: vec![Certificate {
+            id: "enc".into(),
+            chain_pem: CERT.into(),
+            key_pem: enc.into(),
+            key_passwords: passwords.iter().map(|p| (*p).into()).collect(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let err = Runtime::build(&snap(&[])).unwrap_err().to_string();
+    assert!(err.contains("certificates[0]"), "{err}");
+    let err = Runtime::build(&snap(&["wrong"])).unwrap_err().to_string();
+    assert!(err.contains("no password opens it"), "{err}");
+    Runtime::build(&snap(&["wrong", "secret"])).unwrap();
+
+    // The decrypted key serves.
+    let mut s = snap(&["wrong", "secret"]);
+    let addr = free_addr();
+    s.listeners = vec![Listener {
+        address: addr.to_string(),
+        tls: Some(ListenerTls {
+            default_certificate: Some(0),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }];
+    s.sites = vec![Site {
+        listeners: vec![0],
+        hostnames: hosts(&["example.com"]),
+        certificates: vec![0],
+        routes: vec![ret("encrypted")],
+        ..Default::default()
+    }];
+    start(&s);
+    let c = connector().build();
+    assert_eq!(
+        get(addr, ssl_for(&c, Some("example.com")), "example.com").unwrap(),
+        "encrypted"
+    );
+}
+
+/// ssl_conf_command: commands run after the other settings, so they win;
+/// one OpenSSL refuses fails the snapshot.
+#[test]
+fn listener_conf_commands() {
+    let conf = |name: &str, value: &str| ir::ConfCommand {
+        name: name.into(),
+        value: value.into(),
+    };
+    // MaxProtocol overrides max_version 1.3.
+    let addr = tls_listener(
+        ListenerTls {
+            default_certificate: Some(0),
+            max_version: listener_tls::Version::Tls13 as i32,
+            conf_commands: vec![conf("MaxProtocol", "TLSv1.2")],
+            ..Default::default()
+        },
+        vec![],
+    );
+    let c = connector().build();
+    let tcp = TcpStream::connect(addr).unwrap();
+    let s = ssl_for(&c, Some("example.com")).connect(tcp).unwrap();
+    assert_eq!(s.ssl().version_str(), "TLSv1.2");
+
+    let bad = ir::Snapshot {
+        revision: 1,
+        listeners: vec![Listener {
+            address: free_addr().to_string(),
+            tls: Some(ListenerTls {
+                default_certificate: Some(0),
+                conf_commands: vec![conf("NoSuchCommand", "x")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        certificates: vec![certificate()],
+        ..Default::default()
+    };
+    let rt = Runtime::build(&bad).unwrap();
+    let server = Server::new(Runtime::empty(), 1);
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut listeners = Listeners::new(vec![workers.handle().clone()], false);
+    let err = listeners.apply(&server, rt).unwrap_err().to_string();
+    assert!(err.contains("NoSuchCommand"), "{err}");
+}
+
+/// A TLS backend that answers with the protocol version, the ALPN it
+/// chose and its own ALPN list's first match, over a raw stream.
+fn alpn_upstream() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let mut a = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+    a.set_certificate(&X509::from_pem(CERT.as_bytes()).unwrap())
+        .unwrap();
+    a.set_private_key(&PKey::private_key_from_pem(KEY.as_bytes()).unwrap())
+        .unwrap();
+    // Takes the client's first offer, whatever it is.
+    a.set_alpn_select_callback(|_, client| {
+        let n = usize::from(*client.first().ok_or(openssl::ssl::AlpnError::NOACK)?);
+        client.get(1..=n).ok_or(openssl::ssl::AlpnError::NOACK)
+    });
+    let a = a.build();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = a.accept(s.unwrap()) else {
+                continue;
+            };
+            let alpn = s
+                .ssl()
+                .selected_alpn_protocol()
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .unwrap_or_else(|| "none".into());
+            let v = s.ssl().version_str().to_string();
+            let _ = write!(s, "{v} {alpn}");
+            let _ = s.shutdown();
+        }
+    });
+    addr
+}
+
+fn stream_to(up: SocketAddr, tls: UpstreamTls) -> SocketAddr {
+    let addr = free_addr();
+    start(&ir::Snapshot {
+        revision: 1,
+        streams: vec![ir::Stream {
+            address: addr.to_string(),
+            routes: vec![ir::StreamRoute {
+                upstream: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        upstreams: vec![Upstream {
+            targets: vec![Target {
+                address: up.to_string(),
+                weight: 1,
+                ..Default::default()
+            }],
+            tls: Some(tls),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    addr
+}
+
+fn stream_read(addr: SocketAddr) -> String {
+    let mut s = TcpStream::connect(addr).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
+/// Stream proxy_ssl_alpn offers its list; proxy_ssl_conf_command applies
+/// after the other upstream TLS settings.
+#[test]
+fn upstream_alpn_and_conf_commands() {
+    let up = alpn_upstream();
+    let plain = stream_to(up, UpstreamTls::default());
+    assert_eq!(stream_read(plain), "TLSv1.3 none");
+    let alpn = stream_to(
+        up,
+        UpstreamTls {
+            alpn: vec!["imap".into(), "x".into()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(stream_read(alpn), "TLSv1.3 imap");
+    let conf = stream_to(
+        up,
+        UpstreamTls {
+            conf_commands: vec![ir::ConfCommand {
+                name: "MaxProtocol".into(),
+                value: "TLSv1.2".into(),
+            }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(stream_read(conf), "TLSv1.2 none");
+
+    // An empty ALPN name is refused when the snapshot is built; an unknown
+    // command when its connector is.
+    let mut snap = ir::Snapshot {
+        revision: 1,
+        upstreams: vec![Upstream {
+            targets: vec![Target {
+                address: up.to_string(),
+                weight: 1,
+                ..Default::default()
+            }],
+            tls: Some(UpstreamTls {
+                alpn: vec![String::new()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let err = Runtime::build(&snap).unwrap_err().to_string();
+    assert!(err.contains("upstreams[0].tls.alpn"), "{err}");
+    snap.upstreams[0].tls = Some(UpstreamTls {
+        conf_commands: vec![ir::ConfCommand {
+            name: "NoSuchCommand".into(),
+            value: "x".into(),
+        }],
+        ..Default::default()
+    });
+    let rt = Runtime::build(&snap).unwrap();
+    let server = Server::new(Runtime::empty(), 1);
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut listeners = Listeners::new(vec![workers.handle().clone()], false);
+    let err = listeners.apply(&server, rt).unwrap_err().to_string();
+    assert!(err.contains("NoSuchCommand"), "{err}");
 }

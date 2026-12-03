@@ -1,8 +1,8 @@
 //! The few OpenSSL calls the `openssl` crate has no safe API for: session
-//! lifetime, session ticket keys, revocation lists and client session
-//! resumption. Everything else uses the `openssl` crate directly.
+//! lifetime, session ticket keys, revocation lists, client session
+//! resumption and configuration commands. Everything else uses the `openssl` crate directly.
 
-use std::ffi::{c_int, c_long, c_uchar, c_void};
+use std::ffi::{CString, c_char, c_int, c_long, c_uchar, c_uint, c_void};
 use std::sync::LazyLock;
 
 use foreign_types::ForeignTypeRef;
@@ -30,6 +30,11 @@ unsafe extern "C" {
             ) -> c_int,
         >,
     ) -> c_int;
+    fn SSL_CONF_CTX_new() -> *mut c_void;
+    fn SSL_CONF_CTX_free(cctx: *mut c_void);
+    fn SSL_CONF_CTX_set_flags(cctx: *mut c_void, flags: c_uint) -> c_uint;
+    fn SSL_CONF_CTX_set_ssl_ctx(cctx: *mut c_void, ctx: *mut ffi::SSL_CTX);
+    fn SSL_CONF_cmd(cctx: *mut c_void, cmd: *const c_char, value: *const c_char) -> c_int;
     fn OSSL_PARAM_construct_utf8_string(
         key: *const libc::c_char,
         buf: *mut libc::c_char,
@@ -44,6 +49,52 @@ pub fn set_session_timeout(b: &mut SslContextBuilder, secs: u32) {
     unsafe {
         SSL_CTX_set_timeout(b.as_ptr(), c_long::from(secs));
     }
+}
+
+// SSL_CONF_FLAG_FILE, _CLIENT, _SERVER, _SHOW_ERRORS and _CERTIFICATE, the
+// flags nginx's ngx_ssl_conf_commands sets.
+const CONF_FLAGS: c_uint = 0x2 | 0x4 | 0x8 | 0x10 | 0x20;
+
+/// Applies OpenSSL configuration commands to a context in order, as nginx
+/// ssl_conf_command (SSL_CONF_cmd with the configuration file syntax).
+pub fn conf_commands(
+    b: &mut SslContextBuilder,
+    commands: &[(impl AsRef<str>, impl AsRef<str>)],
+) -> Result<(), String> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let mut args = Vec::with_capacity(commands.len());
+    for (name, value) in commands {
+        let (name, value) = (name.as_ref(), value.as_ref());
+        let c = |s: &str| CString::new(s).map_err(|_| format!("{name:?}: NUL byte"));
+        args.push((name, value, c(name)?, c(value)?));
+    }
+    // SAFETY: the SSL_CONF_CTX is checked for null, used only here and freed
+    // on every path; the SSL_CTX outlives it; the strings are NUL-terminated
+    // and live across each call.
+    unsafe {
+        let cctx = SSL_CONF_CTX_new();
+        if cctx.is_null() {
+            return Err(ErrorStack::get().to_string());
+        }
+        SSL_CONF_CTX_set_flags(cctx, CONF_FLAGS);
+        SSL_CONF_CTX_set_ssl_ctx(cctx, b.as_ptr());
+        for (name, value, n, v) in &args {
+            if SSL_CONF_cmd(cctx, n.as_ptr(), v.as_ptr()) <= 0 {
+                SSL_CONF_CTX_free(cctx);
+                return Err(format!(
+                    "{name} {value:?}: {}",
+                    ErrorStack::get().errors().first().map_or_else(
+                        || "unknown command or bad value".to_string(),
+                        |e| e.reason().unwrap_or("rejected").to_string()
+                    )
+                ));
+            }
+        }
+        SSL_CONF_CTX_free(cctx);
+    }
+    Ok(())
 }
 
 /// Adds a revocation list to a trust store. The caller sets the CRL check
