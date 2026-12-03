@@ -442,7 +442,7 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
                     ClientVerify::Success => out.extend_from_slice(b"SUCCESS"),
                     ClientVerify::Failed(r) => {
                         out.extend_from_slice(b"FAILED:");
-                        out.extend_from_slice(r.error_string().as_bytes());
+                        out.extend_from_slice(r.as_bytes());
                     }
                 }
             }

@@ -187,6 +187,10 @@ fn settings(
         // certificate is answered with 400, as nginx does.
         b.set_verify_callback(SslVerifyMode::PEER, |_, _| true);
         b.set_verify_depth(ca.depth);
+        if let Some(o) = &ca.ocsp {
+            let check = crate::ocsp::ClientCheck::new(o, &ca.ca, &ca.trusted)?;
+            b.set_ex_data(*crate::ocsp::CLIENT, Arc::new(check));
+        }
         // ssl_trusted_certificate verifies like ssl_client_certificate
         // but its names are not sent in the certificate request.
         if !ca.ca.is_empty() || !ca.trusted.is_empty() {
@@ -210,7 +214,19 @@ fn settings(
                 ssl.set_ocsp_status(&der)?;
                 Ok(true)
             })?;
+        } else if let Some(s) = &t.stapling {
+            // Without an issuer or responder nginx ignores ssl_stapling for
+            // the certificate; the callback still has to be there for the
+            // client's status request to be read.
+            match crate::ocsp::staple(c, s) {
+                Some(staple) => b.set_status_callback(move |ssl| staple.status(ssl))?,
+                None => b.set_status_callback(|_| Ok(false))?,
+            }
         }
+    }
+    // After the certificate: OpenSSL compresses the ones already set.
+    if !proxelo_ossl::certificate_compression(&mut b, t.certificate_compression && cert.is_some()) {
+        eprintln!("\"ssl_certificate_compression\" is not supported on this platform, ignored");
     }
     b.set_alpn_select_callback(move |ssl, client| alpn(ssl, client, http2));
     Ok(b)
@@ -291,11 +307,13 @@ pub(crate) fn build(rt: &Arc<Runtime>) -> Result<Box<[Option<Acceptor>]>, String
             // OpenSSL reads the client's status request only when the
             // context the handshake starts on has a status callback, which
             // is before SNI picks the certificate's.
-            let stapled = default.is_some_and(|c| !c.ocsp.is_empty())
+            // With ssl_stapling every certificate may get a response.
+            let staples = |c: &Certificate| !c.ocsp.is_empty() || t.stapling.is_some();
+            let stapled = default.is_some_and(staples)
                 || by_cert
                     .keys()
-                    .any(|&c| !rt.certificates[c as usize].ocsp.is_empty());
-            if stapled && !default.is_some_and(|c| !c.ocsp.is_empty()) {
+                    .any(|&c| staples(&rt.certificates[c as usize]));
+            if stapled && !default.is_some_and(staples) {
                 base.set_status_callback(|_| Ok(false))
                     .map_err(|e| err(e.to_string()))?;
             }
@@ -405,8 +423,9 @@ pub(crate) enum ClientVerify {
     #[default]
     None,
     Success,
-    /// Sent and not valid ("FAILED:<reason>").
-    Failed(X509VerifyResult),
+    /// Sent and not valid ("FAILED:<reason>"): the verify error or, with
+    /// ssl_ocsp, why the status check failed.
+    Failed(&'static str),
 }
 
 /// What the request variables know about the TLS connection.
@@ -462,7 +481,7 @@ impl TlsInfo {
             info.verify = match client_auth {
                 Some(ClientAuthMode::OptionalNoCa) => ClientVerify::Success,
                 _ if r == X509VerifyResult::OK => ClientVerify::Success,
-                _ => ClientVerify::Failed(r),
+                _ => ClientVerify::Failed(r.error_string()),
             };
             info.client_subject = rfc2253(c.subject_name()).into();
             info.client_issuer = rfc2253(c.issuer_name()).into();
@@ -480,6 +499,18 @@ impl TlsInfo {
                 .into();
         }
         info
+    }
+
+    /// nginx ssl_ocsp: a certificate that verified is checked with its
+    /// responders; a revoked or unknown one, or a failed check, fails it.
+    pub async fn check_ocsp(&mut self, ssl: &SslRef) {
+        let Some(q) = crate::ocsp::client_query(ssl) else {
+            return;
+        };
+        if let Err(reason) = q.run().await {
+            eprintln!("client SSL certificate verify error: {reason}");
+            self.verify = ClientVerify::Failed(reason);
+        }
     }
 
     /// nginx answers a request on a connection whose client certificate

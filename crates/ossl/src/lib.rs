@@ -1,11 +1,13 @@
 //! The few OpenSSL calls the `openssl` crate has no safe API for: session
 //! lifetime, session ticket keys, revocation lists, client session
-//! resumption and configuration commands. Everything else uses the `openssl` crate directly.
+//! resumption, configuration commands, certificate compression and OCSP
+//! times. Everything else uses the `openssl` crate directly.
 
 use std::ffi::{CString, c_char, c_int, c_long, c_uchar, c_uint, c_void};
 use std::sync::LazyLock;
 
 use foreign_types::ForeignTypeRef;
+use openssl::asn1::Asn1GeneralizedTimeRef;
 use openssl::error::ErrorStack;
 use openssl::ex_data::Index;
 use openssl::ssl::{SslContext, SslContextBuilder, SslContextRef, SslRef, SslSessionRef};
@@ -14,6 +16,15 @@ use openssl::x509::store::X509StoreBuilderRef;
 use openssl_sys as ffi;
 
 unsafe extern "C" {
+    fn SSL_CTX_compress_certs(ctx: *mut ffi::SSL_CTX, alg: c_int) -> c_int;
+    fn SSL_CTX_set_options(ctx: *mut ffi::SSL_CTX, op: u64) -> u64;
+    fn SSL_CTX_clear_options(ctx: *mut ffi::SSL_CTX, op: u64) -> u64;
+    fn ASN1_TIME_diff(
+        pday: *mut c_int,
+        psec: *mut c_int,
+        from: *const ffi::ASN1_TIME,
+        to: *const ffi::ASN1_TIME,
+    ) -> c_int;
     fn SSL_get_client_CA_list(ssl: *const ffi::SSL) -> *mut ffi::stack_st_X509_NAME;
     fn SSL_CTX_set_timeout(ctx: *mut ffi::SSL_CTX, t: c_long) -> c_long;
     fn X509_STORE_add_crl(store: *mut ffi::X509_STORE, crl: *mut ffi::X509_CRL) -> c_int;
@@ -40,6 +51,51 @@ unsafe extern "C" {
         buf: *mut libc::c_char,
         bsize: libc::size_t,
     ) -> ffi::OSSL_PARAM;
+}
+
+// SSL_OP_NO_TX_CERTIFICATE_COMPRESSION and _RX_ (OpenSSL 3.2).
+const NO_TX_CERTIFICATE_COMPRESSION: u64 = 1 << 32;
+const NO_RX_CERTIFICATE_COMPRESSION: u64 = 1 << 33;
+
+/// nginx ssl_certificate_compression on a context whose certificate is
+/// set: never accepts compressed client certificates and, when `on`, sends
+/// its own compressed with every algorithm OpenSSL has. Returns false when
+/// `on` and OpenSSL cannot compress, as when built without zlib, brotli and
+/// zstd; the certificate then goes uncompressed.
+pub fn certificate_compression(b: &mut SslContextBuilder, on: bool) -> bool {
+    // SAFETY: the builder owns a live SSL_CTX; the calls set options and
+    // compress the certificates already set in it.
+    unsafe {
+        SSL_CTX_set_options(
+            b.as_ptr(),
+            NO_TX_CERTIFICATE_COMPRESSION | NO_RX_CERTIFICATE_COMPRESSION,
+        );
+        if !on {
+            return true;
+        }
+        if SSL_CTX_compress_certs(b.as_ptr(), 0) != 1 {
+            // The failure is reported by the return value.
+            let _ = ErrorStack::get();
+            return false;
+        }
+        SSL_CTX_clear_options(b.as_ptr(), NO_TX_CERTIFICATE_COMPRESSION);
+    }
+    true
+}
+
+/// Seconds from now to `t`, negative when it has passed.
+pub fn seconds_until(t: &Asn1GeneralizedTimeRef) -> Option<i64> {
+    let (mut days, mut secs) = (0, 0);
+    // SAFETY: a GeneralizedTime is an ASN1_TIME; a null `from` is now.
+    let ok = unsafe {
+        ASN1_TIME_diff(
+            &mut days,
+            &mut secs,
+            std::ptr::null(),
+            t.as_ptr().cast::<ffi::ASN1_TIME>(),
+        )
+    };
+    (ok == 1).then(|| i64::from(days) * 86_400 + i64::from(secs))
 }
 
 /// Sets how long sessions stay resumable, by ID or ticket

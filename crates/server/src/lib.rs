@@ -33,6 +33,7 @@ mod limits;
 mod listeners;
 mod log;
 pub mod metrics;
+mod ocsp;
 mod oidc;
 mod passwd;
 mod phases;
@@ -308,7 +309,8 @@ impl Server {
             metrics::tls_handshake_error();
             return;
         }
-        let info = tls::TlsInfo::of(tls.ssl(), client_auth);
+        let mut info = tls::TlsInfo::of(tls.ssl(), client_auth);
+        info.check_ocsp(tls.ssl()).await;
         match tls.ssl().selected_alpn_protocol() {
             Some(b"h2") => h2::serve(self, addr, tls, local, peer, info, proxy).await,
             // A TLS-ALPN-01 validation only needs the handshake.

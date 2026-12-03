@@ -70,7 +70,9 @@ Both serve HTTP/1.1, and HTTP/2 and TLS on TLS listeners:
   and carried across snapshots. Memory and per-callback time limits, no
   file system or network, and fail open or closed per filter.
 - TLS with OpenSSL 3: protocol versions, ciphers, groups, session cache and
-  tickets, DH parameters and client certificates per listener, one
+  tickets, DH parameters, client certificates with OCSP checks, OCSP
+  stapling fetched from the responder and certificate compression per
+  listener, one
   certificate per site chosen by SNI with the same lookup as `Host`, a
   default certificate for handshakes without a matching name. Certificates
   and keys are checked when a snapshot is loaded, and the TLS contexts are

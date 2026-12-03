@@ -38,13 +38,13 @@ pub use http::{
 pub use lookup::{GeoTable, Lookup, MapTable, SplitTable, Table, murmur2};
 pub use runtime::{
     ALIAS_ALL, AccessLog, Action, Autoindex, AutoindexFormat, Balancing, Buffers, BuildError,
-    Captures, Certificate, CheckKind, ClientAuth, ClientAuthMode, Dav, ErrorPage, ErrorTarget,
-    Fallback, FileTest, Gateway, GatewayParam, GatewayProtocol, HeaderOps, HeaderValue,
-    HealthCheck, LeastTime, Listener, ListenerTls, MatchError, Memcached, Mp4, NextOn, Pattern,
-    PostAction, Proxy, Resolved, Return, Rewrite, RewriteCond, RewriteFlag, RewriteIf, RewriteRule,
-    Route, Runtime, Site, SocketOpts, StaticHandlers, Sticky, StickyCookie, StickyLearn, Stream,
-    StreamContent, StreamRoute, Target, TimeMetric, TryFiles, Upstream, UpstreamTls, alias_rest,
-    discovered_key, parse_size, resolve_key,
+    Captures, Certificate, CheckKind, ClientAuth, ClientAuthMode, ClientOcsp, Dav, ErrorPage,
+    ErrorTarget, Fallback, FileTest, Gateway, GatewayParam, GatewayProtocol, HeaderOps,
+    HeaderValue, HealthCheck, LeastTime, Listener, ListenerTls, MatchError, Memcached, Mp4, NextOn,
+    OcspResponder, Pattern, PostAction, Proxy, Resolved, Return, Rewrite, RewriteCond, RewriteFlag,
+    RewriteIf, RewriteRule, Route, Runtime, Site, SocketOpts, Stapling, StaticHandlers, Sticky,
+    StickyCookie, StickyLearn, Stream, StreamContent, StreamRoute, Target, TimeMetric, TryFiles,
+    Upstream, UpstreamTls, alias_rest, discovered_key, parse_size, resolve_key,
 };
 pub use template::{Part, Template, Var, variable};
 pub use wasm::{WasmFilter, WasmModule, hex};
@@ -343,6 +343,35 @@ fn varint(b: &mut &[u8]) -> Option<u64> {
     None
 }
 
+/// The OCSP settings of a listener's or stream's TLS, as nginx checks them.
+fn check_tls(
+    t: &proxelo_api::snapshot::v1::ListenerTls,
+) -> Result<(), (&'static str, &'static str)> {
+    use proxelo_api::snapshot::v1::client_auth::Mode;
+    if let Some(s) = &t.stapling {
+        if t.certificate_compression {
+            return Err(("stapling", "conflicts with certificate_compression"));
+        }
+        if !s.responder.is_empty() {
+            OcspResponder::parse(&s.responder).map_err(|e| ("stapling.responder", e))?;
+        }
+    }
+    if let Some(c) = &t.client_auth
+        && let Some(o) = &c.ocsp
+    {
+        if c.mode() == Mode::OptionalNoCa {
+            return Err(("client_auth.ocsp", "conflicts with optional_no_ca"));
+        }
+        if !o.responder.is_empty() {
+            OcspResponder::parse(&o.responder).map_err(|e| ("client_auth.ocsp.responder", e))?;
+        }
+        if !o.cache.is_empty() && o.cache_size == 0 {
+            return Err(("client_auth.ocsp.cache_size", "required with cache"));
+        }
+    }
+    Ok(())
+}
+
 /// Checks every cross reference and required field.
 pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
     let sites = snap.sites.len();
@@ -367,6 +396,11 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
                 format!("listeners[{i}].tls.default_certificate"),
                 "no such certificate",
             );
+        }
+        if let Some(t) = &l.tls
+            && let Err((f, e)) = check_tls(t)
+        {
+            return field(format!("listeners[{i}].tls.{f}"), e);
         }
         if l.http2 && l.tls.is_none() {
             return field(format!("listeners[{i}].http2"), "requires tls");
@@ -467,6 +501,11 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
                 "alpn"
             };
             return field(format!("{at}.{f}"), "needs tls");
+        }
+        if let Some(t) = &st.tls
+            && let Err((f, e)) = check_tls(t)
+        {
+            return field(format!("{at}.tls.{f}"), e);
         }
         // A stream rejecting every handshake needs no certificate.
         if let Some(t) = &st.tls

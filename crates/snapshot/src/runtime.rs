@@ -159,6 +159,73 @@ pub struct ListenerTls {
     pub ticket_keys: Box<[Box<[u8]>]>,
     /// Applied last, in order (ssl_conf_command).
     pub conf_commands: Box<[ConfCommand]>,
+    /// ssl_certificate_compression.
+    pub certificate_compression: bool,
+    /// ssl_stapling for certificates without an OCSP response.
+    pub stapling: Option<Stapling>,
+}
+
+/// ssl_stapling: fetch OCSP responses to staple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stapling {
+    /// Host, port and path of an http:// responder (ssl_stapling_responder);
+    /// None: the certificate's.
+    pub responder: Option<OcspResponder>,
+    /// ssl_stapling_verify.
+    pub verify: bool,
+    /// PEM CA certificates for the issuer and verification.
+    pub trusted: Box<str>,
+}
+
+/// An http:// OCSP responder URL, split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcspResponder {
+    /// The host as written, with the port when one was given: the Host header.
+    pub host: Box<str>,
+    /// The host and port to connect to.
+    pub addr: Box<str>,
+    /// "/" when the URL has no path.
+    pub path: Box<str>,
+}
+
+impl OcspResponder {
+    /// Parses an http:// URL as nginx does for OCSP responders: port 80
+    /// unless given, path "/" unless given.
+    pub fn parse(url: &str) -> Result<Self, &'static str> {
+        let rest = url
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("http://"))
+            .map(|_| &url[7..])
+            .ok_or("invalid URL prefix, want http://")?;
+        let (host, path) = rest.find('/').map_or((rest, "/"), |i| rest.split_at(i));
+        if host.is_empty() {
+            return Err("no host");
+        }
+        // A bracketed IPv6 address carries its own colons.
+        let has_port = host.rfind(':').is_some_and(|i| !host[i..].contains(']'));
+        let addr = if has_port {
+            host.to_owned()
+        } else {
+            format!("{host}:80")
+        };
+        Ok(Self {
+            host: host.into(),
+            addr: addr.into(),
+            path: path.into(),
+        })
+    }
+}
+
+/// ssl_ocsp: client certificates checked with OCSP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientOcsp {
+    /// Only the client certificate (ssl_ocsp leaf).
+    pub leaf: bool,
+    /// ssl_ocsp_responder; None: each certificate's.
+    pub responder: Option<OcspResponder>,
+    /// ssl_ocsp_cache zone name; empty: no cache.
+    pub cache: Box<str>,
+    pub cache_size: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +246,7 @@ pub struct ClientAuth {
     pub depth: u32,
     /// PEM CRLs; empty: none.
     pub crl: Box<str>,
+    pub ocsp: Option<ClientOcsp>,
 }
 
 /// proxy_ssl_* settings of an upstream.
@@ -1337,6 +1405,12 @@ fn listener_tls(t: &ir::ListenerTls) -> Result<ListenerTls, String> {
                 trusted: c.trusted.as_str().into(),
                 depth: c.depth.max(1),
                 crl: c.crl.as_str().into(),
+                ocsp: c.ocsp.as_ref().map(|o| ClientOcsp {
+                    leaf: o.leaf,
+                    responder: responder(&o.responder),
+                    cache: o.cache.as_str().into(),
+                    cache_size: o.cache_size,
+                }),
             })
         }),
         default_certificate: t.default_certificate,
@@ -1347,7 +1421,20 @@ fn listener_tls(t: &ir::ListenerTls) -> Result<ListenerTls, String> {
         }),
         ticket_keys: ticket_keys(&t.session_ticket_keys)?,
         conf_commands: conf_commands(&t.conf_commands),
+        certificate_compression: t.certificate_compression,
+        stapling: t.stapling.as_ref().map(|s| Stapling {
+            responder: responder(&s.responder),
+            verify: s.verify,
+            trusted: s.trusted.as_str().into(),
+        }),
     })
+}
+
+/// A responder URL validate accepted; empty: none.
+fn responder(url: &str) -> Option<OcspResponder> {
+    (!url.is_empty())
+        .then(|| OcspResponder::parse(url).ok())
+        .flatten()
 }
 
 /// An L4 proxy (nginx stream server).
