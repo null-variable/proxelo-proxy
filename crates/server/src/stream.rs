@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use proxelo_snapshot::{Stream, TimeMetric};
+use proxelo_snapshot::{Stream, StreamContent, Template, TimeMetric};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -28,6 +28,8 @@ const PREREAD_TIMEOUT: Duration = Duration::from_secs(30);
 const PREREAD_MAX: usize = 16 * 1024;
 /// nginx proxy_buffer_size.
 const COPY_BUF: usize = 16 * 1024;
+/// nginx NGX_STREAM_PASS_MAX_PASSES.
+const MAX_PASSES: u8 = 10;
 const DATAGRAM: usize = 65_535;
 /// Client datagrams queued for a UDP session before new ones are dropped.
 const UDP_QUEUE: usize = 64;
@@ -281,6 +283,7 @@ async fn connect<'a>(
 ) -> Result<(UpStream, Picked<'a>), u16> {
     let ups = &active.upstreams[upstream as usize];
     crate::proxy::balancing_key(x, &active.rt.upstreams[upstream as usize]);
+    let local = bind(x, s.bind.as_ref());
     let mut choice = Choice::default();
     let mut tries = 0;
     let first = Instant::now();
@@ -301,7 +304,7 @@ async fn connect<'a>(
             .connect(
                 i,
                 s.connect_timeout,
-                None,
+                local,
                 s.socket_keepalive,
                 s.upstream_socket,
             )
@@ -324,54 +327,204 @@ async fn connect<'a>(
     }
 }
 
-/// Relays bytes both ways until either side ends or neither sends for
-/// `idle`, as nginx without proxy_half_close.
-async fn relay<C, U>(client: C, up: U, idle: Duration, x: &mut Exchange, picked: &mut Picked<'_>)
+/// Per-direction pacing of a relay (proxy_upload_rate,
+/// proxy_download_rate): at most a second's worth over `rate` bytes per
+/// second since the session started, as nginx counts them.
+#[derive(Clone, Copy)]
+struct Pace {
+    rate: u64,
+    started: Instant,
+}
+
+impl Pace {
+    /// How much may be read now, after `done` bytes; `Err` is how long to
+    /// wait first. `None` rate: unlimited.
+    fn allowance(&self, done: u64, max: usize) -> Result<usize, Duration> {
+        if self.rate == 0 {
+            return Ok(max);
+        }
+        let allowed = (self.started.elapsed().as_secs() + 1).saturating_mul(self.rate);
+        if done >= allowed {
+            let ms = (done - allowed).saturating_mul(1000) / self.rate + 1;
+            return Err(Duration::from_millis(ms));
+        }
+        Ok(max.min(usize::try_from(allowed - done).unwrap_or(max)))
+    }
+
+    /// The wait nginx adds after reading `n` bytes.
+    fn after(&self, n: usize) -> Duration {
+        if self.rate == 0 {
+            return Duration::ZERO;
+        }
+        Duration::from_millis(n as u64 * 1000 / self.rate)
+    }
+}
+
+/// One direction of a relay: reads from `from`, writes to `to`, paced.
+/// Returns at its end of data (Ok) or on an error or idle timeout (Err).
+async fn pump<R, W>(
+    from: &mut R,
+    to: &mut W,
+    idle: Duration,
+    pace: Pace,
+    done: &std::sync::atomic::AtomicU64,
+    mut first: impl FnMut(),
+) -> Result<(), ()>
 where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut buf = vec![0u8; COPY_BUF];
+    loop {
+        let max = loop {
+            match pace.allowance(done.load(Relaxed), buf.len()) {
+                Ok(m) => break m,
+                Err(wait) => tokio::time::sleep(wait).await,
+            }
+        };
+        let n = match timeout(idle, from.read(&mut buf[..max])).await {
+            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(n)) => n,
+            _ => return Err(()),
+        };
+        if done.load(Relaxed) == 0 {
+            first();
+        }
+        if !matches!(timeout(idle, to.write_all(&buf[..n])).await, Ok(Ok(()))) {
+            return Err(());
+        }
+        done.fetch_add(n as u64, Relaxed);
+        let wait = pace.after(n);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+/// Relays bytes both ways. Without half_close it ends when either side
+/// ends; with it a side's end is passed on (a write shutdown) and it ends
+/// when both have, as nginx proxy_half_close. Either way an error or
+/// `idle` without data in a direction that is still open ends it.
+#[allow(clippy::too_many_arguments)]
+async fn relay<C, U>(
+    client: C,
+    up: U,
+    idle: Duration,
+    half_close: bool,
+    (upload, download): (u64, u64),
+    x: &mut Exchange,
+    picked: &mut Picked<'_>,
+) where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
-    enum Side {
-        Client(std::io::Result<usize>),
-        Up(std::io::Result<usize>),
-    }
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     let (mut cr, mut cw) = tokio::io::split(client);
     let (mut ur, mut uw) = tokio::io::split(up);
-    let mut cb = vec![0u8; COPY_BUF];
-    let mut ub = vec![0u8; COPY_BUF];
-    loop {
-        let read = timeout(idle, async {
+    let started = Instant::now();
+    let (sent_up, sent_down) = (AtomicU64::new(0), AtomicU64::new(0));
+    let header = AtomicBool::new(false);
+    let up_pace = Pace {
+        rate: upload,
+        started,
+    };
+    let down_pace = Pace {
+        rate: download,
+        started,
+    };
+    {
+        let to_up = async {
+            let r = pump(&mut cr, &mut uw, idle, up_pace, &sent_up, || {}).await;
+            if r.is_ok() && half_close {
+                let _ = timeout(idle, uw.shutdown()).await;
+            }
+            r
+        };
+        let to_client = async {
+            let r = pump(&mut ur, &mut cw, idle, down_pace, &sent_down, || {
+                header.store(true, Relaxed)
+            })
+            .await;
+            if r.is_ok() && half_close {
+                let _ = timeout(idle, cw.shutdown()).await;
+            }
+            r
+        };
+        tokio::pin!(to_up, to_client);
+        if half_close {
+            // Both directions run to their end; an error in either ends both.
+            let (mut up_done, mut down_done) = (false, false);
+            while !(up_done && down_done) {
+                tokio::select! {
+                    r = &mut to_up, if !up_done => {
+                        if r.is_err() { break; }
+                        up_done = true;
+                    }
+                    r = &mut to_client, if !down_done => {
+                        if r.is_err() { break; }
+                        down_done = true;
+                    }
+                }
+            }
+        } else {
             tokio::select! {
-                n = cr.read(&mut cb) => Side::Client(n),
-                n = ur.read(&mut ub) => Side::Up(n),
-            }
-        })
-        .await;
-        match read {
-            Err(_) | Ok(Side::Client(Ok(0) | Err(_)) | Side::Up(Ok(0) | Err(_))) => break,
-            Ok(Side::Client(Ok(n))) => {
-                if !matches!(timeout(idle, uw.write_all(&cb[..n])).await, Ok(Ok(()))) {
-                    break;
-                }
-                let s = session(x);
-                s.received += n as u64;
-                s.upstream_sent += n as u64;
-            }
-            Ok(Side::Up(Ok(n))) => {
-                if session(x).upstream_received == 0 {
-                    picked.reached(TimeMetric::Header);
-                }
-                if !matches!(timeout(idle, cw.write_all(&ub[..n])).await, Ok(Ok(()))) {
-                    break;
-                }
-                session(x).upstream_received += n as u64;
-                x.sent.bytes += n as u64;
+                _ = &mut to_up => {}
+                _ = &mut to_client => {}
             }
         }
     }
+    let (up_n, down_n) = (sent_up.load(Relaxed), sent_down.load(Relaxed));
+    if header.load(Relaxed) {
+        picked.reached(TimeMetric::Header);
+    }
+    let s = session(x);
+    s.received += up_n;
+    s.upstream_sent += up_n;
+    s.upstream_received += down_n;
+    x.sent.bytes += down_n;
     let _ = timeout(idle, cw.shutdown()).await;
     let _ = timeout(idle, uw.shutdown()).await;
     picked.reached(TimeMetric::LastByte);
+}
+
+/// A rate template's value: a size (nginx ngx_parse_size); an invalid one
+/// is no limit, as nginx logs and uses its default.
+fn rate(x: &mut Exchange, t: Option<&Template>) -> u64 {
+    let Some(t) = t else { return 0 };
+    let mut out = std::mem::take(&mut x.tmpl);
+    out.clear();
+    crate::vars::expand_into(x, t, &mut out, None);
+    let v = proxelo_snapshot::parse_size(&out);
+    if v.is_none() && !out.is_empty() {
+        eprintln!("invalid size \"{}\"", String::from_utf8_lossy(&out));
+    }
+    x.tmpl = out;
+    v.unwrap_or(0)
+}
+
+/// The local address proxy_bind asks for, as for HTTP.
+fn bind(x: &mut Exchange, t: Option<&Template>) -> Option<SocketAddr> {
+    let t = t?;
+    let mut out = std::mem::take(&mut x.tmpl);
+    out.clear();
+    crate::vars::expand_into(x, t, &mut out, None);
+    let addr = crate::edits::local_addr(&out);
+    if addr.is_none() && !out.is_empty() {
+        eprintln!(
+            "invalid local address \"{}\"",
+            String::from_utf8_lossy(&out)
+        );
+    }
+    x.tmpl = out;
+    addr
+}
+
+/// The stream's set steps, in order.
+fn run_sets(x: &mut Exchange, s: &Stream) {
+    for (var, value) in &s.sets {
+        crate::vars::set_var(x, *var, value);
+    }
 }
 
 impl Server {
@@ -403,7 +556,21 @@ impl Server {
         metrics::connection_opened();
         let _closed = crate::scopeguard(metrics::connection_closed);
         let _ = stream.set_nodelay(true);
-        let Ok(local) = stream.local_addr() else {
+        self.stream_session(addr, stream, peer, None, 0).await;
+    }
+
+    /// Serves one connection of the TCP stream at `addr`. A passed one has
+    /// the pass address as its local address and counts the hand-offs it
+    /// came through.
+    async fn stream_session(
+        self: Arc<Self>,
+        addr: SocketAddr,
+        stream: TcpStream,
+        peer: SocketAddr,
+        passed_to: Option<SocketAddr>,
+        passes: u8,
+    ) {
+        let Some(local) = passed_to.or_else(|| stream.local_addr().ok()) else {
             return;
         };
         let active = self.active();
@@ -434,8 +601,70 @@ impl Server {
                 x.peer = h.src;
             }
         }
-        let status = tcp_session(&active, si, stream, &mut x).await;
-        finish(&active, s, &mut x, status);
+        match tcp_session(&active, si, stream, &mut x).await {
+            Ended::Status(status) => finish(&active, s, &mut x, status),
+            Ended::Pass(stream, to) => {
+                // nginx finalizes the session with 200 and serves the
+                // connection on the matching listener.
+                finish(&active, s, &mut x, 200);
+                drop(active);
+                Box::pin(self.pass(stream, peer, to, passes + 1)).await;
+            }
+        }
+    }
+
+    /// Hands a connection to the TCP stream or HTTP listener of `to`: one
+    /// bound to exactly it, else one on a wildcard address with its port
+    /// and family, as nginx ngx_stream_pass_match.
+    async fn pass(
+        self: Arc<Self>,
+        stream: TcpStream,
+        peer: SocketAddr,
+        to: SocketAddr,
+        passes: u8,
+    ) {
+        if passes > MAX_PASSES {
+            eprintln!("stream pass cycle");
+            return;
+        }
+        let matches = |a: &SocketAddr| {
+            *a == to
+                || a.ip().is_unspecified() && a.port() == to.port() && a.is_ipv4() == to.is_ipv4()
+        };
+        let active = self.active();
+        let exact = |a: &SocketAddr| *a == to;
+        let stream_at = |m: &dyn Fn(&SocketAddr) -> bool| {
+            active
+                .rt
+                .streams
+                .iter()
+                .filter(|s| !s.udp)
+                .flat_map(|s| s.addrs.iter())
+                .find(|a| m(a))
+                .copied()
+        };
+        let http_at = |m: &dyn Fn(&SocketAddr) -> bool| {
+            active
+                .rt
+                .listeners
+                .iter()
+                .flat_map(|l| l.addrs.iter())
+                .find(|a| m(a))
+                .copied()
+        };
+        let target = stream_at(&exact)
+            .map(|a| (a, true))
+            .or_else(|| http_at(&exact).map(|a| (a, false)))
+            .or_else(|| stream_at(&matches).map(|a| (a, true)))
+            .or_else(|| http_at(&matches).map(|a| (a, false)));
+        drop(active);
+        match target {
+            Some((addr, true)) => {
+                Box::pin(self.stream_session(addr, stream, peer, Some(to), passes)).await;
+            }
+            Some((addr, false)) => self.http_connection(addr, stream, peer, Some(to)).await,
+            None => eprintln!("port not found for \"{to}\""),
+        }
     }
 
     /// Serves the UDP stream bound to `socket` forever.
@@ -501,7 +730,24 @@ impl Server {
             {
                 let s = &active.rt.streams[si];
                 let mut x = exchange(&active, local, peer, true);
-                let status = udp_session(&active, s, &socket, rx, &mut x).await;
+                let next = |rest: Vec<Vec<u8>>| {
+                    // A new session for the client; datagrams queued past
+                    // proxy_requests go to it.
+                    let mut map = sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    if map.get(&peer).is_some_and(|t| t.same_channel(&me)) {
+                        map.remove(&peer);
+                    }
+                    if !rest.is_empty() {
+                        let tx = self
+                            .clone()
+                            .udp_session(addr, local, peer, &socket, &sessions);
+                        for d in rest {
+                            let _ = tx.try_send(d);
+                        }
+                        map.insert(peer, tx);
+                    }
+                };
+                let status = udp_session(&active, s, &socket, rx, &mut x, next).await;
                 finish(&active, s, &mut x, status);
             }
             // Forget this session unless a new one took the address.
@@ -514,19 +760,26 @@ impl Server {
     }
 }
 
-async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exchange) -> u16 {
+/// How a TCP session ended: with a $status, or handed to the listener at
+/// an address (pass) with the socket as accepted.
+enum Ended {
+    Status(u16),
+    Pass(TcpStream, SocketAddr),
+}
+
+async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exchange) -> Ended {
     let s = &active.rt.streams[si];
     let mut holds = Vec::new();
     if let Err(status) = admit(x, active, s, &mut holds) {
-        return status;
+        return Ended::Status(status);
     }
     let mut early = Vec::new();
     let client = if let Some(ctx) = &active.stream_tls[si] {
         let Ok(ssl) = openssl::ssl::Ssl::new(ctx) else {
-            return 500;
+            return Ended::Status(500);
         };
         let Ok(mut tls) = tokio_openssl::SslStream::new(ssl, stream) else {
-            return 500;
+            return Ended::Status(500);
         };
         let ok = matches!(
             timeout(HANDSHAKE_TIMEOUT, std::pin::Pin::new(&mut tls).accept()).await,
@@ -534,7 +787,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         );
         if !ok {
             metrics::tls_handshake_error();
-            return 400;
+            return Ended::Status(400);
         }
         let mode = s
             .tls
@@ -546,7 +799,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         let rejected = info.client_error().is_some();
         x.tls = Some(info);
         if rejected {
-            return 400;
+            return Ended::Status(400);
         }
         Client::tls(tls)
     } else {
@@ -564,19 +817,54 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
                     sess.preread_protocol = version;
                 }
                 Ok(_) => {}
-                Err(status) => return status,
+                Err(status) => return Ended::Status(status),
             }
             session(x).received = early.len() as u64;
         }
         Client::tcp(stream)
     };
+    // nginx set runs in the preaccess phase, after the preread.
+    run_sets(x, s);
+    match &s.content {
+        StreamContent::Return(t) => {
+            let mut out = Vec::new();
+            crate::vars::expand_into(x, t, &mut out, None);
+            let mut client = client;
+            if !out.is_empty() {
+                if !matches!(timeout(s.timeout, client.write_all(&out)).await, Ok(Ok(()))) {
+                    return Ended::Status(200);
+                }
+                x.sent.bytes += out.len() as u64;
+            }
+            let _ = timeout(s.timeout, client.shutdown()).await;
+            return Ended::Status(200);
+        }
+        StreamContent::Pass(t) => {
+            // nginx cannot pass a TLS connection or one with preread data.
+            if !early.is_empty() || x.tls.is_some() {
+                eprintln!("cannot pass connection with preread data");
+                return Ended::Status(500);
+            }
+            let mut out = Vec::new();
+            crate::vars::expand_into(x, t, &mut out, None);
+            let Some(to) = pass_addr(&out) else {
+                eprintln!("invalid pass address \"{}\"", String::from_utf8_lossy(&out));
+                return Ended::Status(500);
+            };
+            let crate::io::Io::Tcp(stream) = client.io else {
+                return Ended::Status(500);
+            };
+            return Ended::Pass(stream, to);
+        }
+        StreamContent::Proxy => {}
+    }
     let upstream = match route(s, x) {
         Ok(u) => u,
-        Err(status) => return status,
+        Err(status) => return Ended::Status(status),
     };
     let (mut up, mut picked) = match connect(x, active, s, upstream).await {
         Ok(c) => c,
-        Err(status) => return status,
+        Err(status) => return Ended::Status(status),
     };
     let mut first = Vec::new();
     if s.proxy_protocol {
@@ -585,12 +873,21 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
     first.extend_from_slice(&early);
     if !first.is_empty() {
         if !matches!(timeout(s.timeout, up.write_all(&first)).await, Ok(Ok(()))) {
-            return 502;
+            return Ended::Status(502);
         }
         session(x).upstream_sent += early.len() as u64;
     }
-    relay(client, up, s.timeout, x, &mut picked).await;
-    200
+    let rates = (
+        rate(x, s.upload_rate.as_ref()),
+        rate(x, s.download_rate.as_ref()),
+    );
+    relay(client, up, s.timeout, s.half_close, rates, x, &mut picked).await;
+    Ended::Status(200)
+}
+
+/// A pass address: an IP address and port, IPv6 in brackets.
+fn pass_addr(v: &[u8]) -> Option<SocketAddr> {
+    std::str::from_utf8(v).ok()?.parse().ok()
 }
 
 /// Reads until the ClientHello is complete or is not one. The bytes stay
@@ -616,17 +913,42 @@ async fn preread(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Hello, u16
 }
 
 /// Relays the datagrams of one client until the session times out or got
-/// the responses it expects (nginx proxy_responses).
+/// the responses it expects (nginx proxy_responses). With proxy_requests it
+/// takes that many datagrams, then closes its queue so the client's next
+/// one starts a new session, as nginx deletes the UDP connection.
 async fn udp_session(
     active: &Active,
     s: &Stream,
     socket: &UdpSocket,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<Vec<u8>>,
     x: &mut Exchange,
+    requeue: impl FnOnce(Vec<Vec<u8>>),
 ) -> u16 {
+    let mut requeue = Some(requeue);
+    let mut rx = Some(rx);
     let mut holds = Vec::new();
     if let Err(status) = admit(x, active, s, &mut holds) {
         return status;
+    }
+    run_sets(x, s);
+    match &s.content {
+        StreamContent::Return(t) => {
+            // nginx answers the first datagram with the text.
+            if let Some(r) = rx.as_mut()
+                && r.recv().await.is_none()
+            {
+                return 200;
+            }
+            let mut out = Vec::new();
+            crate::vars::expand_into(x, t, &mut out, None);
+            if !out.is_empty() && socket.send_to(&out, x.peer).await.is_ok() {
+                x.sent.bytes += out.len() as u64;
+            }
+            return 200;
+        }
+        // validate() refuses pass for UDP.
+        StreamContent::Pass(_) => return 500,
+        StreamContent::Proxy => {}
     }
     let upstream = match route(s, x) {
         Ok(u) => u,
@@ -640,12 +962,14 @@ async fn udp_session(
     };
     let target = ups.pools()[picked.index].addr;
     x.sent.upstream_addr = Some(target);
-    let any = if target.is_ipv4() {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-    } else {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-    };
-    let up = match UdpSocket::bind(any).await {
+    let local = bind(x, s.bind.as_ref()).unwrap_or_else(|| {
+        if target.is_ipv4() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        }
+    });
+    let up = match UdpSocket::bind(local).await {
         Ok(u) if u.connect(target).await.is_ok() => u,
         _ => {
             ups.failed(picked.index);
@@ -654,18 +978,30 @@ async fn udp_session(
     };
     x.sent.upstream_connect = Some(0.0);
     let mut buf = vec![0u8; DATAGRAM];
-    // Responses still expected; None: until the timeout.
-    let mut expected: Option<u64> = None;
-    let mut got = 0u64;
+    let (mut requests, mut responses) = (0u64, 0u64);
     loop {
-        if let (Some(want), Some(_)) = (expected, s.responses)
-            && got >= want
+        let all_in = s.requests != 0 && requests >= u64::from(s.requests);
+        if let Some(r) = s.responses
+            && requests > 0
+            && responses >= u64::from(r) * requests
+            && (s.requests == 0 || all_in)
         {
             return 200;
         }
+        if all_in && let Some(mut r) = rx.take() {
+            // Queued datagrams beyond the count start the next session.
+            r.close();
+            let mut rest = Vec::new();
+            while let Ok(d) = r.try_recv() {
+                rest.push(d);
+            }
+            if let Some(f) = requeue.take() {
+                f(rest);
+            }
+        }
         let next = timeout(s.timeout, async {
             tokio::select! {
-                d = rx.recv() => Ok(d),
+                d = async { rx.as_mut()?.recv().await }, if rx.is_some() => Ok(d),
                 r = up.recv(&mut buf) => Err(r),
             }
         })
@@ -678,19 +1014,17 @@ async fn udp_session(
                     ups.failed(picked.index);
                     return 502;
                 }
+                requests += 1;
                 let sess = session(x);
                 sess.received += d.len() as u64;
                 sess.upstream_sent += d.len() as u64;
-                if let Some(r) = s.responses {
-                    *expected.get_or_insert(0) += u64::from(r);
-                }
             }
             Ok(Err(Ok(n))) => {
                 let peer = x.peer;
                 let _ = socket.send_to(&buf[..n], peer).await;
                 session(x).upstream_received += n as u64;
                 x.sent.bytes += n as u64;
-                got += 1;
+                responses += 1;
             }
             // ICMP unreachable and the like.
             Ok(Err(Err(_))) => {
@@ -705,6 +1039,28 @@ async fn udp_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// nginx's pacing: a second's worth ahead of the rate, then waits
+    /// until the bytes read are back within it.
+    #[test]
+    fn pace_allowance() {
+        let started = Instant::now();
+        let p = Pace {
+            rate: 1000,
+            started,
+        };
+        // Nothing read: up to a second's worth.
+        assert_eq!(p.allowance(0, 16 * 1024), Ok(1000));
+        assert_eq!(p.allowance(400, 16 * 1024), Ok(600));
+        assert_eq!(p.allowance(400, 100), Ok(100));
+        // At or over the allowance: wait for the excess at the rate.
+        assert_eq!(p.allowance(1000, 100), Err(Duration::from_millis(1)));
+        assert_eq!(p.allowance(1500, 100), Err(Duration::from_millis(501)));
+        assert_eq!(p.after(250), Duration::from_millis(250));
+        let free = Pace { rate: 0, started };
+        assert_eq!(free.allowance(u64::MAX, 7), Ok(7));
+        assert_eq!(free.after(1 << 20), Duration::ZERO);
+    }
 
     /// A ClientHello with SNI "Example.COM", ALPN h2,http/1.1 and
     /// supported_versions 1.3, split over two records.

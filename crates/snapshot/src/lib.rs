@@ -43,8 +43,8 @@ pub use runtime::{
     HealthCheck, LeastTime, Listener, ListenerTls, MatchError, Memcached, Mp4, NextOn, Pattern,
     PostAction, Proxy, Resolved, Return, Rewrite, RewriteCond, RewriteFlag, RewriteIf, RewriteRule,
     Route, Runtime, Site, SocketOpts, StaticHandlers, Sticky, StickyCookie, StickyLearn, Stream,
-    StreamRoute, Target, TimeMetric, TryFiles, Upstream, UpstreamTls, alias_rest, discovered_key,
-    resolve_key,
+    StreamContent, StreamRoute, Target, TimeMetric, TryFiles, Upstream, UpstreamTls, alias_rest,
+    discovered_key, parse_size, resolve_key,
 };
 pub use template::{Part, Template, Var, variable};
 pub use wasm::{WasmFilter, WasmModule, hex};
@@ -411,8 +411,18 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
 
     for (i, st) in snap.streams.iter().enumerate() {
         let at = format!("streams[{i}]");
-        if st.routes.is_empty() {
-            return field(format!("{at}.routes"), "at least one route is required");
+        let content = st.return_text.is_some() || !st.pass.is_empty();
+        if st.routes.is_empty() && !content {
+            return field(
+                format!("{at}.routes"),
+                "at least one route is required without return_text or pass",
+            );
+        }
+        if st.return_text.is_some() && !st.pass.is_empty() {
+            return field(format!("{at}.pass"), "cannot be set with return_text");
+        }
+        if st.udp && !st.pass.is_empty() {
+            return field(format!("{at}.pass"), "is only for TCP");
         }
         for (r, route) in st.routes.iter().enumerate() {
             if route.upstream as usize >= upstreams {

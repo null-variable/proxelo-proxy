@@ -242,9 +242,21 @@ impl Server {
     ) {
         metrics::connection_opened();
         let _closed = scopeguard(metrics::connection_closed);
-        let mut stream = stream;
         let _ = stream.set_nodelay(true);
-        let Ok(local) = stream.local_addr() else {
+        self.http_connection(addr, stream, peer, None).await;
+    }
+
+    /// Serves one connection of the HTTP listener at `addr`; one a stream
+    /// passed (nginx pass) has the pass address as its local address.
+    pub(crate) async fn http_connection(
+        self: Arc<Self>,
+        addr: SocketAddr,
+        stream: tokio::net::TcpStream,
+        peer: SocketAddr,
+        passed_to: Option<SocketAddr>,
+    ) {
+        let mut stream = stream;
+        let Some(local) = passed_to.or_else(|| stream.local_addr().ok()) else {
             return;
         };
         let active = self.active();

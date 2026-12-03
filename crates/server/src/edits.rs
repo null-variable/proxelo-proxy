@@ -65,7 +65,7 @@ pub(crate) fn bind(x: &mut Exchange, e: Option<&ProxyEdits>) -> Option<SocketAdd
 }
 
 /// An IP address with an optional port, IPv6 in brackets with a port.
-fn local_addr(v: &[u8]) -> Option<SocketAddr> {
+pub(crate) fn local_addr(v: &[u8]) -> Option<SocketAddr> {
     let s = std::str::from_utf8(v).ok()?;
     s.parse::<SocketAddr>()
         .ok()

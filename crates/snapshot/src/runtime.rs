@@ -1361,6 +1361,49 @@ pub struct Stream {
     pub socket_keepalive: bool,
     /// Upstream proxy_socket_rcvbuf and proxy_socket_sndbuf.
     pub upstream_socket: Buffers,
+    /// Local address of upstream connections (proxy_bind).
+    pub bind: Option<Template>,
+    /// Bytes per second from the client and from the upstream
+    /// (proxy_upload_rate, proxy_download_rate); `None`: unlimited.
+    pub upload_rate: Option<Template>,
+    pub download_rate: Option<Template>,
+    /// UDP datagrams per session (proxy_requests); 0: unlimited.
+    pub requests: u32,
+    /// TCP: pass on each side's end of data (proxy_half_close).
+    pub half_close: bool,
+    /// set steps: (set variable index, value), in order.
+    pub sets: Box<[(u32, Template)]>,
+    /// Content of the session instead of proxying.
+    pub content: StreamContent,
+}
+
+/// What a stream session does once admitted.
+#[derive(Debug)]
+pub enum StreamContent {
+    /// proxy_pass through the routes.
+    Proxy,
+    /// return: the text, then close.
+    Return(Template),
+    /// pass: hand the connection to the listener at the address.
+    Pass(Template),
+}
+
+/// A size as nginx ngx_parse_size reads it: digits with an optional k or m
+/// suffix, either case. `None` when it is not one.
+pub fn parse_size(v: &[u8]) -> Option<u64> {
+    let (digits, scale) = match v.last()? {
+        b'k' | b'K' => (&v[..v.len() - 1], 1024),
+        b'm' | b'M' => (&v[..v.len() - 1], 1024 * 1024),
+        _ => (v, 1),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits)
+        .ok()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(scale)
 }
 
 #[derive(Debug)]
@@ -1388,8 +1431,52 @@ impl Stream {
     }
 }
 
-fn stream(s: &ir::Stream, at: &str) -> Result<Stream, BuildError> {
+fn stream(
+    s: &ir::Stream,
+    at: &str,
+    names: &[Box<str>],
+    set_vars: usize,
+) -> Result<Stream, BuildError> {
     let err = |field: String, error: String| BuildError::Field { field, error };
+    let template = |v: &str, field: &str| {
+        Template::parse_in(v, names).map_err(|e| err(format!("{at}.{field}"), e))
+    };
+    let optional = |v: &str, field: &str| -> Result<Option<Template>, BuildError> {
+        if v.is_empty() {
+            Ok(None)
+        } else {
+            template(v, field).map(Some)
+        }
+    };
+    let sets = s
+        .sets
+        .iter()
+        .enumerate()
+        .map(|(i, set)| {
+            let var = names
+                .iter()
+                .position(|n| **n == *set.name)
+                .filter(|&v| v < set_vars)
+                .ok_or_else(|| {
+                    err(
+                        format!("{at}.sets[{i}].name"),
+                        format!("${} is not a set variable", set.name),
+                    )
+                })?;
+            Ok((
+                var as u32,
+                template(&set.value, &format!("sets[{i}].value"))?,
+            ))
+        })
+        .collect::<Result<_, BuildError>>()?;
+    // validate() rules out return_text with pass, and pass for UDP.
+    let content = if let Some(t) = &s.return_text {
+        StreamContent::Return(template(t, "return_text")?)
+    } else if !s.pass.is_empty() {
+        StreamContent::Pass(template(&s.pass, "pass")?)
+    } else {
+        StreamContent::Proxy
+    };
     let addrs = resolve(&s.address).map_err(|e| err(format!("{at}.address"), e))?;
     let routes = s
         .routes
@@ -1450,6 +1537,13 @@ fn stream(s: &ir::Stream, at: &str) -> Result<Stream, BuildError> {
         tries: s.tries,
         next_timeout: opt_ms(s.next_upstream_timeout_ms),
         socket_keepalive: s.socket_keepalive,
+        bind: optional(&s.bind, "bind")?,
+        upload_rate: optional(&s.upload_rate, "upload_rate")?,
+        download_rate: optional(&s.download_rate, "download_rate")?,
+        requests: s.requests,
+        half_close: s.half_close,
+        sets,
+        content,
     })
 }
 
@@ -1831,7 +1925,7 @@ impl Runtime {
             .streams
             .iter()
             .enumerate()
-            .map(|(i, s)| stream(s, &format!("streams[{i}]")))
+            .map(|(i, s)| stream(s, &format!("streams[{i}]"), &names, snap.variables.len()))
             .collect::<Result<_, _>>()?;
         let cache_zones = snap
             .cache_zones
