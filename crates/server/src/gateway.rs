@@ -552,12 +552,14 @@ impl Conn {
                 out.push(b',');
                 out.extend_from_slice(body);
             }
-            GatewayProtocol::Uwsgi => match u16::try_from(params.len()) {
+            // uwsgi_string counts in the packet size, after the parameters.
+            GatewayProtocol::Uwsgi => match u16::try_from(params.len() + g.uwsgi_string.len()) {
                 Ok(n) => {
                     out.push(0);
                     out.extend_from_slice(&n.to_le_bytes());
                     out.push(0);
                     out.extend_from_slice(&params);
+                    out.extend_from_slice(&g.uwsgi_string);
                     out.extend_from_slice(body);
                 }
                 Err(_) => fits = false,

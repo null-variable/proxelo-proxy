@@ -278,8 +278,7 @@ mod tests {
                 "127.0.0.1:0".parse().unwrap(),
                 false,
                 0,
-                false,
-                Default::default(),
+                &Default::default(),
             )
             .unwrap();
             let addr = l.local_addr().unwrap();

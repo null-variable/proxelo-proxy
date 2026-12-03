@@ -34,7 +34,7 @@ fn serve(
     rt.spawn(async move {
         let l = tokio::net::TcpListener::from_std(l).unwrap();
         loop {
-            let (s, _) = l.accept().await.unwrap();
+            let (s, peer) = l.accept().await.unwrap();
             let count = count.clone();
             let tls = tls.clone();
             tokio::spawn(async move {
@@ -59,6 +59,7 @@ fn serve(
                 while let Some(Ok((req, mut respond))) = c.accept().await {
                     count.fetch_add(1, Ordering::SeqCst);
                     let sni = sni.clone();
+                    let peer = peer;
                     tokio::spawn(async move {
                         let mut body = req.into_body();
                         while let Some(d) = body.data().await {
@@ -66,7 +67,7 @@ fn serve(
                         }
                         let resp = http::Response::builder().status(status).body(()).unwrap();
                         let mut send = respond.send_response(resp, false).unwrap();
-                        send.send_data(Bytes::from(format!("from {status}{sni}")), true)
+                        send.send_data(Bytes::from(format!("from {status}{sni} by {peer}")), true)
                             .unwrap();
                     });
                 }
@@ -88,6 +89,16 @@ fn start_tls(
     ups: &[SocketAddr],
     next: &[NextUpstream],
     tls: Option<ir::UpstreamTls>,
+) -> SocketAddr {
+    start_with(rt, ups, next, tls, "")
+}
+
+fn start_with(
+    rt: &tokio::runtime::Handle,
+    ups: &[SocketAddr],
+    next: &[NextUpstream],
+    tls: Option<ir::UpstreamTls>,
+    bind: &str,
 ) -> SocketAddr {
     let addr = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -115,6 +126,7 @@ fn start_tls(
                         proxy: Some(ProxyAction {
                             upstream: 0,
                             next_upstream: next.iter().map(|n| *n as i32).collect(),
+                            bind: bind.into(),
                             ..Default::default()
                         }),
                     })),
@@ -247,4 +259,24 @@ fn grpcs_upstream() {
         assert!(r.starts_with("HTTP/1.1 502"), "{r}");
     });
     assert_eq!(seen.load(Ordering::SeqCst), 1);
+}
+
+/// grpc_bind: the upstream connection comes from the bound address, and
+/// the connection is kept for the requests after it.
+#[test]
+fn bind_local_address() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (up, seen) = upstream(rt.handle(), 200);
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let local = format!("127.0.0.1:{port}");
+    let addr = start_with(rt.handle(), &[up], &[], None, &local);
+    for _ in 0..2 {
+        let got = rt.block_on(request(addr, "POST"));
+        assert!(got.contains(&format!("by {local}\r\n")), "{got}");
+    }
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
 }

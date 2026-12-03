@@ -217,13 +217,22 @@ fn tls_version(v: listener_tls::Version, default: u16) -> u16 {
     }
 }
 
-fn upstream_tls(t: &ir::UpstreamTls, at: &str) -> Result<UpstreamTls, BuildError> {
-    if let Some(p) = t.alpn.iter().find(|p| p.is_empty() || p.len() > 255) {
+/// ALPN protocol names in the wire format: each with its length byte.
+fn alpn_wire(names: &[String], at: &str) -> Result<Box<[u8]>, BuildError> {
+    if let Some(p) = names.iter().find(|p| p.is_empty() || p.len() > 255) {
         return Err(BuildError::Field {
             field: format!("{at}.alpn"),
             error: format!("{p:?} must have 1 to 255 bytes"),
         });
     }
+    Ok(names
+        .iter()
+        .flat_map(|p| std::iter::once(p.len() as u8).chain(p.bytes()))
+        .collect())
+}
+
+fn upstream_tls(t: &ir::UpstreamTls, at: &str) -> Result<UpstreamTls, BuildError> {
+    let alpn = alpn_wire(&t.alpn, at)?;
     Ok(UpstreamTls {
         server_name: t.server_name.as_str().into(),
         sni: t.sni,
@@ -241,11 +250,7 @@ fn upstream_tls(t: &ir::UpstreamTls, at: &str) -> Result<UpstreamTls, BuildError
         ciphersuites: t.ciphersuites.as_str().into(),
         crl: t.crl.as_str().into(),
         session_reuse: !t.no_session_reuse,
-        alpn: t
-            .alpn
-            .iter()
-            .flat_map(|p| std::iter::once(p.len() as u8).chain(p.bytes()))
-            .collect(),
+        alpn,
         conf_commands: conf_commands(&t.conf_commands),
     })
 }
@@ -308,7 +313,7 @@ pub struct Listener {
 }
 
 /// Options of a listening socket and the connections it accepts (nginx
-/// listen so_keepalive and ipv6only).
+/// listen so_keepalive, ipv6only, fastopen, deferred and multipath).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SocketOpts {
     /// `Some(false)` turns SO_KEEPALIVE off; `None` keeps the system's.
@@ -322,10 +327,21 @@ pub struct SocketOpts {
     pub dual_stack: bool,
     /// listen rcvbuf= and sndbuf=, set on the listening socket.
     pub buffers: Buffers,
+    /// TCP Fast Open queue length; 0: off.
+    pub fast_open: u32,
+    /// Linux TCP_DEFER_ACCEPT.
+    pub deferred: bool,
+    /// Linux Multipath TCP.
+    pub multipath: bool,
 }
 
 impl SocketOpts {
-    fn build(k: Option<&ir::SoKeepalive>, dual_stack: bool, b: Option<&ir::SocketBuffers>) -> Self {
+    fn build(
+        k: Option<&ir::SoKeepalive>,
+        dual_stack: bool,
+        b: Option<&ir::SocketBuffers>,
+        (fast_open, deferred, multipath): (u32, bool, bool),
+    ) -> Self {
         let secs = |s: u32| (s != 0).then(|| Duration::from_secs(u64::from(s)));
         SocketOpts {
             keepalive: k.map(|k| k.on),
@@ -334,6 +350,9 @@ impl SocketOpts {
             keep_count: k.and_then(|k| (k.count != 0).then_some(k.count)),
             dual_stack,
             buffers: Buffers::build(b),
+            fast_open,
+            deferred,
+            multipath,
         }
     }
 }
@@ -617,6 +636,8 @@ pub struct Gateway {
     /// FastCGI: stderr holding one of these before the response head ends
     /// fails the attempt (nginx fastcgi_catch_stderr).
     pub catch_stderr: Box<[Box<[u8]>]>,
+    /// uwsgi: bytes after the parameters, before the body (uwsgi_string).
+    pub uwsgi_string: Box<[u8]>,
 }
 
 #[derive(Debug)]
@@ -1375,6 +1396,11 @@ pub struct Stream {
     pub sets: Box<[(u32, Template)]>,
     /// Content of the session instead of proxying.
     pub content: StreamContent,
+    /// With tls: the ALPN protocols accepted, in the wire format
+    /// (ssl_alpn); empty: ALPN is not answered.
+    pub alpn: Box<[u8]>,
+    /// With tls: every handshake fails (ssl_reject_handshake).
+    pub reject_handshake: bool,
 }
 
 /// What a stream session does once admitted.
@@ -1506,7 +1532,12 @@ fn stream(
         udp: s.udp,
         reuse_port: s.reuse_port,
         backlog: s.backlog,
-        socket: SocketOpts::build(s.so_keepalive.as_ref(), s.dual_stack, s.socket.as_ref()),
+        socket: SocketOpts::build(
+            s.so_keepalive.as_ref(),
+            s.dual_stack,
+            s.socket.as_ref(),
+            (s.fast_open, s.deferred, s.multipath),
+        ),
         upstream_socket: Buffers::build(s.upstream_socket.as_ref()),
         accept_proxy_protocol: s.accept_proxy_protocol,
         proxy_protocol_timeout: ms(s.proxy_protocol_timeout_ms, Duration::from_secs(30)),
@@ -1525,6 +1556,8 @@ fn stream(
             .transpose()
             .map_err(|e| err(format!("{at}.tls"), e))?,
         ssl_preread: s.ssl_preread,
+        alpn: alpn_wire(&s.alpn, at)?,
+        reject_handshake: s.reject_handshake,
         routes,
         rules: access::rules(&s.rules).map_err(|(f, e)| err(format!("{at}.{f}"), e))?,
         conn_limits: s.conn_limits.clone().into(),
@@ -1582,7 +1615,12 @@ impl Runtime {
                 addrs,
                 reuse_port: l.reuse_port,
                 backlog: l.backlog,
-                socket: SocketOpts::build(l.so_keepalive.as_ref(), l.dual_stack, l.socket.as_ref()),
+                socket: SocketOpts::build(
+                    l.so_keepalive.as_ref(),
+                    l.dual_stack,
+                    l.socket.as_ref(),
+                    (l.fast_open, l.deferred, l.multipath),
+                ),
                 proxy_protocol: l.proxy_protocol,
                 tls,
                 http2: l.http2,
@@ -2350,6 +2388,7 @@ impl SiteBuilder<'_> {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.as_bytes().into())
                 .collect(),
+            uwsgi_string: g.uwsgi_string.as_bytes().into(),
         })
     }
 

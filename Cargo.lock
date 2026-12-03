@@ -680,7 +680,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1979,8 +1979,8 @@ dependencies = [
 
 [[package]]
 name = "proxelo-api"
-version = "0.59.0"
-source = "git+https://github.com/null-variable/proxelo-api?tag=v0.59.0#7689faa13e0a1795893f6696328d9d4ab31677e9"
+version = "0.60.0"
+source = "git+https://github.com/null-variable/proxelo-api?tag=v0.60.0#bc853739fb0b284444bfde688bccab614bf20f32"
 dependencies = [
  "prost",
  "protox",
@@ -2042,6 +2042,7 @@ dependencies = [
  "proxelo-http1",
  "proxelo-ossl",
  "proxelo-snapshot",
+ "proxelo-sockopt",
  "quinn",
  "rustix",
  "rustls",
@@ -2067,6 +2068,13 @@ dependencies = [
  "prost",
  "proxelo-api",
  "serde_json",
+]
+
+[[package]]
+name = "proxelo-sockopt"
+version = "0.0.1"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -2180,7 +2188,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2352,7 +2360,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2644,7 +2652,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3356,7 +3364,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

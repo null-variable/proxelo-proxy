@@ -227,14 +227,8 @@ impl Listeners {
                         Kind::Udp | Kind::Quic => {
                             bind_udp(addr, reuse_port, socket.dual_stack).map(Socket::Udp)
                         }
-                        _ => bind(
-                            addr,
-                            reuse_port || self.per_worker,
-                            backlog,
-                            socket.dual_stack,
-                            socket.buffers,
-                        )
-                        .map(Socket::Tcp),
+                        _ => bind(addr, reuse_port || self.per_worker, backlog, &socket)
+                            .map(Socket::Tcp),
                     };
                     match s {
                         Ok(s) => sockets.push(s),

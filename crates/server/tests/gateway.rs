@@ -400,6 +400,7 @@ fn body_in_file() {
 }
 
 /// uwsgis://: the uwsgi packet goes over TLS when the upstream has it.
+/// uwsgi_string follows the parameters inside the packet size.
 #[test]
 fn uwsgi_over_tls() {
     use openssl::pkey::PKey;
@@ -429,7 +430,13 @@ fn uwsgi_over_tls() {
             s.read_exact(&mut vars).unwrap();
             let mut i = 0;
             let mut uri = String::new();
+            let mut extra = String::new();
             while i < vars.len() {
+                if !vars[i..].starts_with(&[11, 0]) && !vars[i..].starts_with(&[3, 0]) {
+                    // Not a parameter: the rest is uwsgi_string.
+                    extra = String::from_utf8_lossy(&vars[i..]).into_owned();
+                    break;
+                }
                 let field = |i: &mut usize| {
                     let n = usize::from(u16::from_le_bytes([vars[*i], vars[*i + 1]]));
                     *i += 2 + n;
@@ -440,7 +447,7 @@ fn uwsgi_over_tls() {
                     uri = v;
                 }
             }
-            let body = format!("tls uwsgi {uri}");
+            let body = format!("tls uwsgi {uri}{extra}");
             let _ = write!(
                 s,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -460,17 +467,22 @@ fn uwsgi_over_tls() {
         ..Default::default()
     }];
     let tmp = std::env::temp_dir().join(format!("pxl-uwsgis-{}", std::process::id()));
-    let snap = |tls| {
+    let snap = |tls, g: &ir::GatewayAction| {
         let mut s = snapshot(up, tmp.to_str().unwrap(), vec![route("/", g.clone(), None)]);
         s.upstreams[0].tls = tls;
         s
     };
-    let (addr, _server) = start(&snap(Some(ir::UpstreamTls::default())));
+    let (addr, _server) = start(&snap(Some(ir::UpstreamTls::default()), &g));
     let (head, body) = get(addr, "GET", "/app?x=1");
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert_eq!(body, "tls uwsgi /app?x=1");
+    g.uwsgi_string = " +extra".into();
+    let (addr, _server) = start(&snap(Some(ir::UpstreamTls::default()), &g));
+    let (head, body) = get(addr, "GET", "/app?x=1");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, "tls uwsgi /app?x=1 +extra");
     // Without TLS the TLS server sees no handshake.
-    let (addr, _server) = start(&snap(None));
+    let (addr, _server) = start(&snap(None, &g));
     let (head, _) = get(addr, "GET", "/app");
     assert!(head.starts_with("HTTP/1.1 502"), "{head}");
 }

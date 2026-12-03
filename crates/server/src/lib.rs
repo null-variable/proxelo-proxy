@@ -447,23 +447,48 @@ pub fn bind(
     addr: SocketAddr,
     reuse_port: bool,
     backlog: u32,
-    dual_stack: bool,
-    buffers: proxelo_snapshot::Buffers,
+    opts: &proxelo_snapshot::SocketOpts,
 ) -> std::io::Result<TcpListener> {
-    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-    set_buffers(&socket, buffers);
+    let socket = Socket::new(
+        Domain::for_address(addr),
+        Type::STREAM,
+        Some(protocol(opts)),
+    )?;
+    set_buffers(&socket, opts.buffers);
     socket.set_reuse_address(true)?;
     if reuse_port {
         socket.set_reuse_port(true)?;
     }
     if addr.is_ipv6() {
-        socket.set_only_v6(!dual_stack)?;
+        socket.set_only_v6(!opts.dual_stack)?;
     }
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     let backlog = if backlog == 0 { 511 } else { backlog };
     socket.listen(i32::try_from(backlog).unwrap_or(i32::MAX))?;
+    // nginx sets both after listen(), and only warns when they fail.
+    if opts.fast_open != 0
+        && let Err(e) = proxelo_sockopt::set_fast_open(&socket, opts.fast_open)
+    {
+        eprintln!("setsockopt(TCP_FASTOPEN) for {addr} failed, ignored: {e}");
+    }
+    if opts.deferred
+        && let Err(e) = proxelo_sockopt::set_deferred(&socket, true)
+    {
+        eprintln!("setsockopt(TCP_DEFER_ACCEPT) for {addr} failed, ignored: {e}");
+    }
     Ok(socket.into())
+}
+
+/// MPTCP for listen multipath on Linux; plain TCP otherwise, which nginx
+/// refuses to configure where IPPROTO_MPTCP is missing.
+fn protocol(opts: &proxelo_snapshot::SocketOpts) -> Protocol {
+    #[cfg(target_os = "linux")]
+    if opts.multipath {
+        return Protocol::MPTCP;
+    }
+    let _ = opts;
+    Protocol::TCP
 }
 
 #[cfg(test)]
@@ -481,8 +506,7 @@ mod tests {
             keep_idle: Some(Duration::from_secs(30)),
             keep_interval: Some(Duration::from_secs(5)),
             keep_count: Some(3),
-            dual_stack: false,
-            buffers: proxelo_snapshot::Buffers::default(),
+            ..Default::default()
         };
         set_keepalive(&s, &opts);
         let r = socket2::SockRef::from(&s);
@@ -507,7 +531,11 @@ mod tests {
             rcvbuf: 32768,
             sndbuf: 49152,
         };
-        let l = bind("127.0.0.1:0".parse().unwrap(), false, 0, false, b).unwrap();
+        let opts = proxelo_snapshot::SocketOpts {
+            buffers: b,
+            ..Default::default()
+        };
+        let l = bind("127.0.0.1:0".parse().unwrap(), false, 0, &opts).unwrap();
         let r = socket2::SockRef::from(&l);
         // Linux doubles the size it is given.
         let (rcv, snd) = (r.recv_buffer_size().unwrap(), r.send_buffer_size().unwrap());
@@ -546,24 +574,50 @@ mod tests {
 
     #[test]
     fn ipv6only() {
-        let Ok(s) = bind(
-            "[::]:0".parse().unwrap(),
-            false,
-            0,
-            true,
-            Default::default(),
-        ) else {
+        let dual = proxelo_snapshot::SocketOpts {
+            dual_stack: true,
+            ..Default::default()
+        };
+        let Ok(s) = bind("[::]:0".parse().unwrap(), false, 0, &dual) else {
             return; // No IPv6 here.
         };
         assert!(!Socket::from(s).only_v6().unwrap());
-        let s = bind(
-            "[::]:0".parse().unwrap(),
+        let s = bind("[::]:0".parse().unwrap(), false, 0, &Default::default()).unwrap();
+        assert!(Socket::from(s).only_v6().unwrap());
+    }
+
+    #[test]
+    fn fast_open_and_deferred() {
+        let opts = proxelo_snapshot::SocketOpts {
+            fast_open: 16,
+            deferred: true,
+            ..Default::default()
+        };
+        let l = bind("127.0.0.1:0".parse().unwrap(), false, 0, &opts).unwrap();
+        assert!(proxelo_sockopt::fast_open(&l).unwrap() != 0);
+        #[cfg(target_os = "linux")]
+        assert!(proxelo_sockopt::deferred(&l).unwrap() >= 1);
+        let l = bind(
+            "127.0.0.1:0".parse().unwrap(),
             false,
             0,
-            false,
-            Default::default(),
+            &Default::default(),
         )
         .unwrap();
-        assert!(Socket::from(s).only_v6().unwrap());
+        assert_eq!(proxelo_sockopt::fast_open(&l).unwrap(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multipath() {
+        let opts = proxelo_snapshot::SocketOpts {
+            multipath: true,
+            ..Default::default()
+        };
+        // Kernels without MPTCP refuse the socket.
+        let Ok(l) = bind("127.0.0.1:0".parse().unwrap(), false, 0, &opts) else {
+            return;
+        };
+        assert_eq!(Socket::from(l).protocol().unwrap(), Some(Protocol::MPTCP));
     }
 }

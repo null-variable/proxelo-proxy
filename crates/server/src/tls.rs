@@ -240,6 +240,12 @@ fn alpn<'a>(ssl: &mut SslRef, client: &'a [u8], http2: bool) -> Result<&'a [u8],
 }
 
 /// Splits an ALPN protocol list (length-prefixed names).
+/// The server's first protocol the client also offers, taken from the
+/// client's list, as SSL_select_next_proto chooses (stream ssl_alpn).
+fn stream_alpn<'a>(ours: &[u8], client: &'a [u8]) -> Option<&'a [u8]> {
+    protocols(ours).find_map(|p| protocols(client).find(|&c| c == p))
+}
+
 fn protocols(mut list: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
         let (&n, rest) = list.split_first()?;
@@ -333,7 +339,8 @@ pub(crate) fn build(rt: &Arc<Runtime>) -> Result<Box<[Option<Acceptor>]>, String
 }
 
 /// Builds the contexts of streams that terminate TLS, indexed like
-/// `rt.streams`. They offer no ALPN protocol.
+/// `rt.streams`. ALPN picks the stream's first protocol the client offers
+/// (ssl_alpn), with none configured it is not answered.
 pub(crate) fn build_streams(rt: &Runtime) -> Result<Box<[Option<SslContext>]>, String> {
     rt.streams
         .iter()
@@ -344,7 +351,21 @@ pub(crate) fn build_streams(rt: &Runtime) -> Result<Box<[Option<SslContext>]>, S
             };
             let cert = t.default_certificate.map(|c| &rt.certificates[c as usize]);
             let mut b = context(t, false, cert).map_err(|e| format!("streams[{i}].tls: {e}"))?;
-            b.set_alpn_select_callback(|_, _| Err(AlpnError::NOACK));
+            if s.reject_handshake {
+                // nginx ssl_reject_handshake, with or without a name.
+                b.set_servername_callback(|_, alert| {
+                    *alert = SslAlert::UNRECOGNIZED_NAME;
+                    Err(SniError::ALERT_FATAL)
+                });
+            }
+            if s.alpn.is_empty() {
+                b.set_alpn_select_callback(|_, _| Err(AlpnError::NOACK));
+            } else {
+                let ours = s.alpn.clone();
+                b.set_alpn_select_callback(move |_, client| {
+                    stream_alpn(&ours, client).ok_or(AlpnError::ALERT_FATAL)
+                });
+            }
             Ok(Some(b.build()))
         })
         .collect()

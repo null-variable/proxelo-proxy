@@ -821,3 +821,135 @@ fn upstream_alpn_and_conf_commands() {
     let err = listeners.apply(&server, rt).unwrap_err().to_string();
     assert!(err.contains("NoSuchCommand"), "{err}");
 }
+
+/// A TLS stream that returns "hi" after the handshake.
+fn tls_stream(s: ir::Stream) -> SocketAddr {
+    let addr = free_addr();
+    start(&ir::Snapshot {
+        revision: 1,
+        streams: vec![ir::Stream {
+            address: addr.to_string(),
+            return_text: Some("hi".into()),
+            ..s
+        }],
+        certificates: vec![certificate()],
+        ..Default::default()
+    });
+    addr
+}
+
+/// Handshakes with a stream offering `alpn`; the protocol chosen or the
+/// handshake error.
+fn stream_handshake(addr: SocketAddr, alpn: &[u8], sni: Option<&str>) -> Result<String, String> {
+    let mut c = connector();
+    if !alpn.is_empty() {
+        c.set_alpn_protos(alpn).unwrap();
+    }
+    let ssl = ssl_for(&c.build(), sni);
+    let tcp = TcpStream::connect(addr).unwrap();
+    let mut s = ssl.connect(tcp).map_err(|e| match e {
+        HandshakeError::Failure(m) => m.error().to_string(),
+        e => e.to_string(),
+    })?;
+    let got = s
+        .ssl()
+        .selected_alpn_protocol()
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .unwrap_or_default();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    Ok(format!("{got}:{out}"))
+}
+
+/// stream ssl_alpn picks the server's first protocol the client offers and
+/// fails a client offering none; without it ALPN is not answered.
+#[test]
+fn stream_alpn() {
+    let tls = ListenerTls {
+        default_certificate: Some(0),
+        ..Default::default()
+    };
+    let on = tls_stream(ir::Stream {
+        tls: Some(tls.clone()),
+        alpn: vec!["b".into(), "a".into()],
+        ..Default::default()
+    });
+    assert_eq!(stream_handshake(on, b"\x01a\x01b", None).unwrap(), "b:hi");
+    assert_eq!(stream_handshake(on, b"\x01a\x01c", None).unwrap(), "a:hi");
+    let e = stream_handshake(on, b"\x01c", None).unwrap_err();
+    assert!(e.contains("no application protocol"), "{e}");
+    // A client offering no ALPN is not refused.
+    assert_eq!(stream_handshake(on, b"", None).unwrap(), ":hi");
+    let off = tls_stream(ir::Stream {
+        tls: Some(tls),
+        ..Default::default()
+    });
+    assert_eq!(stream_handshake(off, b"\x01a", None).unwrap(), ":hi");
+}
+
+/// stream ssl_reject_handshake: every handshake fails with
+/// unrecognized_name, with or without SNI, and no certificate is needed.
+#[test]
+fn stream_reject_handshake() {
+    let addr = tls_stream(ir::Stream {
+        tls: Some(ListenerTls::default()),
+        reject_handshake: true,
+        ..Default::default()
+    });
+    for sni in [Some("example.com"), None] {
+        let e = stream_handshake(addr, b"", sni).unwrap_err();
+        assert!(e.contains("unrecognized name"), "{sni:?}: {e}");
+    }
+}
+
+/// Stream ALPN and handshake rejection need TLS; a TLS stream needs a
+/// certificate unless it rejects every handshake.
+#[test]
+fn stream_tls_validation() {
+    let snap = |s: ir::Stream| ir::Snapshot {
+        revision: 1,
+        streams: vec![ir::Stream {
+            address: "127.0.0.1:1".into(),
+            return_text: Some(String::new()),
+            ..s
+        }],
+        ..Default::default()
+    };
+    for (s, want) in [
+        (
+            ir::Stream {
+                alpn: vec!["a".into()],
+                ..Default::default()
+            },
+            "streams[0].alpn",
+        ),
+        (
+            ir::Stream {
+                reject_handshake: true,
+                ..Default::default()
+            },
+            "streams[0].reject_handshake",
+        ),
+        (
+            ir::Stream {
+                tls: Some(ListenerTls::default()),
+                ..Default::default()
+            },
+            "streams[0].tls.default_certificate",
+        ),
+    ] {
+        let e = proxelo_snapshot::validate(&snap(s))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(want), "{e}");
+    }
+    let s = snap(ir::Stream {
+        tls: Some(ListenerTls::default()),
+        reject_handshake: true,
+        alpn: vec![String::new()],
+        ..Default::default()
+    });
+    proxelo_snapshot::validate(&s).unwrap();
+    let e = Runtime::build(&s).unwrap_err().to_string();
+    assert!(e.contains("streams[0].alpn"), "{e}");
+}

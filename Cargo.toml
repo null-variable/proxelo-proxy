@@ -10,7 +10,7 @@ repository = "https://github.com/null-variable/proxelo-proxy"
 publish = false
 
 [workspace.dependencies]
-proxelo-api = { git = "https://github.com/null-variable/proxelo-api", tag = "v0.59.0" }
+proxelo-api = { git = "https://github.com/null-variable/proxelo-api", tag = "v0.60.0" }
 prost = "0.14"
 arc-swap = "1.9"
 cel = { version = "0.16", default-features = false }
@@ -47,6 +47,7 @@ proxelo-http1 = { path = "crates/http1" }
 proxelo-ossl = { path = "crates/ossl" }
 proxelo-server = { path = "crates/server" }
 proxelo-snapshot = { path = "crates/snapshot" }
+proxelo-sockopt = { path = "crates/sockopt" }
 proxelo-sync = { path = "crates/sync" }
 
 [workspace.lints.rust]

@@ -460,7 +460,17 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
         if st.tls.is_some() && st.ssl_preread {
             return field(format!("{at}.ssl_preread"), "conflicts with tls");
         }
+        if st.tls.is_none() && (st.reject_handshake || !st.alpn.is_empty()) {
+            let f = if st.reject_handshake {
+                "reject_handshake"
+            } else {
+                "alpn"
+            };
+            return field(format!("{at}.{f}"), "needs tls");
+        }
+        // A stream rejecting every handshake needs no certificate.
         if let Some(t) = &st.tls
+            && (!st.reject_handshake || t.default_certificate.is_some())
             && t.default_certificate.is_none_or(|c| c as usize >= certs)
         {
             return field(

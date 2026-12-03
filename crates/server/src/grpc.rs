@@ -89,9 +89,16 @@ impl AsyncRead for Chunked {
     }
 }
 
-/// The shared connection to target `i`, made when missing or closed; over
-/// TLS when the upstream has it (nginx grpcs://).
-async fn sender(ups: &State, i: usize, p: &Proxy) -> Result<SendRequest<Bytes>, u16> {
+/// The shared connection to target `i`, made when missing or closed, from
+/// `local` (grpc_bind; as with nginx keepalive, a live connection is used
+/// whatever it was bound to); over TLS when the upstream has it (nginx
+/// grpcs://).
+async fn sender(
+    ups: &State,
+    i: usize,
+    p: &Proxy,
+    local: Option<std::net::SocketAddr>,
+) -> Result<SendRequest<Bytes>, u16> {
     let pool = &ups.pools()[i];
     let mut slot = pool.h2.lock().await;
     if let Some(s) = slot.as_ref() {
@@ -102,7 +109,7 @@ async fn sender(ups: &State, i: usize, p: &Proxy) -> Result<SendRequest<Bytes>, 
         *slot = None;
     }
     let up = match ups
-        .connect_h2(i, p.connect_timeout, p.socket_keepalive, p.socket)
+        .connect_h2(i, p.connect_timeout, local, p.socket_keepalive, p.socket)
         .await
     {
         Ok(s) => s,
@@ -158,7 +165,8 @@ impl Conn {
             let pool = &ups.pools()[i];
             self.x.sent.upstream_addr = Some(pool.addr);
             let started = Instant::now();
-            let send = match sender(ups, i, p).await {
+            let local = crate::edits::bind(&mut self.x, route.edits.as_deref());
+            let send = match sender(ups, i, p, local).await {
                 Ok(s) => s,
                 Err(st) => {
                     ups.failed(i);

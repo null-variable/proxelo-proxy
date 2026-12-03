@@ -1166,10 +1166,11 @@ impl State {
         &self,
         i: usize,
         limit: Duration,
+        local: Option<SocketAddr>,
         keepalive: bool,
         buffers: proxelo_snapshot::Buffers,
     ) -> Result<UpStream, ConnectError> {
-        self.open(i, limit, None, keepalive, buffers, true).await
+        self.open(i, limit, local, keepalive, buffers, true).await
     }
 
     async fn open(

@@ -26,6 +26,7 @@ proxelo-http1.workspace = true
 proxelo-ossl.workspace = true
 proxelo-snapshot.workspace = true
 socket2.workspace = true
+proxelo-sockopt.workspace = true
 hickory-resolver.workspace = true
 rustix.workspace = true
 tokio.workspace = true
