@@ -683,12 +683,6 @@ impl Conn {
             self.x.alt_svc.extend_from_slice(b"\"; ma=86400\r\n");
             self.x.reset_extra();
         }
-        // ssl_verify_client: a missing or bad certificate answers 400,
-        // which error pages see as 496 or 495.
-        if let Some(code) = self.x.tls.as_ref().and_then(|t| t.client_error()) {
-            self.x.req.keep_alive = false;
-            return self.page(code).await;
-        }
         let site_index = match listener.site(self.x.host()) {
             Ok(Some(site)) => site,
             Ok(None) => return self.page(404).await,
@@ -697,6 +691,12 @@ impl Conn {
         done.site = Some(site_index);
         let site = &active.rt.sites[site_index as usize];
         self.x.http = std::sync::Arc::clone(&site.http);
+        // ssl_verify_client: a missing or bad certificate answers 400,
+        // which error pages see as 496 or 495, with the server's settings.
+        if let Some(code) = self.x.tls.as_ref().and_then(|t| t.client_error()) {
+            self.x.req.keep_alive = false;
+            return self.page(code).await;
+        }
         self.x.server_name.clear();
         self.x.server_name.extend_from_slice(&site.server_name);
         if site.redirect_https && !self.x.https() {
