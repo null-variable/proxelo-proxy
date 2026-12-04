@@ -115,13 +115,24 @@ impl std::error::Error for LoadError {}
 type Invalid = (String, &'static str);
 
 /// Checks of the routes of one site.
-struct SiteCheck {
+struct SiteCheck<'a> {
     upstreams: usize,
+    /// Which upstreams are dynamic, indexed like the snapshot's.
+    dynamic: &'a [bool],
     named: usize,
     logs: usize,
 }
 
-impl SiteCheck {
+/// A proxy target with a dynamic upstream, and only then.
+fn check_target(target: &str, upstream: u32, dynamic: &[bool]) -> Result<(), &'static str> {
+    match (target.is_empty(), dynamic[upstream as usize]) {
+        (true, true) => Err("needs a target"),
+        (false, false) => Err("must be dynamic with a target"),
+        _ => Ok(()),
+    }
+}
+
+impl SiteCheck<'_> {
     fn routes(&self, routes: &[IrRoute], at: &str, matched: bool) -> Result<(), Invalid> {
         for (i, r) in routes.iter().enumerate() {
             self.route(r, &format!("{at}[{i}]"), matched)?;
@@ -142,7 +153,12 @@ impl SiteCheck {
                 format!("{at}.action.{kind}.proxy.upstream"),
                 "no such upstream",
             )),
-            Some(_) => Ok(()),
+            Some(p) if !p.target.is_empty() => Err((
+                format!("{at}.action.{kind}.proxy.target"),
+                "is only for proxy actions",
+            )),
+            Some(p) => check_target(&p.target, p.upstream, self.dynamic)
+                .map_err(|e| (format!("{at}.action.{kind}.proxy.upstream"), e)),
         }
     }
 
@@ -180,6 +196,10 @@ impl SiteCheck {
             Some(action::Kind::Proxy(p)) if p.upstream as usize >= self.upstreams => {
                 return Err((format!("{at}.action.proxy.upstream"), "no such upstream"));
             }
+            Some(action::Kind::Proxy(p)) => {
+                check_target(&p.target, p.upstream, self.dynamic)
+                    .map_err(|e| (format!("{at}.action.proxy.upstream"), e))?;
+            }
             Some(action::Kind::Static(st)) => {
                 if let Some(t) = &st.try_files {
                     let at = format!("{at}.action.static.try_files");
@@ -199,7 +219,6 @@ impl SiteCheck {
                 }
             }
             Some(action::Kind::Return(r)) => check_return(r, format!("{at}.action.return"))?,
-            Some(action::Kind::Proxy(_)) => {}
             Some(action::Kind::Gateway(g)) => {
                 if route.cache.as_ref().is_some_and(|c| c.slice != 0) {
                     return Err((format!("{at}.cache.slice"), "gateway routes are not sliced"));
@@ -380,10 +399,21 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
     let sites = snap.sites.len();
     let listeners = snap.listeners.len();
     let upstreams = snap.upstreams.len();
+    let dynamic: Vec<bool> = snap.upstreams.iter().map(|u| u.dynamic).collect();
 
     let certs = snap.certificates.len();
     let logs = snap.access_logs.len();
     let field = |field: String, error| Err(LoadError::Field { field, error });
+    if let Some((u, _)) =
+        snap.upstreams.iter().enumerate().find(|(_, u)| {
+            u.dynamic && (!u.targets.is_empty() || u.discovered || u.sticky.is_some())
+        })
+    {
+        return field(
+            format!("upstreams[{u}].dynamic"),
+            "conflicts with targets, discovery and sticky",
+        );
+    }
     for (i, l) in snap.listeners.iter().enumerate() {
         if let Some(site) = l.default_site
             && site as usize >= sites
@@ -465,6 +495,9 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
             if route.upstream as usize >= upstreams {
                 return field(format!("{at}.routes[{r}].upstream"), "no such upstream");
             }
+            if let Err(e) = check_target(&route.target, route.upstream, &dynamic) {
+                return field(format!("{at}.routes[{r}].upstream"), e);
+            }
             if route
                 .server_names
                 .iter()
@@ -542,6 +575,7 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
         }
         let v = SiteCheck {
             upstreams,
+            dynamic: &dynamic,
             named: site.named_routes.len(),
             logs,
         };
@@ -569,7 +603,7 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
     if let Some(u) = snap
         .upstreams
         .iter()
-        .position(|u| u.targets.is_empty() && !u.discovered)
+        .position(|u| u.targets.is_empty() && !u.discovered && !u.dynamic)
     {
         return Err(LoadError::EmptyUpstream { upstream: u });
     }

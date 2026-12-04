@@ -315,10 +315,10 @@ impl<'s> Phases<'s> {
         }
         match action {
             Action::Return(r) => self.ret(x, r),
-            Action::Proxy(p) => Ok(Outcome::Proxy(*p)),
-            Action::Gateway(g) => Ok(Outcome::Pass(g.proxy)),
-            Action::Memcached(m) => Ok(Outcome::Pass(m.proxy)),
-            Action::Grpc(p) => Ok(Outcome::Pass(*p)),
+            Action::Proxy(p) => Ok(Outcome::Proxy(p.clone())),
+            Action::Gateway(g) => Ok(Outcome::Pass(g.proxy.clone())),
+            Action::Memcached(m) => Ok(Outcome::Pass(m.proxy.clone())),
+            Action::Grpc(p) => Ok(Outcome::Pass(p.clone())),
             Action::StubStatus => {
                 if matches!(x.req.method, Method::Get | Method::Head) {
                     Ok(Outcome::StubStatus)

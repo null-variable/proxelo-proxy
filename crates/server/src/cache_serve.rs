@@ -126,12 +126,14 @@ impl Conn {
         c: &Cache,
     ) -> Result<KeepAlive, u16> {
         let zone = active.caches[c.zone as usize].clone();
-        let up = &active.rt.upstreams[o.proxy().upstream as usize];
+        let p = o.proxy();
+        let up = &active.rt.upstreams[p.upstream as usize];
         self.x.proxy_host.clear();
-        match up.targets.first() {
+        match (&p.target, up.targets.first()) {
+            (Some(t), _) => crate::dynamic::expand(active, &mut self.x, p.upstream, t)?,
             _ if !up.host.is_empty() => self.x.proxy_host.extend_from_slice(up.host.as_bytes()),
-            Some(t) => self.x.proxy_host.extend_from_slice(t.name.as_bytes()),
-            None => {}
+            (_, Some(t)) => self.x.proxy_host.extend_from_slice(t.name.as_bytes()),
+            _ => {}
         }
         crate::vars::expand(&mut self.x, &c.key);
         let key: Box<[u8]> = self.x.tmpl.as_slice().into();

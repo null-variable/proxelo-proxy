@@ -16,6 +16,7 @@ mod compress;
 mod conn;
 mod dav;
 pub mod drain;
+mod dynamic;
 mod edits;
 mod exchange;
 mod fetch;
@@ -90,6 +91,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct Active {
     pub rt: Arc<Runtime>,
     upstreams: Box<[upstream::State]>,
+    /// Per-request proxy targets and their resolved states.
+    dynamic: dynamic::Cache,
     /// Indexed like `rt.listeners`.
     tls: Box<[Option<tls::Acceptor>]>,
     /// TLS of streams that terminate it, indexed like `rt.streams`.
@@ -419,6 +422,7 @@ fn build(
         zones,
         caches,
         upstreams,
+        dynamic: dynamic::Cache::new(&rt, shards),
         tls,
         stream_tls,
         quic,

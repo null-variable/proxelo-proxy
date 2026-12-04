@@ -20,7 +20,7 @@ use tokio::time::timeout;
 use crate::exchange::Exchange;
 use crate::io::Stream as Client;
 use crate::limits::Hold;
-use crate::upstream::{Choice, Picked, UpStream};
+use crate::upstream::{Choice, Picked, State, UpStream};
 use crate::{Active, HANDSHAKE_TIMEOUT, Server, log, metrics, tls};
 
 /// nginx preread_timeout and preread_buffer_size.
@@ -254,8 +254,14 @@ fn finish(active: &Active, s: &Stream, x: &mut Exchange, status: u16) {
     }
 }
 
-/// The upstream of the session's SNI name, or 500 when no route matches.
-fn route(s: &Stream, x: &Exchange) -> Result<u32, u16> {
+/// The upstream of the session's SNI name and its state, through the
+/// route's target when it has one; `Err` is the status, 500 when no route
+/// matches.
+async fn route<'a>(
+    active: &'a Active,
+    s: &Stream,
+    x: &mut Exchange,
+) -> Result<(u32, crate::dynamic::Ups<'a>), u16> {
     let name = x
         .tls
         .as_ref()
@@ -267,21 +273,22 @@ fn route(s: &Stream, x: &Exchange) -> Result<u32, u16> {
                 .map(|s| &s.preread_server_name[..])
                 .filter(|n| !n.is_empty())
         });
-    match s.upstream(name) {
-        Ok(Some(u)) => Ok(u),
-        _ => Err(500),
-    }
+    let (upstream, target) = match s.route(name) {
+        Ok(Some(r)) => (r.upstream, r.target.as_ref()),
+        _ => return Err(500),
+    };
+    crate::dynamic::upstream(active, x, upstream, target, false).await
 }
 
 /// Picks a target of `upstream` and connects, trying the next one on
 /// failure as nginx proxy_next_upstream does.
 async fn connect<'a>(
     x: &mut Exchange,
-    active: &'a Active,
+    active: &Active,
     s: &Stream,
     upstream: u32,
+    ups: &'a State,
 ) -> Result<(UpStream, Picked<'a>), u16> {
-    let ups = &active.upstreams[upstream as usize];
     crate::proxy::balancing_key(x, &active.rt.upstreams[upstream as usize]);
     let local = bind(x, s.bind.as_ref());
     let mut choice = Choice::default();
@@ -859,11 +866,11 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         }
         StreamContent::Proxy => {}
     }
-    let upstream = match route(s, x) {
+    let (upstream, ups) = match route(active, s, x).await {
         Ok(u) => u,
         Err(status) => return Ended::Status(status),
     };
-    let (mut up, mut picked) = match connect(x, active, s, upstream).await {
+    let (mut up, mut picked) = match connect(x, active, s, upstream, &ups).await {
         Ok(c) => c,
         Err(status) => return Ended::Status(status),
     };
@@ -951,11 +958,10 @@ async fn udp_session(
         StreamContent::Pass(_) => return 500,
         StreamContent::Proxy => {}
     }
-    let upstream = match route(s, x) {
+    let (upstream, ups) = match route(active, s, x).await {
         Ok(u) => u,
         Err(status) => return status,
     };
-    let ups = &active.upstreams[upstream as usize];
     crate::proxy::balancing_key(x, &active.rt.upstreams[upstream as usize]);
     let mut choice = Choice::default();
     let Some(picked) = ups.pick(&mut choice, &x.tmpl) else {

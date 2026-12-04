@@ -160,6 +160,9 @@ pub(crate) struct Exchange {
     pub gw_caps: Captures,
     /// $proxy_host of the upstream being proxied to.
     pub proxy_host: Vec<u8>,
+    /// The URI of a proxy target with variables, requested in place of
+    /// the client's; empty: none.
+    pub target_uri: Vec<u8>,
     /// $upstream_cache_status; empty when the route is not cached.
     pub cache_status: &'static [u8],
     /// $slice_range while a slice is fetched.
@@ -296,6 +299,7 @@ impl Exchange {
             body_len: None,
             gw_caps: Captures::default(),
             proxy_host: Vec::new(),
+            target_uri: Vec::new(),
             cache_status: b"",
             slice_range: Vec::new(),
             cache_cond: Vec::new(),
@@ -406,6 +410,7 @@ impl Exchange {
         self.path_info.clear();
         self.body_len = None;
         self.proxy_host.clear();
+        self.target_uri.clear();
         self.cache_status = b"";
         self.slice_range.clear();
         self.uri_changed = false;

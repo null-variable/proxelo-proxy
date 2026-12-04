@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use proxelo_snapshot::{Balancing, TimeMetric, Upstream};
+use proxelo_snapshot::{Balancing, Target, TimeMetric, Upstream};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
@@ -312,9 +312,9 @@ fn host_port(name: &str) -> (&[u8], &[u8]) {
 /// 160 points per weight unit and target address, each the CRC-32 of
 /// `host \0 port` and the previous point, as Cache::Memcached::Fast and
 /// nginx `hash ... consistent`. Equal points keep the first.
-fn ring(up: &Upstream, name_id: &[u32]) -> Box<[(u32, u32)]> {
+fn ring(targets: &[Target], name_id: &[u32]) -> Box<[(u32, u32)]> {
     let mut points = Vec::new();
-    for (i, t) in up.targets.iter().enumerate() {
+    for (i, t) in targets.iter().enumerate() {
         if t.backup {
             continue;
         }
@@ -345,6 +345,22 @@ impl State {
         reuse: &Reuse,
         certs: &[proxelo_snapshot::Certificate],
     ) -> Result<Self, String> {
+        let name = up.host.rsplit_once(':').map_or(&*up.host, |(h, _)| h);
+        Self::with_targets(up, &up.targets, &up.host, name, shards, reuse, certs)
+    }
+
+    /// `new` with `targets`, Host `host` and TLS name `name` in place of
+    /// the upstream's (a dynamic upstream's resolved addresses).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_targets(
+        up: &Upstream,
+        targets: &[Target],
+        host: &str,
+        name: &str,
+        shards: usize,
+        reuse: &Reuse,
+        certs: &[proxelo_snapshot::Certificate],
+    ) -> Result<Self, String> {
         let tls = match &up.tls {
             None => None,
             Some(t) => {
@@ -352,10 +368,7 @@ impl State {
                 let c =
                     crate::tls::connector(t, cert).map_err(|e| format!("{}.tls: {e}", up.id))?;
                 let name = if t.server_name.is_empty() {
-                    up.host
-                        .rsplit_once(':')
-                        .map_or(&*up.host, |(h, _)| h)
-                        .into()
+                    name.into()
                 } else {
                     t.server_name.clone()
                 };
@@ -363,11 +376,10 @@ impl State {
             }
         };
         let sessions = match &up.tls {
-            Some(t) if t.session_reuse => up.targets.iter().map(|_| Arc::default()).collect(),
+            Some(t) if t.session_reuse => targets.iter().map(|_| Arc::default()).collect(),
             _ => Box::default(),
         };
-        let pools = up
-            .targets
+        let pools = targets
             .iter()
             .map(|t| {
                 let key = (t.addr, up.keepalive_idle, up.keepalive_timeout);
@@ -381,8 +393,7 @@ impl State {
                 })
             })
             .collect();
-        let peers = up
-            .targets
+        let peers = targets
             .iter()
             .map(|t| {
                 reuse
@@ -392,13 +403,12 @@ impl State {
                     .unwrap_or_default()
             })
             .collect();
-        let weights: Box<[i64]> = up.targets.iter().map(|t| i64::from(t.weight)).collect();
+        let weights: Box<[i64]> = targets.iter().map(|t| i64::from(t.weight)).collect();
         let current = (0..shards)
             .map(|_| Mutex::new(vec![0; weights.len()].into()))
             .collect();
         let mut names: Vec<&str> = Vec::new();
-        let name_id: Box<[u32]> = up
-            .targets
+        let name_id: Box<[u32]> = targets
             .iter()
             .map(|t| match names.iter().position(|n| **n == *t.name) {
                 Some(i) => i as u32,
@@ -409,12 +419,11 @@ impl State {
             })
             .collect();
         let ring = if up.balancing == Balancing::HashConsistent {
-            ring(up, &name_id)
+            ring(targets, &name_id)
         } else {
             Box::default()
         };
-        let cookies = up
-            .targets
+        let cookies = targets
             .iter()
             .map(|t| {
                 let mut v = [0u8; 8];
@@ -434,30 +443,28 @@ impl State {
             _ => None,
         };
         // nginx does not track the health of a single server.
-        let single = up.targets.len() == 1;
+        let single = targets.len() == 1;
         Ok(Self {
             id: up.id.clone(),
             sessions,
             pools,
             peers,
-            total: up
-                .targets
+            total: targets
                 .iter()
                 .filter(|t| !t.backup)
                 .map(|t| i64::from(t.weight))
                 .sum(),
             weights,
-            backup: up.targets.iter().map(|t| t.backup).collect(),
-            down: up.targets.iter().map(|t| t.down).collect(),
-            max_conns: up.targets.iter().map(|t| t.max_conns).collect(),
-            slow_start_ms: up
-                .targets
+            backup: targets.iter().map(|t| t.backup).collect(),
+            down: targets.iter().map(|t| t.down).collect(),
+            max_conns: targets.iter().map(|t| t.max_conns).collect(),
+            slow_start_ms: targets
                 .iter()
                 .map(|t| t.slow_start.as_millis() as u64)
                 .collect(),
-            limited: up.targets.iter().any(|t| t.max_conns > 0),
+            limited: targets.iter().any(|t| t.max_conns > 0),
             name_id,
-            routes: up.targets.iter().map(|t| t.route.clone()).collect(),
+            routes: targets.iter().map(|t| t.route.clone()).collect(),
             cookies,
             learn,
             balancing: up.balancing,
@@ -468,7 +475,7 @@ impl State {
             keepalive: up.keepalive_idle > 0,
             keepalive_requests: up.keepalive_requests,
             keepalive_time: up.keepalive_time,
-            host: up.host.clone(),
+            host: host.into(),
             queue_size: up.queue_size,
             queue_timeout: up.queue_timeout,
             queued: AtomicU32::new(0),
@@ -1314,6 +1321,8 @@ mod tests {
             host: "".into(),
             max_fails: 1,
             fail_timeout: Duration::from_secs(10),
+            dynamic: false,
+            resolver: None,
         }
     }
 

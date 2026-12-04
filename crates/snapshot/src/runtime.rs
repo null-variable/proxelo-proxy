@@ -730,7 +730,7 @@ pub struct Memcached {
     pub gzip_flag: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Proxy {
     pub upstream: u32,
     pub connect_timeout: Duration,
@@ -758,6 +758,9 @@ pub struct Proxy {
     pub unbuffered: bool,
     /// proxy_pass_trailers.
     pub pass_trailers: bool,
+    /// proxy_pass with variables: the expanded host[:port][/uri]; the
+    /// upstream is dynamic.
+    pub target: Option<Arc<Template>>,
 }
 
 /// proxy_next_upstream conditions.
@@ -1054,6 +1057,10 @@ pub struct Upstream {
     pub max_fails: u32,
     pub fail_timeout: Duration,
     pub tls: Option<UpstreamTls>,
+    /// No fixed targets: proxy targets are resolved per request with
+    /// `resolver` (nginx proxy_pass with variables).
+    pub dynamic: bool,
+    pub resolver: Option<proxelo_api::snapshot::v1::Resolver>,
 }
 
 /// One address of a configured target. A host name with several addresses
@@ -1324,7 +1331,8 @@ fn sticky(s: &ir::Sticky, at: &str, names: &[Box<str>]) -> Result<Sticky, BuildE
     }))
 }
 
-fn proxy(p: &ir::ProxyAction) -> Proxy {
+/// A proxy action; `target` is its parsed target, from [`target`].
+fn proxy(p: &ir::ProxyAction, target: Option<Arc<Template>>) -> Proxy {
     Proxy {
         upstream: p.upstream,
         connect_timeout: ms(p.connect_timeout_ms, DEFAULT_TIMEOUT),
@@ -1342,6 +1350,7 @@ fn proxy(p: &ir::ProxyAction) -> Proxy {
         stream_body: p.no_request_buffering,
         unbuffered: p.no_buffering,
         pass_trailers: p.pass_trailers,
+        target,
     }
 }
 
@@ -1534,19 +1543,22 @@ pub struct StreamRoute {
     /// No names: matches every session.
     any: bool,
     pub upstream: u32,
+    /// proxy_pass with variables: the expanded host:port; the upstream is
+    /// dynamic.
+    pub target: Option<Template>,
 }
 
 impl Stream {
-    /// The upstream of the first route matching the lowercase SNI name.
-    pub fn upstream(&self, name: Option<&[u8]>) -> Result<Option<u32>, MatchError> {
+    /// The first route matching the lowercase SNI name.
+    pub fn route(&self, name: Option<&[u8]>) -> Result<Option<&StreamRoute>, MatchError> {
         for r in &self.routes {
             if r.any {
-                return Ok(Some(r.upstream));
+                return Ok(Some(r));
             }
             if let Some(n) = name
                 && r.names.find(n)?.is_some()
             {
-                return Ok(Some(r.upstream));
+                return Ok(Some(r));
             }
         }
         Ok(None)
@@ -1619,6 +1631,7 @@ fn stream(
                 names,
                 any: route.server_names.is_empty(),
                 upstream: route.upstream,
+                target: optional(&route.target, &format!("routes[{r}].target"))?,
             })
         })
         .collect::<Result<_, BuildError>>()?;
@@ -1930,6 +1943,8 @@ impl Runtime {
                 },
                 host: up.host.as_str().into(),
                 tls,
+                dynamic: up.dynamic,
+                resolver: up.resolver.clone(),
                 max_fails: up.max_fails,
                 fail_timeout: ms(up.fail_timeout_ms, Duration::from_secs(10)),
             });
@@ -2148,6 +2163,13 @@ impl SiteBuilder<'_> {
         Template::parse_in(s, self.names).map_err(|e| self.err(field, e))
     }
 
+    /// A proxy target template; empty: none.
+    fn target(&self, s: &str, field: &str) -> Result<Option<Arc<Template>>, BuildError> {
+        (!s.is_empty())
+            .then(|| self.template(s, field).map(Arc::new))
+            .transpose()
+    }
+
     /// Builds `c` into `compressions`; each setting is one entry.
     fn compression(
         &mut self,
@@ -2305,12 +2327,21 @@ impl SiteBuilder<'_> {
                     },
                 }
             }
-            Some(action::Kind::Proxy(p)) => Action::Proxy(proxy(p)),
+            Some(action::Kind::Proxy(p)) => Action::Proxy(proxy(
+                p,
+                self.target(&p.target, &format!("{at}.action.proxy.target"))?,
+            )),
             Some(action::Kind::Gateway(g)) => {
                 Action::Gateway(Box::new(self.gateway(g, &format!("{at}.action.gateway"))?))
             }
             Some(action::Kind::Memcached(m)) => Action::Memcached(Memcached {
-                proxy: proxy(m.proxy.as_ref().expect("validated")),
+                proxy: {
+                    let p = m.proxy.as_ref().expect("validated");
+                    proxy(
+                        p,
+                        self.target(&p.target, &format!("{at}.action.memcached.proxy.target"))?,
+                    )
+                },
                 key: if m.key.is_empty() {
                     None
                 } else {
@@ -2318,9 +2349,13 @@ impl SiteBuilder<'_> {
                 },
                 gzip_flag: m.gzip_flag,
             }),
-            Some(action::Kind::Grpc(g)) => {
-                Action::Grpc(proxy(g.proxy.as_ref().expect("validated")))
-            }
+            Some(action::Kind::Grpc(g)) => Action::Grpc({
+                let p = g.proxy.as_ref().expect("validated");
+                proxy(
+                    p,
+                    self.target(&p.target, &format!("{at}.action.grpc.proxy.target"))?,
+                )
+            }),
             Some(action::Kind::Return(r)) => {
                 Action::Return(self.ret(r, &format!("{at}.action.return"))?)
             }
@@ -2472,7 +2507,10 @@ impl SiteBuilder<'_> {
         };
         Ok(Gateway {
             protocol,
-            proxy: proxy(g.proxy.as_ref().expect("validated")),
+            proxy: {
+                let p = g.proxy.as_ref().expect("validated");
+                proxy(p, self.target(&p.target, &format!("{at}.proxy.target"))?)
+            },
             params,
             pass_request_headers: g.pass_request_headers,
             document_root: g.document_root.trim_end_matches('/').as_bytes().into(),

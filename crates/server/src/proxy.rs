@@ -103,7 +103,6 @@ impl Conn {
         p: &Proxy,
         route: &Route,
     ) -> Result<KeepAlive, u16> {
-        let ups = &active.upstreams[p.upstream as usize];
         let edits = route.edits.as_deref();
         let client_body = self.x.req.body != Body::None
             && !self.x.as_get
@@ -134,13 +133,17 @@ impl Conn {
         // tolerates repetition, unless the route allows non_idempotent.
         let replayable = (!client_body || self.x.spool.active)
             && (p.next.non_idempotent || idempotent(self.x.req.method));
+        // nginx resolves a target with variables once the body is read.
+        let (upstream, ups) =
+            crate::dynamic::upstream(active, &mut self.x, p.upstream, p.target.as_deref(), true)
+                .await?;
         let started = Instant::now();
         let mut choice = Choice {
-            prefer: self.sticky(active, p.upstream),
+            prefer: self.sticky(active, upstream),
             ..Default::default()
         };
         // The key of the hash methods, in `tmpl`.
-        self.balancing_key(active, p.upstream);
+        self.balancing_key(active, upstream);
         let mut queue_deadline = None;
         let mut tries = 0u32;
         let mut status = 502;
@@ -186,7 +189,7 @@ impl Conn {
                     // Nothing was sent, so any request may move on.
                     Err(ConnectError::Failed) => {
                         ups.failed(i);
-                        active.metrics.upstream_failure(p.upstream, i);
+                        active.metrics.upstream_failure(upstream, i);
                         status = 502;
                         if !p.next.error {
                             break;
@@ -195,7 +198,7 @@ impl Conn {
                     }
                     Err(ConnectError::TimedOut) => {
                         ups.failed(i);
-                        active.metrics.upstream_failure(p.upstream, i);
+                        active.metrics.upstream_failure(upstream, i);
                         status = 504;
                         if !p.next.timeout {
                             break;
@@ -206,7 +209,15 @@ impl Conn {
             };
             let reused = up.used > 0;
             self.x.sent.upstream_connect = Some(connect.elapsed().as_secs_f64());
-            let head = self.upstream_head(pool.addr, &ups.host, ups.keepalive, route);
+            // A target with variables sends its own host, as nginx
+            // $proxy_host.
+            let host = match &p.target {
+                Some(_) => String::from_utf8_lossy(&self.x.proxy_host)
+                    .into_owned()
+                    .into(),
+                None => std::borrow::Cow::Borrowed(&*ups.host),
+            };
+            let head = self.upstream_head(pool.addr, &host, ups.keepalive, route);
             let last =
                 !replayable || !ups.has_next(choice.tried) || (p.tries != 0 && tries >= p.tries);
             match self
@@ -232,15 +243,15 @@ impl Conn {
                         picked.reached(TimeMetric::Header);
                     }
                     self.keep_up_head();
-                    self.sticky_learn(active, p.upstream, i, true);
+                    self.sticky_learn(active, upstream, i, true);
                     if self.intercepts(p, route, st) {
-                        self.sticky_learn(active, p.upstream, i, false);
+                        self.sticky_learn(active, upstream, i, false);
                         active
                             .metrics
-                            .upstream_response(p.upstream, i, st, started.elapsed());
+                            .upstream_response(upstream, i, st, started.elapsed());
                         return Err(st);
                     }
-                    self.sticky_cookie(active, p.upstream, i);
+                    self.sticky_cookie(active, upstream, i);
                     up.used += 1;
                     let keep_up = ups.keepalive
                         && up.used < ups.keepalive_requests
@@ -253,12 +264,12 @@ impl Conn {
                         _ => (true, false),
                     };
                     if !relay {
-                        self.sticky_learn(active, p.upstream, i, false);
+                        self.sticky_learn(active, upstream, i, false);
                         // A stored entry answers; the upstream body is left.
                         self.x.sent.upstream_response = Some(connect.elapsed().as_secs_f64());
                         active
                             .metrics
-                            .upstream_response(p.upstream, i, st, started.elapsed());
+                            .upstream_response(upstream, i, st, started.elapsed());
                         return Ok(self.x.keeps_alive());
                     }
                     let (keep, complete) = if quiet {
@@ -278,8 +289,8 @@ impl Conn {
                     }
                     let took = started.elapsed();
                     self.x.sent.upstream_response = Some(connect.elapsed().as_secs_f64());
-                    active.metrics.upstream_response(p.upstream, i, st, took);
-                    self.sticky_learn(active, p.upstream, i, false);
+                    active.metrics.upstream_response(upstream, i, st, took);
+                    self.sticky_learn(active, upstream, i, false);
                     return Ok(keep);
                 }
                 Err(Ok(Retry)) => {
@@ -290,7 +301,7 @@ impl Conn {
                     }
                     active
                         .metrics
-                        .upstream_response(p.upstream, i, st, connect.elapsed());
+                        .upstream_response(upstream, i, st, connect.elapsed());
                     self.x.sent.upstream_status = st;
                     status = 502;
                 }
@@ -316,7 +327,7 @@ impl Conn {
                         continue;
                     }
                     ups.failed(i);
-                    active.metrics.upstream_failure(p.upstream, i);
+                    active.metrics.upstream_failure(upstream, i);
                     let allowed = if timed_out {
                         p.next.timeout
                     } else {
@@ -656,7 +667,9 @@ impl Conn {
         self.x.drop_upstream_body =
             !head && !self.x.as_get_upstream && self.x.req.method == Method::Head;
         out.push(b' ');
-        if self.x.uri_changed {
+        if !self.x.target_uri.is_empty() {
+            out.extend_from_slice(&self.x.target_uri);
+        } else if self.x.uri_changed {
             reply::push_uri_path(&mut out, &self.x.path);
             if !self.x.args.is_empty() {
                 out.push(b'?');
