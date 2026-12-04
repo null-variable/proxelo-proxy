@@ -270,13 +270,17 @@ fn stream_targets_resolve_per_session() {
         }
     });
     let mut streams = Vec::new();
+    // Held until all are picked, so no port comes twice.
+    let mut held = Vec::new();
     for target in [
         format!("app.test:{port}"),
         "app.test".into(),
         format!("$x:{port}"),
         format!("app.test:{port}/x"),
     ] {
-        let address = free_addr();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = l.local_addr().unwrap();
+        held.push(l);
         streams.push(ir::Stream {
             address: address.to_string(),
             routes: vec![ir::StreamRoute {
@@ -292,6 +296,7 @@ fn stream_targets_resolve_per_session() {
             ..Default::default()
         });
     }
+    drop(held);
     let addrs: Vec<SocketAddr> = streams.iter().map(|s| s.address.parse().unwrap()).collect();
     start(&ir::Snapshot {
         revision: 1,
