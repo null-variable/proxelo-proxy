@@ -559,6 +559,132 @@ impl Conn {
         keep
     }
 
+    /// nginx mp4: the cut file, `cut.head` then `cut.data` of the file.
+    /// Validators are those of a file of the cut's length; one range at
+    /// most applies, as nginx's single_range.
+    pub async fn send_mp4(
+        &mut self,
+        mut file: File,
+        meta: &Metadata,
+        cut: crate::mp4::Cut,
+        ops: &HeaderOps,
+    ) -> KeepAlive {
+        let head_len = cut.head.len() as u64;
+        let len = head_len + (cut.data.end - cut.data.start);
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let modified = http_date(mtime);
+        let send_etag = self.x.http.etag;
+        let etag = &mut self.x.scratch;
+        etag.clear();
+        etag.push(b'"');
+        push_hex(etag, mtime);
+        etag.push(b'-');
+        push_hex(etag, len);
+        etag.push(b'"');
+        let not_modified = match self.x.main_header(b"if-none-match") {
+            Some(v) => v == b"*" || (send_etag && v == &self.x.scratch[..]),
+            None => self.x.unmodified_since(&modified),
+        };
+        let ranges = match self.x.main_header(b"range") {
+            Some(v) if !not_modified && self.x.err_status == 0 && self.if_range(&modified) => {
+                range::parse(v, len, self.x.http.max_ranges.map(|m| m.min(1)).or(Some(1)))
+            }
+            _ => Ranges::WHOLE,
+        };
+        let status = match (ranges.answer, not_modified) {
+            (_, true) => 304,
+            (Answer::Unsatisfiable, _) => 416,
+            (Answer::Partial, _) => 206,
+            (Answer::Whole, _) => self.x.status(200),
+        };
+        self.extra(ops, status, Some(mtime));
+        let keep = self.x.keeps_alive();
+        if status == 416 {
+            return self.unsatisfiable(len, keep).await;
+        }
+        let span = match ranges.parts() {
+            [one] => *one,
+            _ => Span { start: 0, end: len },
+        };
+        let http = std::sync::Arc::clone(&self.x.http);
+        let out = &mut self.out;
+        out.clear();
+        reply::start(out, http.server_tokens, status, b"");
+        if !not_modified {
+            out.extend_from_slice(b"Content-Type: ");
+            out.extend_from_slice(reply::mime_for(&http, &self.x.path));
+            out.extend_from_slice(b"\r\nContent-Length: ");
+            push_u64(out, span.end - span.start);
+            out.extend_from_slice(b"\r\n");
+        }
+        if matches!(status, 200 | 206 | 304) {
+            out.extend_from_slice(b"Last-Modified: ");
+            out.extend_from_slice(&modified);
+            out.extend_from_slice(b"\r\n");
+        }
+        if send_etag {
+            out.extend_from_slice(b"ETag: ");
+            out.extend_from_slice(&self.x.scratch);
+            out.extend_from_slice(b"\r\n");
+        }
+        if status == 206 {
+            out.extend_from_slice(b"Content-Range: bytes ");
+            range::push_span(out, span, len);
+            out.extend_from_slice(b"\r\n");
+        } else if status == 200 && http.max_ranges != Some(0) {
+            out.extend_from_slice(b"Accept-Ranges: bytes\r\n");
+        }
+        reply::connection(out, keep, &self.x.resp_extra, http.keepalive_header);
+        out.extend_from_slice(b"\r\n");
+        self.x.sent.status = status;
+        self.x.sent.bytes = out.len() as u64;
+        if not_modified || self.x.req.method == Method::Head {
+            return self.respond(keep).await;
+        }
+        let body = span.end - span.start;
+        self.x.sent.bytes += body;
+        self.x.sent.body_bytes = body;
+        if keep && self.pump_body(crate::conn::Sink::Drop).await.is_err() {
+            return false;
+        }
+        // The part of the head the span covers, then the part of the data.
+        if span.start < head_len {
+            let end = span.end.min(head_len);
+            self.out
+                .extend_from_slice(&cut.head[span.start as usize..end as usize]);
+        }
+        if span.end > head_len {
+            let from = span.start.max(head_len) - head_len + cut.data.start;
+            let to = span.end - head_len + cut.data.start;
+            if !self
+                .send_span(
+                    &mut file,
+                    Span {
+                        start: from,
+                        end: to,
+                    },
+                    None,
+                )
+                .await
+            {
+                return false;
+            }
+        }
+        if !self.out.is_empty() {
+            return self
+                .client
+                .send(&self.out, self.x.http.send_timeout)
+                .await
+                .is_ok()
+                && keep;
+        }
+        keep
+    }
+
     /// A directory without a trailing slash gets a 301 to the same URI with
     /// one, absolute, from the Host header and the listen port.
     pub async fn redirect_dir(&mut self) -> KeepAlive {

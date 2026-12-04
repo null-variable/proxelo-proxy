@@ -34,6 +34,7 @@ mod limits;
 mod listeners;
 mod log;
 pub mod metrics;
+mod mp4;
 mod ocsp;
 mod oidc;
 mod passwd;

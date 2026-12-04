@@ -1221,6 +1221,201 @@ fn geo_proxy() {
     assert_eq!(ask("X-Forwarded-For: bogus\r\n"), "lo lo");
 }
 
+/// nginx mp4: a file cut at ?start= and ?end= is the one nginx 1.31.10
+/// sends, byte for byte (the .cut files are its answers).
+#[test]
+fn mp4_cuts_like_nginx() {
+    use path_match::Kind::Prefix;
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/mp4");
+    let dir = data.to_str().unwrap();
+    let mp4 = |prefix: &str, key: bool, buffer: u32, max: u32| {
+        let mut r = route(
+            Prefix,
+            prefix,
+            action::Kind::Static(StaticAction {
+                root: format!("{dir}/"),
+                alias: prefix.len() as u32,
+                mp4: Some(ir::Mp4 {
+                    start_key_frame: key,
+                    max_buffer_size: max,
+                    buffer_size: buffer,
+                }),
+                ..Default::default()
+            }),
+        );
+        r.id = prefix.into();
+        r
+    };
+    let snap = snapshot(
+        vec![
+            mp4("/", false, 0, 0),
+            mp4("/k/", true, 0, 0),
+            // mp4_max_buffer_size limits a moov above mp4_buffer_size.
+            mp4("/tiny/", false, 1024, 2048),
+            mp4("/max/", false, 0, 1024),
+            // small.mp4's moov has 3095 bytes of data.
+            mp4("/edge/", false, 1024, 3094),
+            mp4("/fits/", false, 1024, 3095),
+        ],
+        vec![],
+    );
+    let (_, addr) = start(&snap);
+    let fetch = |path: &str, extra: &str| {
+        get(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: example.com\r\n{extra}\r\n"),
+        )
+    };
+    let want = |name: &str| std::fs::read(data.join(name)).unwrap();
+    for (path, cut) in [
+        ("/small.mp4?start=1.5", "small-1.5.cut"),
+        ("/small.mp4?x=1&START=1.5", "small-1.5.cut"),
+        ("/small.mp4?start=1.5&end=2.5", "small-1.5-2.5.cut"),
+        ("/vfast.mp4?start=1.5", "vfast-1.5.cut"),
+        ("/k/small.mp4?start=1.55", "small-key-1.55.cut"),
+    ] {
+        let (h, b) = fetch(path, "");
+        assert_eq!(status(&h), 200, "{path} {h}");
+        assert!(h.contains("Accept-Ranges: bytes"), "{h}");
+        assert!(
+            b == want(cut),
+            "{path}: {} bytes differ from {cut}",
+            b.len()
+        );
+    }
+    let whole = want("small.mp4");
+    // No start, a bad one, an end not above zero: the file as it is.
+    for path in [
+        "/small.mp4",
+        "/small.mp4?start=x",
+        "/small.mp4?end=0",
+        "/small.mp4?xstart=1",
+    ] {
+        let (h, b) = fetch(path, "");
+        assert_eq!(status(&h), 200, "{path} {h}");
+        assert!(b == whole, "{path}");
+    }
+    // A start past the end and a moov above mp4_max_buffer_size: 500.
+    // small.mp4's moov is above 2k, vfast.mp4's below; both are below the
+    // 512k mp4_buffer_size /max/ reads at a time.
+    assert_eq!(status(&fetch("/small.mp4?start=5", "").0), 500);
+    assert_eq!(status(&fetch("/tiny/small.mp4?start=1.5", "").0), 500);
+    let (h, b) = fetch("/tiny/vfast.mp4?start=1.5", "");
+    assert_eq!(status(&h), 200, "{h}");
+    assert!(b == want("vfast-1.5.cut"));
+    assert_eq!(status(&fetch("/edge/small.mp4?start=1.5", "").0), 500);
+    let (h, b) = fetch("/fits/small.mp4?start=1.5", "");
+    assert_eq!(status(&h), 200, "{h}");
+    assert!(b == want("small-1.5.cut"));
+    // An atom after a moov-first file's mdat is left out.
+    let (h, b) = fetch("/vjunk.mp4?start=1.5", "");
+    assert_eq!(status(&h), 200, "{h}");
+    assert!(b == want("vfast-1.5.cut"));
+    // A start at the end: no samples left.
+    assert_eq!(status(&fetch("/vfast.mp4?start=4", "").0), 500);
+    let (h, b) = fetch("/vfast.mp4?start=3.999", "");
+    assert_eq!((status(&h), b.len()), (200, 799), "{h}");
+    let (h, b) = fetch("/max/small.mp4?start=1.5", "");
+    assert_eq!(status(&h), 200, "{h}");
+    assert!(b == want("small-1.5.cut"));
+    // Validators and ranges are those of the cut; one range at most.
+    let cut = want("small-1.5.cut");
+    let (h, _) = fetch("/small.mp4?start=1.5", "");
+    let etag = h
+        .lines()
+        .find_map(|l| l.strip_prefix("ETag: "))
+        .unwrap()
+        .to_string();
+    assert!(etag.ends_with(&format!("-{:x}\"", cut.len())), "{etag}");
+    let (h, b) = fetch(
+        "/small.mp4?start=1.5",
+        &format!("If-None-Match: {etag}\r\n"),
+    );
+    assert_eq!(status(&h), 304, "{h}");
+    assert!(b.is_empty());
+    let (h, b) = fetch("/small.mp4?start=1.5", "Range: bytes=10-19\r\n");
+    assert_eq!(status(&h), 206, "{h}");
+    assert!(
+        h.contains(&format!("Content-Range: bytes 10-19/{}", cut.len())),
+        "{h}"
+    );
+    assert_eq!(b, &cut[10..20]);
+    // A range across the head and the samples.
+    let (h, b) = fetch("/small.mp4?start=1.5", "Range: bytes=-6000\r\n");
+    assert_eq!(status(&h), 206, "{h}");
+    assert_eq!(b, &cut[cut.len() - 6000..]);
+    // Two ranges are served whole; a second one past the end is skipped.
+    let (h, b) = fetch("/small.mp4?start=1.5", "Range: bytes=0-9,20-29\r\n");
+    assert_eq!(status(&h), 200, "{h}");
+    assert!(b == cut);
+    let (h, b) = fetch("/small.mp4?start=1.5", "Range: bytes=0-9, 900000-\r\n");
+    assert_eq!(status(&h), 206, "{h}");
+    assert_eq!(b, &cut[..10]);
+    let (h, _) = fetch("/small.mp4?start=1.5", "Range: bytes=900000-\r\n");
+    assert_eq!(status(&h), 416, "{h}");
+    let (h, b) = get(
+        addr,
+        "HEAD /small.mp4?start=1.5 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    );
+    assert!(h.contains(&format!("Content-Length: {}", cut.len())), "{h}");
+    assert!(b.is_empty());
+}
+
+/// nginx mp4 over a grid of starts and ends, with and without
+/// mp4_start_key_frame: the status and the FNV-1a hash of each answer of
+/// nginx 1.31.10 (grid.txt).
+#[test]
+fn mp4_grid_like_nginx() {
+    use path_match::Kind::Prefix;
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/mp4");
+    let dir = data.to_str().unwrap();
+    let mp4 = |prefix: &str, key: bool| {
+        let mut r = route(
+            Prefix,
+            prefix,
+            action::Kind::Static(StaticAction {
+                root: format!("{dir}/"),
+                alias: prefix.len() as u32,
+                mp4: Some(ir::Mp4 {
+                    start_key_frame: key,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        );
+        r.id = prefix.into();
+        r
+    };
+    let (_, addr) = start(&snapshot(vec![mp4("/", false), mp4("/k/", true)], vec![]));
+    let fnv = |b: &[u8]| {
+        b.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &c| {
+            (h ^ u64::from(c)).wrapping_mul(0x100_0000_01b3)
+        })
+    };
+    let grid = std::fs::read_to_string(data.join("grid.txt")).unwrap();
+    let mut wrong = Vec::new();
+    for line in grid.lines() {
+        let mut f = line.split(' ');
+        let (path, want, hash) = (f.next().unwrap(), f.next().unwrap(), f.next().unwrap());
+        let (h, b) = get(
+            addr,
+            &format!("GET /{path} HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+        );
+        let got = status(&h);
+        let got_hash = if got == 200 { fnv(&b) } else { 0 };
+        if got.to_string() != want || format!("{got_hash:016x}") != hash {
+            wrong.push(format!("{path}: {got} {got_hash:016x}, want {want} {hash}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {}: {:#?}",
+        wrong.len(),
+        grid.lines().count(),
+        &wrong[..wrong.len().min(10)]
+    );
+}
+
 /// nginx json_set: values from a JSON source; invalid JSON leaves them
 /// empty.
 #[test]

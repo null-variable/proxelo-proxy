@@ -44,6 +44,9 @@ pub(crate) enum Outcome {
     Dav,
     /// An FLV file from this byte, after the FLV header (nginx flv).
     Flv(File, Metadata, u64),
+    /// An MP4 file cut from `?start=` for `?end=` (nginx mp4), or whole when
+    /// nginx would send it whole.
+    Mp4(File, Metadata, crate::mp4::Outcome),
     /// Proxy to this upstream with these settings.
     Proxy(proxelo_snapshot::Proxy),
     /// A gateway, memcached or grpc action of the route, with its upstream
@@ -425,6 +428,17 @@ impl<'s> Phases<'s> {
                         return Ok(Outcome::Flv(f, m, start));
                     }
                     return Ok(Outcome::File(f, m, false));
+                }
+                if let Some(conf) = &handlers.mp4
+                    && !x.path.ends_with(b"/")
+                    && let Some((start, length)) = crate::mp4::times(&x.args)
+                    && let Static::File(f, m) = resolve_static(x, root, alias, index)
+                {
+                    let cut = crate::mp4::cut(&f, m.len(), start, length, conf);
+                    if let crate::mp4::Outcome::Error = cut {
+                        return Err(Next::Error(500));
+                    }
+                    return Ok(Outcome::Mp4(f, m, cut));
                 }
                 match resolve_static(x, root, alias, index) {
                     Static::Status(403)

@@ -931,6 +931,8 @@ pub fn alias_rest(alias: u32, uri: &[u8]) -> Option<&[u8]> {
 /// nginx mp4 settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mp4 {
+    /// Bytes read at a time while looking for the moov atom.
+    pub buffer: u64,
     /// Largest moov atom read.
     pub max_buffer: u64,
     pub start_key_frame: bool,
@@ -2320,6 +2322,11 @@ impl SiteBuilder<'_> {
                         }),
                         flv: st.flv,
                         mp4: st.mp4.as_ref().map(|m| Mp4 {
+                            buffer: if m.buffer_size == 0 {
+                                512 << 10
+                            } else {
+                                m.buffer_size.into()
+                            },
                             max_buffer: if m.max_buffer_size == 0 {
                                 10 << 20
                             } else {

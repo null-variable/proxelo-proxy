@@ -882,6 +882,10 @@ impl Conn {
                     }
                 }
                 Outcome::Flv(f, m, start) => self.send_flv(f, &m, start, ops).await,
+                Outcome::Mp4(f, m, crate::mp4::Outcome::Cut(cut)) => {
+                    self.send_mp4(f, &m, cut, ops).await
+                }
+                Outcome::Mp4(f, m, _) => self.send_file(f, &m, false, ops).await,
                 Outcome::Close => {
                     self.client.timed_out = true;
                     self.x.sent.status = 444;
