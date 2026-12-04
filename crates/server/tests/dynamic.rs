@@ -341,9 +341,7 @@ fn targets_need_a_dynamic_upstream() {
         unreachable!()
     };
     grpc.sites[0].routes[0].action = Some(Action {
-        kind: Some(action::Kind::Grpc(ir::GrpcAction {
-            proxy: Some(p),
-        })),
+        kind: Some(action::Kind::Grpc(ir::GrpcAction { proxy: Some(p) })),
     });
     assert!(err(&grpc).contains("is only for proxy actions"));
 }
