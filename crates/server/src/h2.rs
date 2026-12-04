@@ -35,7 +35,7 @@ const MAX_HEAD: usize = 64 * 1024;
 pub(crate) async fn serve(
     server: Arc<Server>,
     listener: SocketAddr,
-    tls: SslStream<TcpStream>,
+    tls: crate::io::Prefixed<SslStream<TcpStream>>,
     local: SocketAddr,
     peer: SocketAddr,
     info: TlsInfo,
@@ -52,6 +52,9 @@ pub(crate) async fn serve(
         .max_concurrent_streams(max_streams)
         .max_header_list_size(32 * 1024)
         .max_send_buffer_size(PIPE);
+    // `tls` starts with the early data. nginx sets $ssl_early_data for
+    // streams that arrived before the handshake ended; h2 cannot tell which
+    // those were, so none are marked.
     let Ok(mut conn) = builder.handshake::<_, Bytes>(tls).await else {
         return;
     };

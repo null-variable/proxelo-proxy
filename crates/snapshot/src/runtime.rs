@@ -163,6 +163,12 @@ pub struct ListenerTls {
     pub certificate_compression: bool,
     /// ssl_stapling for certificates without an OCSP response.
     pub stapling: Option<Stapling>,
+    /// ssl_early_data.
+    pub early_data: bool,
+    /// ssl_ech_file contents, PEM; the first gives the retry configurations.
+    pub ech_keys: Box<[Box<str>]>,
+    /// ssl_session_cache shared:NAME; empty: a cache per listener.
+    pub session_cache_name: Box<str>,
 }
 
 /// ssl_stapling: fetch OCSP responses to staple.
@@ -1427,6 +1433,9 @@ fn listener_tls(t: &ir::ListenerTls) -> Result<ListenerTls, String> {
             verify: s.verify,
             trusted: s.trusted.as_str().into(),
         }),
+        early_data: t.early_data,
+        ech_keys: t.ech_keys.iter().map(|k| k.as_str().into()).collect(),
+        session_cache_name: t.session_cache_name.as_str().into(),
     })
 }
 

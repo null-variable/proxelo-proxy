@@ -369,6 +369,9 @@ fn check_tls(
             return Err(("client_auth.ocsp.cache_size", "required with cache"));
         }
     }
+    if !t.session_cache_name.is_empty() && t.session_cache_size == 0 {
+        return Err(("session_cache_size", "required with session_cache_name"));
+    }
     Ok(())
 }
 
@@ -506,6 +509,9 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
             && let Err((f, e)) = check_tls(t)
         {
             return field(format!("{at}.tls.{f}"), e);
+        }
+        if st.tls.as_ref().is_some_and(|t| t.early_data) {
+            return field(format!("{at}.tls.early_data"), "is only for HTTP listeners");
         }
         // A stream rejecting every handshake needs no certificate.
         if let Some(t) = &st.tls

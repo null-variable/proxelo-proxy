@@ -953,3 +953,331 @@ fn stream_tls_validation() {
     let e = Runtime::build(&s).unwrap_err().to_string();
     assert!(e.contains("streams[0].alpn"), "{e}");
 }
+
+#[test]
+fn shared_session_cache_across_listeners() {
+    // Without tickets sessions resume by ID: through a named cache, on
+    // another listener too; with a cache per listener, only on the same one.
+    let shared = |name: &str| ListenerTls {
+        default_certificate: Some(0),
+        no_session_tickets: true,
+        session_cache_size: 100,
+        session_cache_name: name.into(),
+        ..Default::default()
+    };
+    let a = tls_listener(shared("sessions-test"), vec![]);
+    let b = tls_listener(shared("sessions-test"), vec![]);
+    let (s, reused) = session_of(a, None);
+    assert!(!reused);
+    assert!(session_of(a, Some(&s)).1);
+    assert!(session_of(b, Some(&s)).1);
+    // Another cache name does not have it.
+    let c = tls_listener(shared("sessions-other"), vec![]);
+    assert!(!session_of(c, Some(&s)).1);
+    let own = |size| ListenerTls {
+        default_certificate: Some(0),
+        no_session_tickets: true,
+        session_cache_size: size,
+        ..Default::default()
+    };
+    let d = tls_listener(own(100), vec![]);
+    let e = tls_listener(own(100), vec![]);
+    let (s, _) = session_of(d, None);
+    assert!(session_of(d, Some(&s)).1);
+    assert!(!session_of(e, Some(&s)).1);
+}
+
+#[test]
+fn shared_session_cache_needs_a_size() {
+    let snap = ir::Snapshot {
+        listeners: vec![Listener {
+            address: free_addr().to_string(),
+            tls: Some(ListenerTls {
+                session_cache_name: "x".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let err = proxelo_snapshot::validate(&snap).unwrap_err().to_string();
+    assert!(
+        err.contains("session_cache_size: required with session_cache_name"),
+        "{err}"
+    );
+}
+
+/// Connects with TLS 1.3, sends `early` as 0-RTT data when resuming
+/// `resume`, then `rest`, and returns the response, the session and
+/// whether the server accepted the early data.
+fn early(
+    addr: SocketAddr,
+    resume: Option<&SslSession>,
+    early: &str,
+    rest: &str,
+) -> (String, SslSession, bool) {
+    let mut b = connector();
+    b.set_min_proto_version(Some(SslVersion::TLS1_3)).unwrap();
+    let c = b.build();
+    let mut ssl = ssl_for(&c, Some("example.com"));
+    if let Some(s) = resume {
+        let s = SslSession::from_der(&s.to_der().unwrap()).unwrap();
+        proxelo_ossl::set_session(&mut ssl, &s).unwrap();
+    }
+    let mut s = SslStream::new(ssl, TcpStream::connect(addr).unwrap()).unwrap();
+    if resume.is_some() && !early.is_empty() {
+        s.write_early_data(early.as_bytes()).unwrap();
+    }
+    s.connect().unwrap();
+    let accepted = proxelo_ossl::early_data_accepted(s.ssl());
+    if resume.is_none() || !accepted {
+        s.write_all(early.as_bytes()).unwrap();
+    }
+    s.write_all(rest.as_bytes()).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    // Session tickets arrive after the handshake: read them first.
+    let der = s.ssl().session().unwrap().to_der().unwrap();
+    (out, SslSession::from_der(&der).unwrap(), accepted)
+}
+
+#[test]
+fn early_data() {
+    let mut site = Site {
+        listeners: vec![0],
+        hostnames: hosts(&["early.test"]),
+        certificates: vec![0],
+        routes: vec![ret("early=[$ssl_early_data]")],
+        ..Default::default()
+    };
+    site.routes[0].path.as_mut().unwrap().value = "/".into();
+    let on = tls_listener(
+        ListenerTls {
+            default_certificate: Some(0),
+            early_data: true,
+            ..Default::default()
+        },
+        vec![site.clone()],
+    );
+    const FIRST: &str = "GET / HTTP/1.1\r\nHost: early.test\r\n\r\n";
+    const LAST: &str = "GET / HTTP/1.1\r\nHost: early.test\r\nConnection: close\r\n\r\n";
+    let (out, s, _) = early(on, None, FIRST, LAST);
+    assert_eq!(out.matches("early=[]").count(), 2, "{out}");
+    assert_eq!(s.max_early_data(), 16384);
+    // Resuming, the first request goes as early data and is marked; the
+    // second, sent after the handshake, is not.
+    let (out, _, accepted) = early(on, Some(&s), FIRST, LAST);
+    assert!(accepted);
+    assert!(
+        out.contains("early=[1]") && out.contains("early=[]"),
+        "{out}"
+    );
+    let first = out.find("early=[1]").unwrap();
+    assert!(first < out.find("early=[]").unwrap(), "{out}");
+    // A request only partly in the early data is not marked.
+    let (_, s, _) = early(on, None, FIRST, LAST);
+    let cut = LAST.len() - 2;
+    let (out, _, accepted) = early(
+        on,
+        Some(&s),
+        &format!("{FIRST}{}", &LAST[..cut]),
+        &LAST[cut..],
+    );
+    assert!(accepted);
+    assert_eq!(out.matches("early=[1]").count(), 1, "{out}");
+    assert_eq!(out.matches("early=[]").count(), 1, "{out}");
+
+    // Without ssl_early_data the server offers none.
+    let off = tls_listener(
+        ListenerTls {
+            default_certificate: Some(0),
+            ..Default::default()
+        },
+        vec![site],
+    );
+    let (_, s, _) = early(off, None, FIRST, LAST);
+    assert_eq!(s.max_early_data(), 0);
+}
+
+#[test]
+fn early_data_only_for_http() {
+    let snap = ir::Snapshot {
+        streams: vec![ir::Stream {
+            address: free_addr().to_string(),
+            tls: Some(ListenerTls {
+                early_data: true,
+                default_certificate: Some(0),
+                ..Default::default()
+            }),
+            return_text: Some("x".into()),
+            ..Default::default()
+        }],
+        certificates: vec![certificate()],
+        ..Default::default()
+    };
+    let err = proxelo_snapshot::validate(&snap).unwrap_err().to_string();
+    assert!(
+        err.contains("streams[0].tls.early_data: is only for HTTP listeners"),
+        "{err}"
+    );
+}
+
+const ECH_PEM: &str = include_str!("data/ech.pem");
+const ECH_OLD_PEM: &str = include_str!("data/ech-old.pem");
+
+/// The ECHConfigList of an ECH PEM file.
+fn ech_config(pem: &str) -> Vec<u8> {
+    use base64::Engine;
+    let b64: String = pem
+        .split("-----BEGIN ECHCONFIG-----")
+        .nth(1)
+        .unwrap()
+        .split("-----END")
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .unwrap()
+}
+
+#[test]
+fn ech() {
+    let mut site = Site {
+        listeners: vec![0],
+        hostnames: hosts(&["secret.test"]),
+        certificates: vec![0],
+        routes: vec![ret(
+            "ech=$ssl_ech_status outer=$ssl_ech_outer_server_name sni=$ssl_server_name",
+        )],
+        ..Default::default()
+    };
+    site.routes[0].path.as_mut().unwrap().value = "/".into();
+    let addr = tls_listener(
+        ListenerTls {
+            default_certificate: Some(0),
+            min_version: listener_tls::Version::Tls13 as i32,
+            // The second file's key decrypts too; its configuration is not
+            // offered for retries.
+            ech_keys: vec![ECH_PEM.into(), ECH_OLD_PEM.into()],
+            ..Default::default()
+        },
+        vec![site],
+    );
+    let get_with = |config: Option<&[u8]>| {
+        let c = connector().build();
+        let mut ssl = ssl_for(&c, Some("secret.test"));
+        if let Some(list) = config {
+            assert!(proxelo_ossl::set_ech_client_config(&mut ssl, list));
+        }
+        get(addr, ssl, "secret.test").unwrap()
+    };
+    if !proxelo_ossl::ECH {
+        // Without ECH in OpenSSL the keys are ignored and the variables empty.
+        assert_eq!(get_with(None), "ech= outer= sni=secret.test");
+        return;
+    }
+    assert_eq!(get_with(None), "ech=NOT_TRIED outer= sni=secret.test");
+    // The inner name reaches the site; the outer one is the config's public name.
+    assert_eq!(
+        get_with(Some(&ech_config(ECH_PEM))),
+        "ech=SUCCESS outer=example.com sni=secret.test"
+    );
+    assert_eq!(
+        get_with(Some(&ech_config(ECH_OLD_PEM))),
+        "ech=SUCCESS outer=other.test sni=secret.test"
+    );
+}
+
+#[test]
+fn early_data_over_http2() {
+    // The connection preface and a request sent as early data reach the
+    // HTTP/2 connection ahead of what follows the handshake.
+    let addr = free_addr();
+    let mut site = Site {
+        listeners: vec![0],
+        hostnames: hosts(&["example.com"]),
+        certificates: vec![0],
+        routes: vec![ret("h2")],
+        ..Default::default()
+    };
+    site.routes[0].path.as_mut().unwrap().value = "/".into();
+    start(&ir::Snapshot {
+        revision: 1,
+        listeners: vec![Listener {
+            address: addr.to_string(),
+            http2: true,
+            tls: Some(ListenerTls {
+                default_certificate: Some(0),
+                early_data: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        certificates: vec![certificate()],
+        sites: vec![site],
+        ..Default::default()
+    });
+    let mut b = connector();
+    b.set_min_proto_version(Some(SslVersion::TLS1_3)).unwrap();
+    b.set_alpn_protos(b"\x02h2").unwrap();
+    let c = b.build();
+    // h2 frames by hand: the preface, an empty SETTINGS, a HEADERS frame
+    // for GET / with literal fields, END_STREAM and END_HEADERS.
+    let mut block = Vec::new();
+    for (n, v) in [
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        (":authority", "example.com"),
+    ] {
+        block.push(0);
+        block.push(n.len() as u8);
+        block.extend_from_slice(n.as_bytes());
+        block.push(v.len() as u8);
+        block.extend_from_slice(v.as_bytes());
+    }
+    let mut first =
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    first.extend_from_slice(&[0, 0, block.len() as u8, 1, 5, 0, 0, 0, 1]);
+    first.extend_from_slice(&block);
+    let run = |resume: Option<&SslSession>| {
+        let mut ssl = ssl_for(&c, Some("example.com"));
+        if let Some(s) = resume {
+            let s = SslSession::from_der(&s.to_der().unwrap()).unwrap();
+            proxelo_ossl::set_session(&mut ssl, &s).unwrap();
+        }
+        let mut s = SslStream::new(ssl, TcpStream::connect(addr).unwrap()).unwrap();
+        if resume.is_some() {
+            s.write_early_data(&first).unwrap();
+        }
+        s.connect().unwrap();
+        let accepted = proxelo_ossl::early_data_accepted(s.ssl());
+        if !accepted {
+            s.write_all(&first).unwrap();
+        }
+        s.get_ref()
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        // Until the body "h2" arrives.
+        while !got.windows(2).any(|w| w == b"h2") {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        let der = s.ssl().session().unwrap().to_der().unwrap();
+        (
+            got.windows(2).any(|w| w == b"h2"),
+            accepted,
+            SslSession::from_der(&der).unwrap(),
+        )
+    };
+    let (ok, _, s) = run(None);
+    assert!(ok);
+    let (ok, accepted, _) = run(Some(&s));
+    assert!(accepted && ok);
+}

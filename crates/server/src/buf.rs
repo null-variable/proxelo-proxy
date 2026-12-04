@@ -9,6 +9,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub(crate) struct Buf {
     pub data: Vec<u8>,
     pub end: usize,
+    /// How many of the first filled bytes came as TLS early data.
+    pub early: usize,
 }
 
 impl Buf {
@@ -16,6 +18,17 @@ impl Buf {
         Self {
             data: Vec::new(),
             end: 0,
+            early: 0,
+        }
+    }
+
+    /// A buffer that starts with `early`, the TLS early data read with the
+    /// handshake.
+    pub fn with_early(early: Vec<u8>) -> Self {
+        Self {
+            end: early.len(),
+            early: early.len(),
+            data: early,
         }
     }
 
@@ -27,6 +40,7 @@ impl Buf {
     pub fn consume(&mut self, n: usize) {
         self.data.copy_within(n..self.end, 0);
         self.end -= n;
+        self.early = self.early.saturating_sub(n);
     }
 
     /// Reads once into the free space, doubling the buffer from `initial` up

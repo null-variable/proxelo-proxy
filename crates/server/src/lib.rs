@@ -41,6 +41,7 @@ mod pp;
 mod proxy;
 mod range;
 mod reply;
+mod sessions;
 mod sim;
 mod special;
 mod ssi;
@@ -282,10 +283,11 @@ impl Server {
             }
         }
         let acceptor = index.and_then(|i| active.tls[i].as_ref());
-        let client_auth = index
-            .and_then(|i| active.rt.listeners[i].tls.as_ref())
+        let listener_tls = index.and_then(|i| active.rt.listeners[i].tls.as_ref());
+        let client_auth = listener_tls
             .and_then(|t| t.client_auth.as_ref())
             .map(|c| c.mode);
+        let early_data = listener_tls.is_some_and(|t| t.early_data);
         let Some(acceptor) = acceptor else {
             drop(active);
             let me = self.clone();
@@ -301,23 +303,32 @@ impl Server {
         let Ok(mut tls) = tokio_openssl::SslStream::new(ssl, stream) else {
             return;
         };
-        let ok = matches!(
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, std::pin::Pin::new(&mut tls).accept()).await,
-            Ok(Ok(()))
-        );
-        if !ok {
+        let handshake = async {
+            let early = if early_data {
+                tls::read_early_data(&mut tls).await?
+            } else {
+                Vec::new()
+            };
+            std::pin::Pin::new(&mut tls).accept().await?;
+            Ok::<_, openssl::ssl::Error>(early)
+        };
+        let Ok(Ok(early)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
             metrics::tls_handshake_error();
             return;
-        }
+        };
         let mut info = tls::TlsInfo::of(tls.ssl(), client_auth);
         info.check_ocsp(tls.ssl()).await;
         match tls.ssl().selected_alpn_protocol() {
-            Some(b"h2") => h2::serve(self, addr, tls, local, peer, info, proxy).await,
+            Some(b"h2") => {
+                let tls = io::Prefixed::new(early, tls);
+                h2::serve(self, addr, tls, local, peer, info, proxy).await;
+            }
             // A TLS-ALPN-01 validation only needs the handshake.
             Some(b"acme-tls/1") => {}
             _ => {
                 let me = self.clone();
                 let mut c = conn::Conn::new(io::Stream::tls(tls), addr, local, peer);
+                c.buf = buf::Buf::with_early(early);
                 c.x.tls = Some(info);
                 c.x.proxy = proxy;
                 c.serve(move || me.active()).await;

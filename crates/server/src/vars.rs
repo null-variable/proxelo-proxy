@@ -430,6 +430,21 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
                 out.extend_from_slice(s.preread_protocol.as_bytes());
             }
         }
+        Var::SslEarlyData => {
+            if x.tls.as_ref().is_some_and(|t| t.early_data) {
+                out.push(b'1');
+            }
+        }
+        Var::SslEchStatus => {
+            if let Some(t) = &x.tls {
+                out.extend_from_slice(t.ech_status.as_bytes());
+            }
+        }
+        Var::SslEchOuterServerName => {
+            if let Some(t) = &x.tls {
+                out.extend_from_slice(t.ech_outer_name.as_bytes());
+            }
+        }
         Var::SslSessionReused => {
             if let Some(t) = &x.tls {
                 out.extend_from_slice(if t.session_reused { b"r" } else { b"." });

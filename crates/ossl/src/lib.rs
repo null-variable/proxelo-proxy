@@ -1,7 +1,8 @@
 //! The few OpenSSL calls the `openssl` crate has no safe API for: session
 //! lifetime, session ticket keys, revocation lists, client session
-//! resumption, configuration commands, certificate compression and OCSP
-//! times. Everything else uses the `openssl` crate directly.
+//! resumption, configuration commands, certificate compression, OCSP
+//! times, early data, server session caches and ECH. Everything else uses
+//! the `openssl` crate directly.
 
 use std::ffi::{CString, c_char, c_int, c_long, c_uchar, c_uint, c_void};
 use std::sync::LazyLock;
@@ -17,6 +18,9 @@ use openssl_sys as ffi;
 
 unsafe extern "C" {
     fn SSL_CTX_compress_certs(ctx: *mut ffi::SSL_CTX, alg: c_int) -> c_int;
+    fn SSL_CTX_set_max_early_data(ctx: *mut ffi::SSL_CTX, max: u32) -> c_int;
+    fn SSL_in_early_data(s: *const ffi::SSL) -> c_int;
+    fn SSL_get_early_data_status(s: *const ffi::SSL) -> c_int;
     fn SSL_CTX_set_options(ctx: *mut ffi::SSL_CTX, op: u64) -> u64;
     fn SSL_CTX_clear_options(ctx: *mut ffi::SSL_CTX, op: u64) -> u64;
     fn ASN1_TIME_diff(
@@ -51,6 +55,37 @@ unsafe extern "C" {
         buf: *mut libc::c_char,
         bsize: libc::size_t,
     ) -> ffi::OSSL_PARAM;
+}
+
+// SSL_OP_NO_ANTI_REPLAY.
+const NO_ANTI_REPLAY: u64 = 1 << 24;
+
+/// nginx ssl_early_data: TLS 1.3 clients resuming a session may send up to
+/// `max` bytes before the handshake ends. As nginx, OpenSSL's replay check
+/// is off, which would need a single-use session cache.
+pub fn set_early_data(b: &mut SslContextBuilder, max: u32) -> Result<(), ErrorStack> {
+    // SAFETY: the builder owns a live SSL_CTX; the calls store values.
+    unsafe {
+        if SSL_CTX_set_max_early_data(b.as_ptr(), max) != 1 {
+            return Err(ErrorStack::get());
+        }
+        SSL_CTX_set_options(b.as_ptr(), NO_ANTI_REPLAY);
+    }
+    Ok(())
+}
+
+/// Whether the connection is still reading early data, before the
+/// handshake ends (nginx $ssl_early_data).
+pub fn in_early_data(ssl: &SslRef) -> bool {
+    // SAFETY: a read of the connection's state.
+    unsafe { SSL_in_early_data(ssl.as_ptr()) == 1 }
+}
+
+/// Whether the server accepted the early data sent on this connection
+/// (SSL_EARLY_DATA_ACCEPTED).
+pub fn early_data_accepted(ssl: &SslRef) -> bool {
+    // SAFETY: a read of the connection's state.
+    unsafe { SSL_get_early_data_status(ssl.as_ptr()) == 2 }
 }
 
 // SSL_OP_NO_TX_CERTIFICATE_COMPRESSION and _RX_ (OpenSSL 3.2).
@@ -180,6 +215,20 @@ pub fn client_ca_names(ssl: &SslRef) -> Vec<Vec<u8>> {
         let list = openssl::stack::StackRef::<openssl::x509::X509Name>::from_ptr(list);
         list.iter().filter_map(|n| n.to_der().ok()).collect()
     }
+}
+
+/// Looks up sessions a client resumes by ID in an external cache
+/// (SSL_CTX_sess_set_get_cb), as nginx ssl_session_cache shared does.
+///
+/// The sessions may come from other contexts: OpenSSL resumes one only when
+/// its session ID context matches the context's, and every server context
+/// here sets the same one, so a session from any of them is valid.
+pub fn set_get_session_callback<F>(b: &mut SslContextBuilder, f: F)
+where
+    F: Fn(&[u8]) -> Option<openssl::ssl::SslSession> + 'static + Sync + Send,
+{
+    // SAFETY: see above; OpenSSL checks the session ID context on resumption.
+    unsafe { b.set_get_session_callback(move |_, id| f(id)) }
 }
 
 /// Resumes `session` on a client connection (SSL_set_session).
@@ -340,5 +389,153 @@ unsafe fn set_hmac(mac: *mut ffi::EVP_MAC_CTX, key: &[u8]) -> bool {
             ffi::OSSL_PARAM_construct_end(),
         ];
         ffi::EVP_MAC_CTX_set_params(mac, params.as_ptr()) == 1
+    }
+}
+
+#[cfg(ech)]
+mod ech {
+    use std::ffi::{c_char, c_int, c_void};
+
+    use foreign_types::ForeignTypeRef;
+    use openssl::ssl::{SslContextBuilder, SslRef};
+    use openssl_sys as ffi;
+
+    const FOR_RETRY: c_int = 1;
+    const NO_RETRY: c_int = 0;
+    const STATUS_SUCCESS: c_int = 1;
+    const STATUS_GREASE: c_int = 2;
+    const STATUS_BACKEND: c_int = 4;
+    const STATUS_NOT_TRIED: c_int = -101;
+
+    unsafe extern "C" {
+        fn OSSL_ECHSTORE_new(libctx: *mut c_void, propq: *const c_char) -> *mut c_void;
+        fn OSSL_ECHSTORE_free(es: *mut c_void);
+        fn OSSL_ECHSTORE_read_pem(es: *mut c_void, bio: *mut ffi::BIO, for_retry: c_int) -> c_int;
+        fn OSSL_ECHSTORE_num_keys(es: *mut c_void, n: *mut c_int) -> c_int;
+        fn SSL_CTX_set1_echstore(ctx: *mut ffi::SSL_CTX, es: *mut c_void) -> c_int;
+        fn SSL_ech_get1_status(
+            s: *mut ffi::SSL,
+            inner: *mut *mut c_char,
+            outer: *mut *mut c_char,
+        ) -> c_int;
+        fn CRYPTO_free(p: *mut c_void, file: *const c_char, line: c_int);
+        fn SSL_set1_ech_config_list(ssl: *mut ffi::SSL, ecl: *const u8, len: usize) -> c_int;
+    }
+
+    pub fn set_client_config(ssl: &mut SslRef, list: &[u8]) -> bool {
+        // SAFETY: OpenSSL copies the list.
+        unsafe { SSL_set1_ech_config_list(ssl.as_ptr(), list.as_ptr(), list.len()) == 1 }
+    }
+
+    /// Frees the store when dropped.
+    struct Store(*mut c_void);
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            // SAFETY: the store was made by OSSL_ECHSTORE_new.
+            unsafe { OSSL_ECHSTORE_free(self.0) }
+        }
+    }
+
+    pub fn set_keys(b: &mut SslContextBuilder, pems: &[Box<str>]) -> Result<(), String> {
+        // SAFETY: a new store, freed by Store; each BIO reads a borrowed
+        // buffer that outlives it and is freed right after.
+        unsafe {
+            let es = Store(OSSL_ECHSTORE_new(std::ptr::null_mut(), std::ptr::null()));
+            if es.0.is_null() {
+                return Err("OSSL_ECHSTORE_new() failed".into());
+            }
+            for (i, pem) in pems.iter().enumerate() {
+                let len = c_int::try_from(pem.len()).map_err(|_| "ECH file too large")?;
+                let bio = ffi::BIO_new_mem_buf(pem.as_ptr().cast(), len);
+                if bio.is_null() {
+                    return Err("BIO_new_mem_buf() failed".into());
+                }
+                let retry = if i == 0 { FOR_RETRY } else { NO_RETRY };
+                let ok = OSSL_ECHSTORE_read_pem(es.0, bio, retry);
+                ffi::BIO_free_all(bio);
+                if ok != 1 {
+                    let _ = openssl::error::ErrorStack::get();
+                    return Err(format!("ech_keys[{i}]: not an ECH PEM file"));
+                }
+            }
+            let mut keys = 0;
+            if OSSL_ECHSTORE_num_keys(es.0, &mut keys) != 1 {
+                return Err("OSSL_ECHSTORE_num_keys() failed".into());
+            }
+            if keys > 0 && SSL_CTX_set1_echstore(b.as_ptr(), es.0) != 1 {
+                return Err("SSL_CTX_set1_echstore() failed".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn status(ssl: &SslRef) -> (&'static str, Option<String>) {
+        let (mut inner, mut outer) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: the status call fills two strings we own and free.
+        unsafe {
+            let rv = SSL_ech_get1_status(ssl.as_ptr(), &mut inner, &mut outer);
+            let name = (rv == STATUS_SUCCESS && !outer.is_null()).then(|| {
+                std::ffi::CStr::from_ptr(outer)
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            CRYPTO_free(inner.cast(), c"".as_ptr(), 0);
+            CRYPTO_free(outer.cast(), c"".as_ptr(), 0);
+            let status = match rv {
+                STATUS_NOT_TRIED => "NOT_TRIED",
+                STATUS_SUCCESS => "SUCCESS",
+                STATUS_GREASE => "GREASE",
+                STATUS_BACKEND => "BACKEND",
+                _ => "FAILED",
+            };
+            (status, name)
+        }
+    }
+}
+
+/// Whether this OpenSSL has ECH (4.0 and newer).
+pub const ECH: bool = cfg!(ech);
+
+/// nginx ssl_ech_file: the ECH keys and configurations in the PEM files;
+/// the first file's configurations are sent for retries. Without ECH in
+/// OpenSSL nothing is set; callers warn with [`ECH`].
+pub fn set_ech_keys(b: &mut SslContextBuilder, pems: &[Box<str>]) -> Result<(), String> {
+    #[cfg(ech)]
+    {
+        if !pems.is_empty() {
+            return ech::set_keys(b, pems);
+        }
+    }
+    let _ = (b, pems);
+    Ok(())
+}
+
+/// Makes a client connection use ECH with `list`, an ECHConfigList (the
+/// base64 of an ECHCONFIG PEM block, decoded). False without ECH in
+/// OpenSSL or for a list it rejects.
+pub fn set_ech_client_config(ssl: &mut SslRef, list: &[u8]) -> bool {
+    #[cfg(ech)]
+    {
+        ech::set_client_config(ssl, list)
+    }
+    #[cfg(not(ech))]
+    {
+        let _ = (ssl, list);
+        false
+    }
+}
+
+/// nginx $ssl_ech_status and $ssl_ech_outer_server_name: empty status
+/// without ECH in OpenSSL.
+pub fn ech_status(ssl: &SslRef) -> (&'static str, Option<String>) {
+    #[cfg(ech)]
+    {
+        ech::status(ssl)
+    }
+    #[cfg(not(ech))]
+    {
+        let _ = ssl;
+        ("", None)
     }
 }

@@ -82,6 +82,9 @@ pub enum Var {
     ProxyProtocolServerAddr,
     ProxyProtocolServerPort,
     SslSessionReused,
+    SslEarlyData,
+    SslEchStatus,
+    SslEchOuterServerName,
     /// Stream: `$protocol` (TCP or UDP).
     Protocol,
     /// Stream: `$bytes_received` from the client.
@@ -322,6 +325,9 @@ fn var(name: &str) -> Option<Part> {
         "proxy_protocol_server_addr" => Var::ProxyProtocolServerAddr,
         "proxy_protocol_server_port" => Var::ProxyProtocolServerPort,
         "ssl_session_reused" => Var::SslSessionReused,
+        "ssl_early_data" => Var::SslEarlyData,
+        "ssl_ech_status" => Var::SslEchStatus,
+        "ssl_ech_outer_server_name" => Var::SslEchOuterServerName,
         "protocol" => Var::Protocol,
         "bytes_received" => Var::BytesReceived,
         "session_time" => Var::SessionTime,

@@ -24,6 +24,27 @@ use openssl::x509::verify::X509VerifyFlags;
 use openssl::x509::{X509, X509Crl, X509VerifyResult};
 use proxelo_snapshot::{Certificate, ClientAuthMode, ListenerTls, Runtime, UpstreamTls};
 
+/// nginx NGX_SSL_BUFSIZE: the early data a client may send.
+pub(crate) const EARLY_DATA: u32 = 16384;
+
+/// Reads the early data a resuming TLS 1.3 client sends before the
+/// handshake ends; empty when it sends none or the session refuses it.
+pub(crate) async fn read_early_data(
+    tls: &mut tokio_openssl::SslStream<tokio::net::TcpStream>,
+) -> Result<Vec<u8>, openssl::ssl::Error> {
+    let mut early = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = std::pin::Pin::new(&mut *tls)
+            .read_early_data(&mut chunk)
+            .await?;
+        if n == 0 {
+            return Ok(early);
+        }
+        early.extend_from_slice(&chunk[..n]);
+    }
+}
+
 /// The ACME protocol of TLS-ALPN-01 (RFC 8737).
 const ACME_TLS: &[u8] = b"acme-tls/1";
 
@@ -170,7 +191,14 @@ fn settings(
         opts |= SslOptions::NO_TICKET;
     }
     b.set_options(opts);
-    if t.session_cache_size == 0 {
+    if !t.session_cache_name.is_empty() {
+        crate::sessions::share(
+            &mut b,
+            &t.session_cache_name,
+            t.session_cache_size,
+            t.session_timeout,
+        );
+    } else if t.session_cache_size == 0 {
         b.set_session_cache_mode(SslSessionCacheMode::OFF);
     } else {
         b.set_session_cache_mode(SslSessionCacheMode::SERVER);
@@ -222,6 +250,17 @@ fn settings(
                 Some(staple) => b.set_status_callback(move |ssl| staple.status(ssl))?,
                 None => b.set_status_callback(|_| Ok(false))?,
             }
+        }
+    }
+    if t.early_data {
+        proxelo_ossl::set_early_data(&mut b, EARLY_DATA)?;
+    }
+    if !t.ech_keys.is_empty() {
+        if !proxelo_ossl::ECH {
+            eprintln!("\"ssl_ech_file\" is not supported on this platform, ignored");
+        } else if let Err(e) = proxelo_ossl::set_ech_keys(&mut b, &t.ech_keys) {
+            eprintln!("ssl_ech_file: {e}");
+            return Err(ErrorStack::get());
         }
     }
     // After the certificate: OpenSSL compresses the ones already set.
@@ -446,6 +485,12 @@ pub(crate) struct TlsInfo {
     pub client_serial: Box<str>,
     /// PEM of the client certificate.
     pub client_cert: Box<str>,
+    /// $ssl_ech_status ("" without ECH in OpenSSL) and
+    /// $ssl_ech_outer_server_name.
+    pub ech_status: &'static str,
+    pub ech_outer_name: Box<str>,
+    /// The request came in TLS early data ($ssl_early_data).
+    pub early_data: bool,
 }
 
 fn rfc2253(name: &openssl::x509::X509NameRef) -> String {
@@ -476,6 +521,9 @@ impl TlsInfo {
             client_auth,
             ..Self::default()
         };
+        let (status, outer) = proxelo_ossl::ech_status(ssl);
+        info.ech_status = status;
+        info.ech_outer_name = outer.unwrap_or_default().into();
         if let Some(c) = ssl.peer_certificate() {
             let r = ssl.verify_result();
             info.verify = match client_auth {
