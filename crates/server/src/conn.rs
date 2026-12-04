@@ -10,8 +10,8 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use proxelo_http1::{
-    Body, ChunkedDecoder, Error as ParseError, HeadRules, Method, Response, parse_request_with,
-    push_u64, request_line_complete,
+    Body, ChunkedDecoder, Error as ParseError, HeadRules, Method, Response, Version,
+    parse_request_with, push_u64, request_line_complete,
 };
 use proxelo_snapshot::{Action, HeaderOps, Http, LingeringClose, MatchError, PostAction};
 
@@ -695,6 +695,21 @@ impl Conn {
         done.site = Some(site_index);
         let site = &active.rt.sites[site_index as usize];
         self.x.http = std::sync::Arc::clone(&site.http);
+        // nginx allow_connect: CONNECT over HTTP/1.1 to a server that
+        // tunnels, without a body; HTTP/2 and HTTP/3 refuse it.
+        if self.x.req.method == Method::Connect {
+            self.x.req.keep_alive = false;
+            if self.x.req.version != Version::Http11
+                || self.x.h2
+                || self.x.h3
+                || !site.allow_connect
+            {
+                return self.page(405).await;
+            }
+            if self.x.req.body != Body::None {
+                return self.page(400).await;
+            }
+        }
         // ssl_verify_client: a missing or bad certificate answers 400,
         // which error pages see as 496 or 495, with the server's settings.
         if let Some(code) = self.x.tls.as_ref().and_then(|t| t.client_error()) {
@@ -808,6 +823,7 @@ impl Conn {
                         },
                         Action::Memcached(m) => self.memcached(active, m, route).await,
                         Action::Grpc(p) => self.grpc(active, p, route).await,
+                        Action::Tunnel(p) => self.tunnel(active, p, route).await,
                         _ => unreachable!("pass outcomes come from these actions"),
                     };
                     match r {

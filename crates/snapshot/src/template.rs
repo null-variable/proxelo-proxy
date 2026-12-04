@@ -20,6 +20,10 @@ pub enum Var {
     Scheme,
     RequestMethod,
     ServerPort,
+    /// `$request_port`: the port of the request line's host or else the
+    /// Host header, empty without one; `$is_request_port` is ":" then.
+    RequestPort,
+    IsRequestPort,
     RemoteAddr,
     RemotePort,
     ServerAddr,
@@ -279,6 +283,8 @@ fn var(name: &str) -> Option<Part> {
         "scheme" => Var::Scheme,
         "request_method" => Var::RequestMethod,
         "server_port" => Var::ServerPort,
+        "request_port" => Var::RequestPort,
+        "is_request_port" => Var::IsRequestPort,
         "remote_addr" => Var::RemoteAddr,
         "binary_remote_addr" => Var::BinaryRemoteAddr,
         "remote_port" => Var::RemotePort,

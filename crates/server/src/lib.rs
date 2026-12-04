@@ -53,6 +53,7 @@ mod subrequest;
 mod symlinks;
 mod tap;
 mod tls;
+mod tunnel;
 mod upstream;
 mod vars;
 mod wasm;

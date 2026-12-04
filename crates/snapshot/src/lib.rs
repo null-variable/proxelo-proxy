@@ -233,6 +233,17 @@ impl SiteCheck<'_> {
             }
             Some(action::Kind::Memcached(m)) => self.upstream(m.proxy.as_ref(), at, "memcached")?,
             Some(action::Kind::Grpc(g)) => self.upstream(g.proxy.as_ref(), at, "grpc")?,
+            Some(action::Kind::Tunnel(t)) => match &t.proxy {
+                None => return Err((format!("{at}.action.tunnel.proxy"), "missing")),
+                Some(p) if p.upstream as usize >= self.upstreams => {
+                    return Err((
+                        format!("{at}.action.tunnel.proxy.upstream"),
+                        "no such upstream",
+                    ));
+                }
+                Some(p) => check_target(&p.target, p.upstream, self.dynamic)
+                    .map_err(|e| (format!("{at}.action.tunnel.proxy.upstream"), e))?,
+            },
             Some(action::Kind::StubStatus(_) | action::Kind::EmptyGif(_)) => {}
         }
         check_rewrites(&route.rewrites, &format!("{at}.rewrites"))?;

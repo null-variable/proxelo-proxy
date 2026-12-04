@@ -634,6 +634,9 @@ pub struct Site {
     pub early_read: Box<[Template]>,
     /// For requests that end outside any route.
     pub post_action: Option<PostAction>,
+    /// A route tunnels, so CONNECT is accepted (nginx allow_connect);
+    /// otherwise it is answered 405 before any route.
+    pub allow_connect: bool,
 }
 
 #[derive(Debug)]
@@ -684,6 +687,8 @@ pub enum Action {
     Gateway(Box<Gateway>),
     Memcached(Memcached),
     Grpc(Proxy),
+    /// nginx tunnel_pass: CONNECT relayed to the upstream.
+    Tunnel(Proxy),
     /// nginx stub_status.
     StubStatus,
     /// nginx empty_gif.
@@ -1804,6 +1809,10 @@ impl Runtime {
                 listeners: site.listeners.clone().into(),
                 certificates: site.certificates.clone().into(),
                 redirect_https: site.redirect_https,
+                allow_connect: b
+                    .routes
+                    .iter()
+                    .any(|r| matches!(r.action, Action::Tunnel(_))),
                 response_headers: b
                     .header_ops(site.response_headers.as_ref(), "response_headers")?,
                 response_trailers: trailers(
@@ -2356,6 +2365,13 @@ impl SiteBuilder<'_> {
                     self.target(&p.target, &format!("{at}.action.grpc.proxy.target"))?,
                 )
             }),
+            Some(action::Kind::Tunnel(t)) => Action::Tunnel({
+                let p = t.proxy.as_ref().expect("validated");
+                proxy(
+                    p,
+                    self.target(&p.target, &format!("{at}.action.tunnel.proxy.target"))?,
+                )
+            }),
             Some(action::Kind::Return(r)) => {
                 Action::Return(self.ret(r, &format!("{at}.action.return"))?)
             }
@@ -2418,6 +2434,7 @@ impl SiteBuilder<'_> {
                     m.proxy.as_ref().map(|p| (p, "memcached.proxy"))
                 }
                 Some(action::Kind::Grpc(g)) => g.proxy.as_ref().map(|p| (p, "grpc.proxy")),
+                Some(action::Kind::Tunnel(t)) => t.proxy.as_ref().map(|p| (p, "tunnel.proxy")),
                 _ => None,
             }
             .map(|(p, kind)| {

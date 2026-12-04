@@ -549,8 +549,18 @@ pub fn parse_request_with(buf: &[u8], req: &mut Request, rules: &HeadRules) -> R
 
     // absolute-form: scheme "://" authority path-abempty
     let mut path_start = ts;
+    let mut path_end = te;
     let target = &buf[ts..te];
-    if target[0] != b'/' {
+    if req.method == Method::Connect {
+        // authority-form, host ":" port, as nginx parses it. The path is
+        // the "/" of the version, as nginx's: CONNECT requests have "/".
+        if !authority_form(target) {
+            return Err(Error::BadRequest);
+        }
+        req.host = Some(Span::new(ts, te));
+        path_start = start + sp2 + 5;
+        path_end = path_start + 1;
+    } else if target[0] != b'/' {
         let scheme_end = if target.len() > 7 && target[..7].eq_ignore_ascii_case(b"http://") {
             7
         } else if target.len() > 8 && target[..8].eq_ignore_ascii_case(b"https://") {
@@ -573,8 +583,8 @@ pub fn parse_request_with(buf: &[u8], req: &mut Request, rules: &HeadRules) -> R
             path_start = auth_end;
         }
     }
-    req.target = Span::new(path_start, te);
-    let path_end = memchr(b'?', &buf[path_start..te]).map_or(te, |q| path_start + q);
+    req.target = Span::new(path_start, path_end);
+    let path_end = memchr(b'?', &buf[path_start..path_end]).map_or(path_end, |q| path_start + q);
     req.path = Span::new(path_start, path_end);
 
     let mut framing = Framing::default();
@@ -631,6 +641,30 @@ pub fn parse_request_with(buf: &[u8], req: &mut Request, rules: &HeadRules) -> R
     req.expect_continue = expect && version == Version::Http11;
     req.head_len = head_end;
     Ok(true)
+}
+
+/// A CONNECT target: a host (an IPv6 address in brackets) and a port of
+/// digits, the characters nginx's request line parser allows.
+fn authority_form(t: &[u8]) -> bool {
+    let (host, port) = if t.first() == Some(&b'[') {
+        match memchr(b']', t) {
+            Some(i) if t.get(i + 1) == Some(&b':') => (&t[1..i], &t[i + 2..]),
+            _ => return false,
+        }
+    } else {
+        match memchr(b':', t) {
+            Some(i) => (&t[..i], &t[i + 1..]),
+            None => return false,
+        }
+    };
+    let host_ok = if t[0] == b'[' {
+        host.iter()
+            .all(|&c| c.is_ascii_alphanumeric() || b":-._~!$&'()*+,;=".contains(&c))
+    } else {
+        host.iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
+    };
+    !host.is_empty() && host_ok && !port.is_empty() && port.iter().all(u8::is_ascii_digit)
 }
 
 /// Host header syntax nginx accepts: no path separators, no control bytes, no

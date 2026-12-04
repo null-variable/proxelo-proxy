@@ -319,6 +319,9 @@ impl<'s> Phases<'s> {
             Action::Gateway(g) => Ok(Outcome::Pass(g.proxy.clone())),
             Action::Memcached(m) => Ok(Outcome::Pass(m.proxy.clone())),
             Action::Grpc(p) => Ok(Outcome::Pass(p.clone())),
+            // nginx answers other methods 405 from the tunnel handler.
+            Action::Tunnel(_) if x.req.method != Method::Connect => Err(Next::Error(405)),
+            Action::Tunnel(p) => Ok(Outcome::Pass(p.clone())),
             Action::StubStatus => {
                 if matches!(x.req.method, Method::Get | Method::Head) {
                     Ok(Outcome::StubStatus)

@@ -51,6 +51,42 @@ fn absolute_form_overrides_host() {
 }
 
 #[test]
+fn connect_takes_authority_form() {
+    let raw = b"CONNECT Example.com:443 HTTP/1.1\r\nHost: other\r\n\r\n";
+    let r = req(raw).unwrap().unwrap();
+    assert_eq!(r.method, Method::Connect);
+    assert_eq!(r.host.unwrap().get(raw), b"Example.com:443");
+    // nginx's URI for CONNECT is the "/" of the version.
+    assert_eq!(r.target.get(raw), b"/");
+    assert_eq!(r.path.get(raw), b"/");
+    let raw = b"CONNECT [::1]:8443 HTTP/1.1\r\nHost: a\r\n\r\n";
+    assert_eq!(
+        req(raw).unwrap().unwrap().host.unwrap().get(raw),
+        b"[::1]:8443"
+    );
+    for bad in [
+        &b"CONNECT example.com HTTP/1.1\r\nHost: a\r\n\r\n"[..],
+        b"CONNECT example.com: HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"CONNECT :443 HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"CONNECT /x HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"CONNECT http://a:1/ HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"CONNECT a:1/ HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"CONNECT a_b:1 HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"CONNECT a:1x HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"CONNECT [::1] HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"CONNECT []:1 HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"CONNECT [::1/]:1 HTTP/1.1\r\nHost: a\r\n\r\n",
+    ] {
+        assert_eq!(
+            req(bad).map(|_| ()),
+            Err(Error::BadRequest),
+            "{}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
+
+#[test]
 fn framing() {
     let r = req(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\n\r\n")
         .unwrap()

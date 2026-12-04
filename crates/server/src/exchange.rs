@@ -220,6 +220,25 @@ pub(crate) struct Exchange {
 }
 
 /// Lowercases `raw` into `out` without the port and a trailing dot.
+/// The port of a host[:port] (an IPv6 address in brackets), as nginx
+/// keeps it for $request_port: 1-65535, otherwise none.
+fn host_port(raw: &[u8]) -> Option<u16> {
+    let after = if raw.first() == Some(&b'[') {
+        &raw[raw.iter().position(|&c| c == b']')? + 1..]
+    } else {
+        &raw[raw.iter().position(|&c| c == b':').unwrap_or(raw.len())..]
+    };
+    let digits = after.strip_prefix(b":")?;
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut port = 0u16;
+    for &d in digits {
+        port = port.checked_mul(10)?.checked_add(u16::from(d - b'0'))?;
+    }
+    (port != 0).then_some(port)
+}
+
 fn host_key(raw: &[u8], out: &mut Vec<u8>) {
     let end = if raw.first() == Some(&b'[') {
         raw.iter()
@@ -444,6 +463,11 @@ impl Exchange {
     }
 
     /// The host for site lookup, `None` when the request has none.
+    /// $request_port: the port of the host the request names.
+    pub fn request_port(&self) -> Option<u16> {
+        host_port(self.req.host?.get(&self.head))
+    }
+
     pub fn host(&self) -> Option<&[u8]> {
         (!self.host.is_empty()).then_some(&self.host[..])
     }
@@ -686,6 +710,25 @@ pub(crate) fn to_get(x: &mut Exchange) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_ports() {
+        for (raw, want) in [
+            (&b"example.com"[..], None),
+            (b"example.com:8080", Some(8080)),
+            (b"example.com:", None),
+            (b"example.com:0", None),
+            (b"example.com:65535", Some(65535)),
+            (b"example.com:65536", None),
+            (b"example.com:080", Some(80)),
+            (b"example.com:0000443", Some(443)),
+            (b"example.com:12a", None),
+            (b"[::1]", None),
+            (b"[::1]:443", Some(443)),
+        ] {
+            assert_eq!(host_port(raw), want, "{}", String::from_utf8_lossy(raw));
+        }
+    }
 
     #[test]
     fn host_keys() {

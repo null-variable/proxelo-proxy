@@ -246,6 +246,16 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
             }
         }
         Var::ServerPort => push_u64(out, u64::from(x.local.port())),
+        Var::RequestPort => {
+            if let Some(port) = x.request_port() {
+                push_u64(out, u64::from(port));
+            }
+        }
+        Var::IsRequestPort => {
+            if x.request_port().is_some() {
+                out.push(b':');
+            }
+        }
         Var::RemoteAddr => _ = write!(out, "{}", x.peer.ip()),
         Var::BinaryRemoteAddr => match x.peer.ip() {
             std::net::IpAddr::V4(a) => out.extend_from_slice(&a.octets()),

@@ -413,16 +413,16 @@ where
 /// ends; with it a side's end is passed on (a write shutdown) and it ends
 /// when both have, as nginx proxy_half_close. Either way an error or
 /// `idle` without data in a direction that is still open ends it.
-#[allow(clippy::too_many_arguments)]
-async fn relay<C, U>(
+/// Returns the bytes sent up and down.
+pub(crate) async fn relay<C, U>(
     client: C,
     up: U,
     idle: Duration,
     half_close: bool,
     (upload, download): (u64, u64),
-    x: &mut Exchange,
     picked: &mut Picked<'_>,
-) where
+) -> (u64, u64)
+where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
@@ -485,14 +485,10 @@ async fn relay<C, U>(
     if header.load(Relaxed) {
         picked.reached(TimeMetric::Header);
     }
-    let s = session(x);
-    s.received += up_n;
-    s.upstream_sent += up_n;
-    s.upstream_received += down_n;
-    x.sent.bytes += down_n;
     let _ = timeout(idle, cw.shutdown()).await;
     let _ = timeout(idle, uw.shutdown()).await;
     picked.reached(TimeMetric::LastByte);
+    (up_n, down_n)
 }
 
 /// A rate template's value: a size (nginx ngx_parse_size); an invalid one
@@ -889,7 +885,12 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         rate(x, s.upload_rate.as_ref()),
         rate(x, s.download_rate.as_ref()),
     );
-    relay(client, up, s.timeout, s.half_close, rates, x, &mut picked).await;
+    let (up_n, down_n) = relay(client, up, s.timeout, s.half_close, rates, &mut picked).await;
+    let ss = session(x);
+    ss.received += up_n;
+    ss.upstream_sent += up_n;
+    ss.upstream_received += down_n;
+    x.sent.bytes += down_n;
     Ended::Status(200)
 }
 
