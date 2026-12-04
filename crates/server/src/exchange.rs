@@ -594,13 +594,13 @@ impl Exchange {
         if find(b"Opera").is_some() {
             return Browser::Other;
         }
-        if let Some(i) = find(b"MSIE ") {
-            // "MSIE 6.0": nginx needs the version digit and dot to follow.
+        // nginx needs three bytes after "MSIE ".
+        if let Some(i) = find(b"MSIE ").filter(|&i| i + 7 < ua.len()) {
             let v = &ua[i + 5..];
             let msie6 = v.get(1) == Some(&b'.')
                 && match v.first() {
                     Some(b'4' | b'5') => true,
-                    Some(b'6') => !v[2..].windows(3).any(|w| w == b"SV1"),
+                    Some(b'6') => !v[3..].windows(3).any(|w| w == b"SV1"),
                     _ => false,
                 };
             return if msie6 { Browser::Msie6 } else { Browser::Msie };

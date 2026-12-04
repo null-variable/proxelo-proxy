@@ -12,6 +12,7 @@ mod cond;
 mod edits;
 mod filters;
 mod http;
+mod json;
 mod lookup;
 mod runtime;
 mod template;

@@ -1143,6 +1143,9 @@ fn gzip_disable_msie6_and_line_size() {
     ));
     assert!(gz("Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 6.0)"));
     assert!(gz("Opera/9.0 (MSIE 6.0; Windows NT 5.0)"));
+    // nginx looks for SV1 from the eighth byte after "MSIE ".
+    assert!(!gz("X MSIE 6.SV1x"));
+    assert!(gz("X MSIE 6.0SV1"));
     // A request line past 80 bytes is 414, a header line 400.
     let (h, _) = get(
         addr,
@@ -1216,6 +1219,106 @@ fn geo_proxy() {
     assert_eq!(ask("X-Forwarded-For: 192.168.0.1, 10.1.1.1\r\n"), "ten lan");
     assert_eq!(ask("X-Forwarded-For: 8.8.8.8, 10.1.1.1\r\n"), "ten far");
     assert_eq!(ask("X-Forwarded-For: bogus\r\n"), "lo lo");
+}
+
+/// nginx json_set: values from a JSON source; invalid JSON leaves them
+/// empty.
+#[test]
+fn json_lookups() {
+    use path_match::Kind::Prefix;
+    let ret = action::Kind::Return(ir::ReturnAction {
+        status: 200,
+        text: "[$a] [$b] [$c]".into(),
+    });
+    let mut snap = snapshot(vec![route(Prefix, "/", ret)], vec![]);
+    let key = |k: &str| ir::LookupJsonStep {
+        step: Some(ir::lookup_json_step::Step::Key(k.into())),
+    };
+    let json = |name: &str, path: Vec<ir::LookupJsonStep>| ir::Lookup {
+        name: name.into(),
+        source: "$http_x_json".into(),
+        kind: Some(ir::lookup::Kind::Json(ir::LookupJson {
+            path,
+            max_depth: 3,
+        })),
+    };
+    snap.lookups = vec![
+        json("a", vec![key("a")]),
+        json(
+            "b",
+            vec![
+                key("b"),
+                ir::LookupJsonStep {
+                    step: Some(ir::lookup_json_step::Step::Index(1)),
+                },
+            ],
+        ),
+        // A lookup over another: the value of $b as JSON.
+        ir::Lookup {
+            source: "$b".into(),
+            ..json("c", vec![key("k")])
+        },
+    ];
+    let (_, addr) = start(&snap);
+    let ask = |json: &str| {
+        let (h, b) = get(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: example.com\r\nX-Json: {json}\r\n\r\n"),
+        );
+        assert_eq!(status(&h), 200, "{h}");
+        String::from_utf8(b).unwrap()
+    };
+    assert_eq!(
+        ask(r#"{"a":"x\u00e9","b":[0,{"k":true}]}"#),
+        "[xé] [{\"k\":true}] [true]"
+    );
+    assert_eq!(ask(r#"{"a":1,"a":null}"#), "[null] [] []");
+    assert_eq!(ask(r#"{"a":1,}"#), "[] [] []");
+    // Deeper than json_max_depth 3.
+    assert_eq!(ask(r#"{"a":1,"b":[[[]]]}"#), "[] [] []");
+    assert_eq!(ask(""), "[] [] []");
+}
+
+/// nginx's browser module and $msie.
+#[test]
+fn browser_variables() {
+    use path_match::Kind::Prefix;
+    let ret = action::Kind::Return(ir::ReturnAction {
+        status: 200,
+        text: "[$modern_browser] [$ancient_browser] [$msie]".into(),
+    });
+    let mut r = route(Prefix, "/", ret.clone());
+    r.http = Some(ir::Http {
+        browsers: Some(ir::Browsers {
+            modern: vec![ir::ModernBrowser {
+                name: ir::modern_browser::Name::Msie as i32,
+                version: 9_000_000,
+            }],
+            ancient_value: Some("old".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let snap = snapshot(vec![r, route(Prefix, "/plain", ret)], vec![]);
+    let (_, addr) = start(&snap);
+    let ask = |path: &str, ua: &str| {
+        let (h, b) = get(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: example.com\r\n{ua}\r\n"),
+        );
+        assert_eq!(status(&h), 200, "{h}");
+        String::from_utf8(b).unwrap()
+    };
+    let msie = |v: &str| format!("User-Agent: Mozilla/4.0 (compatible; MSIE {v}; Windows NT)\r\n");
+    assert_eq!(ask("/", &msie("10.0")), "[1] [] [1]");
+    assert_eq!(ask("/", &msie("8.0")), "[] [old] [1]");
+    assert_eq!(ask("/", "User-Agent: curl/8\r\n"), "[] [old] []");
+    assert_eq!(ask("/", ""), "[] [old] []");
+    // Without browsers every User-Agent is ancient, valued "1".
+    assert_eq!(ask("/plain", &msie("10.0")), "[] [1] [1]");
+    // nginx needs three bytes after "MSIE ".
+    assert_eq!(ask("/plain", "User-Agent: MSIE 6.\r\n"), "[] [1] []");
+    assert_eq!(ask("/plain", "User-Agent: MSIE 6.0\r\n"), "[] [1] [1]");
 }
 
 /// nginx proxy_redirect, proxy_cookie_* and proxy_intercept_errors.

@@ -1,4 +1,4 @@
-//! Lookup variables: nginx map, geo and split_clients.
+//! Lookup variables: nginx map, geo, split_clients and json_set.
 //!
 //! A lookup expands its source template and finds the value in a table built
 //! once per snapshot. Serving evaluates them through the request's variable
@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use foldhash::fast::FixedState;
-use proxelo_api::snapshot::v1::{self as ir, lookup, lookup_map_entry};
+use proxelo_api::snapshot::v1::{self as ir, lookup, lookup_json_step, lookup_map_entry};
 
 use crate::access::{Cidr, RealIp};
 use crate::runtime::{Captures, MatchError, Pattern};
@@ -34,6 +34,22 @@ pub enum Table {
     Map(MapTable),
     Geo(GeoTable),
     Split(SplitTable),
+    Json(JsonTable),
+}
+
+/// nginx json_set: the value at `path` in the source JSON.
+#[derive(Debug)]
+pub struct JsonTable {
+    pub path: Box<[JsonStep]>,
+    /// Containers nested deeper make the source invalid (json_max_depth).
+    pub max_depth: u32,
+}
+
+/// One step of a json_set path: an object member or an array element.
+#[derive(Debug, PartialEq, Eq)]
+pub enum JsonStep {
+    Key(Box<[u8]>),
+    Index(u32),
 }
 
 /// nginx map.
@@ -524,6 +540,31 @@ pub(crate) fn build(vars: &[String], list: &[ir::Lookup]) -> Result<Built, Inval
                     parts: parts.into(),
                 })
             }
+            Some(lookup::Kind::Json(j)) => {
+                if l.source.is_empty() {
+                    return Err((at("source"), "must not be empty".into()));
+                }
+                if j.path.is_empty() {
+                    return Err((at("json.path"), "must not be empty".into()));
+                }
+                let mut path = Vec::with_capacity(j.path.len());
+                for (s, step) in j.path.iter().enumerate() {
+                    path.push(match &step.step {
+                        Some(lookup_json_step::Step::Key(k)) => JsonStep::Key(k.as_bytes().into()),
+                        Some(lookup_json_step::Step::Index(n)) => JsonStep::Index(*n),
+                        None => return Err((at(&format!("json.path[{s}]")), "missing".into())),
+                    });
+                }
+                let max_depth = match j.max_depth {
+                    0 => 32,
+                    n @ 1..=256 => n,
+                    _ => return Err((at("json.max_depth"), "must be at most 256".into())),
+                };
+                Table::Json(JsonTable {
+                    path: path.into(),
+                    max_depth,
+                })
+            }
             None => return Err((at("kind"), "missing".into())),
         };
         names.push(l.name.as_str().into());
@@ -852,5 +893,58 @@ mod tests {
         };
         let (_, names) = build(&[], &[a, b]).unwrap();
         assert_eq!(names.len(), 2);
+    }
+
+    #[test]
+    fn json_lookups() {
+        let json =
+            |source: &str, path: Vec<Option<lookup_json_step::Step>>, max_depth| ir::Lookup {
+                name: "v".into(),
+                source: source.into(),
+                kind: Some(lookup::Kind::Json(ir::LookupJson {
+                    path: path
+                        .into_iter()
+                        .map(|step| ir::LookupJsonStep { step })
+                        .collect(),
+                    max_depth,
+                })),
+            };
+        let key = |k: &str| Some(lookup_json_step::Step::Key(k.into()));
+        let ls = build(
+            &[],
+            &[json(
+                "$arg_j",
+                vec![key("a"), Some(lookup_json_step::Step::Index(2))],
+                0,
+            )],
+        )
+        .unwrap()
+        .0;
+        let Table::Json(t) = &ls[0].table else {
+            panic!()
+        };
+        assert_eq!(
+            *t.path,
+            [JsonStep::Key(b"a".as_slice().into()), JsonStep::Index(2)]
+        );
+        assert_eq!(t.max_depth, 32);
+        let ls = build(&[], &[json("$arg_j", vec![key("a")], 256)])
+            .unwrap()
+            .0;
+        let Table::Json(t) = &ls[0].table else {
+            panic!()
+        };
+        assert_eq!(t.max_depth, 256);
+        let err = |l| build(&[], &[l]).unwrap_err();
+        assert_eq!(err(json("", vec![key("a")], 0)).0, "lookups[0].source");
+        assert_eq!(err(json("$arg_j", vec![], 0)).0, "lookups[0].json.path");
+        assert_eq!(
+            err(json("$arg_j", vec![key("a"), None], 0)).0,
+            "lookups[0].json.path[1]"
+        );
+        assert_eq!(
+            err(json("$arg_j", vec![key("a")], 257)).0,
+            "lookups[0].json.max_depth"
+        );
     }
 }

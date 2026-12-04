@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use proxelo_http1::{Version, push_u64};
 use proxelo_snapshot::{Part, Table, Template, Var, murmur2};
 
-use crate::exchange::Exchange;
+use crate::exchange::{Browser, Exchange};
 use crate::tls::ClientVerify;
 
 /// Expands `t` into `tmpl`.
@@ -191,6 +191,11 @@ fn lookup(x: &mut Exchange, i: u32) -> (u32, u32) {
             src.clear();
             src.extend_from_slice(v);
         }
+        Table::Json(t) => {
+            let n = src.len();
+            // Not found or invalid: empty, as nginx's not found value.
+            t.find_into(&mut src, n);
+        }
     }
     let start = x.lookup_buf.len() as u32;
     x.lookup_buf.extend_from_slice(&src);
@@ -344,6 +349,20 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         }
         Var::SecureLink => crate::special::secure_link(x, out, false),
         Var::SecureLinkExpires => crate::special::secure_link(x, out, true),
+        Var::Msie => {
+            if matches!(x.browser(), Browser::Msie | Browser::Msie6) {
+                out.push(b'1');
+            }
+        }
+        Var::ModernBrowser | Var::AncientBrowser => {
+            let b = &x.http.browsers;
+            let modern = b.modern(x.request_header(b"user-agent"));
+            match (modern, matches!(v, Var::ModernBrowser)) {
+                (true, true) => out.extend_from_slice(&b.modern_value),
+                (false, false) => out.extend_from_slice(&b.ancient_value),
+                _ => {}
+            }
+        }
         Var::ConnectionsActive => push_u64(out, crate::metrics::status().active),
         Var::ConnectionsReading => push_u64(out, crate::metrics::status().reading),
         Var::ConnectionsWriting => push_u64(out, crate::metrics::status().writing),

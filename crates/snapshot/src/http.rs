@@ -141,6 +141,139 @@ pub struct Http {
     /// early_hints: an upstream 103 goes on to the client when any
     /// expands to neither empty nor "0".
     pub early_hints: Box<[Template]>,
+    /// modern_browser and ancient_browser.
+    pub browsers: Arc<Browsers>,
+}
+
+/// nginx's browser module: whether a User-Agent is modern or ancient.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Browsers {
+    /// In nginx's order (Opera first, as its User-Agent may name MSIE), as
+    /// (offset the search starts at, what to find, then the version).
+    modern: Box<[(usize, &'static [u8], u32)]>,
+    modern_unlisted: bool,
+    ancient: Box<[Box<[u8]>]>,
+    netscape4: bool,
+    pub modern_value: Box<[u8]>,
+    pub ancient_value: Box<[u8]>,
+}
+
+impl Default for Browsers {
+    fn default() -> Self {
+        Browsers {
+            modern: Box::default(),
+            modern_unlisted: false,
+            ancient: Box::default(),
+            netscape4: false,
+            modern_value: b"1".as_slice().into(),
+            ancient_value: b"1".as_slice().into(),
+        }
+    }
+}
+
+/// Where nginx looks for each browser's version: skip, then find.
+const MASKS: [(usize, &[u8]); 5] = [
+    (0, b"Opera"),
+    (b"Mozilla/4.0 (compatible; ".len(), b"MSIE "),
+    (b"Mozilla/5.0 (".len(), b"rv:"),
+    (b"Mozilla/5.0 (".len(), b"Safari/"),
+    (b"Mozilla/5.0 (compatible; ".len(), b"Konqueror/"),
+];
+
+impl Browsers {
+    fn build(b: &ir::Browsers) -> Result<Self, (&'static str, String)> {
+        let mut modern = Vec::with_capacity(b.modern.len() + 1);
+        for m in &b.modern {
+            let slot = match m.name() {
+                ir::modern_browser::Name::Unspecified => {
+                    return Err(("browsers.modern.name", "missing".into()));
+                }
+                ir::modern_browser::Name::Opera => 0,
+                ir::modern_browser::Name::Msie => 1,
+                ir::modern_browser::Name::Gecko => 2,
+                ir::modern_browser::Name::Safari => 3,
+                ir::modern_browser::Name::Konqueror => 4,
+            };
+            modern.push((slot, m.version));
+        }
+        // Opera may name MSIE: unlisted, it is never modern by version.
+        if !modern.is_empty() && !modern.iter().any(|m| m.0 == 0) {
+            modern.push((0, 4_001_000_000));
+        }
+        modern.sort_by_key(|m| m.0);
+        Ok(Browsers {
+            modern: modern
+                .into_iter()
+                .map(|(slot, v)| (MASKS[slot].0, MASKS[slot].1, v))
+                .collect(),
+            modern_unlisted: b.modern_unlisted,
+            ancient: b.ancient.iter().map(|a| a.as_bytes().into()).collect(),
+            netscape4: b.netscape4,
+            modern_value: b.modern_value.as_deref().unwrap_or("1").as_bytes().into(),
+            ancient_value: b.ancient_value.as_deref().unwrap_or("1").as_bytes().into(),
+        })
+    }
+
+    /// Whether `ua` is a modern browser, as nginx's ngx_http_browser.
+    pub fn modern(&self, ua: Option<&[u8]>) -> bool {
+        let Some(ua) = ua else {
+            return self.modern_unlisted;
+        };
+        // strstr: an empty needle is found at the start.
+        let find = |from: &[u8], needle: &[u8]| {
+            needle.is_empty() || from.windows(needle.len()).any(|w| w == needle)
+        };
+        let at = |from: &[u8], needle: &[u8]| from.windows(needle.len()).position(|w| w == needle);
+        if !self.modern.is_empty() {
+            for &(skip, name, version) in self.modern.iter() {
+                let Some(from) = ua.get(skip..) else {
+                    continue;
+                };
+                let Some(at) = at(from, name) else {
+                    continue;
+                };
+                let rest = &from[at..];
+                // Opera's mask adds "Opera " though it finds "Opera".
+                let add = if skip == 0 { 6 } else { name.len() };
+                let Some(digits) = rest.get(add..).filter(|d| !d.is_empty()) else {
+                    continue;
+                };
+                // nginx's ngx_uint_t arithmetic.
+                let mut sum: u64 = 0;
+                let mut part: u64 = 0;
+                let mut scale: u64 = 1_000_000;
+                for &c in digits {
+                    match c {
+                        b'0'..=b'9' => {
+                            part = part.wrapping_mul(10).wrapping_add(u64::from(c - b'0'))
+                        }
+                        b'.' => {
+                            sum = sum.wrapping_add(part.wrapping_mul(scale));
+                            if sum > u64::from(version) {
+                                return true;
+                            }
+                            part = 0;
+                            scale /= 100;
+                        }
+                        _ => break,
+                    }
+                }
+                sum = sum.wrapping_add(part.wrapping_mul(scale));
+                return sum >= u64::from(version);
+            }
+        }
+        if self.netscape4
+            && ua.len() > b"Mozilla/4.72 ".len()
+            && ua.starts_with(b"Mozilla/")
+            && (b'1'..=b'4').contains(&ua[8])
+        {
+            return false;
+        }
+        if self.ancient.iter().any(|a| find(ua, a)) {
+            return false;
+        }
+        self.modern_unlisted
+    }
 }
 
 /// nginx client_body_in_file_only: proxied request bodies go to a named
@@ -524,6 +657,7 @@ impl Default for Http {
             secure_link: None,
             body_in_file: BodyInFile::Off,
             early_hints: Box::default(),
+            browsers: Arc::default(),
         }
     }
 }
@@ -672,6 +806,10 @@ impl Http {
                 .iter()
                 .map(|t| Template::parse_in(t, lookups).map_err(|e| ("early_hints", e)))
                 .collect::<Result<_, _>>()?,
+            browsers: match &h.browsers {
+                Some(b) => Arc::new(Browsers::build(b)?),
+                None => Arc::default(),
+            },
             body_in_file: match h.body_in_file() {
                 ir::BodyInFile::Unspecified => BodyInFile::Off,
                 ir::BodyInFile::On => BodyInFile::On,
@@ -781,6 +919,145 @@ mod tests {
             });
             assert!(e.is_err(), "{e:?}");
         }
+    }
+
+    #[test]
+    fn browsers_as_nginx() {
+        use ir::modern_browser::Name;
+        let modern = |name: Name, version| ir::ModernBrowser {
+            name: name as i32,
+            version,
+        };
+        // modern_browser gecko 27.0; msie 9.0; safari 600.1;
+        // ancient_browser Links Lynx netscape4; modern_browser_value modern.
+        let b = Browsers::build(&ir::Browsers {
+            modern: vec![
+                modern(Name::Gecko, 27_000_000),
+                modern(Name::Msie, 9_000_000),
+                modern(Name::Safari, 600_010_000),
+            ],
+            ancient: vec!["Links".into(), "Lynx".into()],
+            netscape4: true,
+            modern_value: Some("modern".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(&*b.modern_value, b"modern");
+        assert_eq!(&*b.ancient_value, b"1");
+        // As nginx 1.31.10 answered.
+        for (ua, want) in [
+            (None, false),
+            (
+                Some("Mozilla/5.0 (X11; rv:27.0) Gecko/20100101 Firefox/27.0"),
+                true,
+            ),
+            (Some("Mozilla/5.0 (X11; rv:26.9) Gecko/20100101"), false),
+            (Some("Mozilla/5.0 (X11; rv:27.0.1) Gecko"), true),
+            (
+                Some("Mozilla/4.0 (compatible; MSIE 8.0; Windows NT)"),
+                false,
+            ),
+            (
+                Some("Mozilla/4.0 (compatible; MSIE 10.0; Windows NT)"),
+                true,
+            ),
+            (Some("Opera/9.80 (Windows NT 6.1; MSIE 10.0)"), false),
+            (
+                Some("Mozilla/4.0 (compatible; MSIE 9.0; Opera 10.5)"),
+                false,
+            ),
+            (Some("Mozilla/4.72 [en]"), false),
+            (Some("Lynx/2.8"), false),
+            (Some("curl/8"), false),
+            (
+                Some("Mozilla/5.0 (Macintosh) AppleWebKit Safari/600.1.4"),
+                true,
+            ),
+            (Some("Mozilla/5.0 (Macintosh) Safari/600"), false),
+            (Some("Mozilla/5.0 (X11; rv:"), false),
+            (Some("Mozilla/5.0 (X11; rv:28)"), true),
+            (Some("Mozilla/5.0 (X11; rv:26.99999999.1)"), true),
+            // nginx's 64-bit sum wraps below 27.0 by the end.
+            (Some("Mozilla/5.0 (X11; rv:27.970298738277122415)"), false),
+            // Modern as soon as a dotted part passes, though the sum wraps.
+            (Some("Mozilla/5.0 (X11; rv:161409010644958576.64)"), true),
+            // 2^58 * 1000000 wraps to 0.
+            (Some("Mozilla/5.0 (X11; rv:288230376151711744.0)"), false),
+        ] {
+            assert_eq!(b.modern(ua.map(str::as_bytes)), want, "{ua:?}");
+        }
+        // modern_browser unlisted; ancient_browser Wget.
+        let u = Browsers::build(&ir::Browsers {
+            modern_unlisted: true,
+            ancient: vec!["Wget".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        for (ua, want) in [
+            (None, true),
+            (Some("Wget/1.0"), false),
+            (Some("curl/8"), true),
+            (Some("Mozilla/4.7"), true),
+            (Some("Lynx/2.8"), true),
+        ] {
+            assert_eq!(u.modern(ua.map(str::as_bytes)), want, "{ua:?}");
+        }
+        // Netscape 4 needs more than "Mozilla/4.72 " and Mozilla/1 to 4.
+        let n = Browsers::build(&ir::Browsers {
+            modern_unlisted: true,
+            netscape4: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(n.modern(Some(b"Mozilla/4.7")));
+        assert!(n.modern(Some(b"Mozilla/4.72x")));
+        assert!(!n.modern(Some(b"Mozilla/4.72xy")));
+        assert!(!n.modern(Some(b"Mozilla/1.0 [en] X")));
+        assert!(n.modern(Some(b"Mozilla/5.0 (X11) Gecko")));
+        assert!(n.modern(Some(b"Mozilla/0.0 (X11) Gecko")));
+        // An empty substring is in every User-Agent, as strstr finds it.
+        let e = Browsers::build(&ir::Browsers {
+            modern_unlisted: true,
+            ancient: vec![String::new()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!e.modern(Some(b"curl/8")));
+        // Listed with unlisted: a version that is not there moves on.
+        let l = Browsers::build(&ir::Browsers {
+            modern: vec![modern(Name::Gecko, 27_000_000)],
+            modern_unlisted: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(l.modern(Some(b"Mozilla/5.0 (X11; rv:")));
+        assert!(!l.modern(Some(b"Mozilla/5.0 (X11; rv:x")));
+        assert!(l.modern(Some(b"Mozilla/5.0")));
+        // Listed Opera: by its version after "Opera ".
+        let o = Browsers::build(&ir::Browsers {
+            modern: vec![modern(Name::Opera, 10_000_000), modern(Name::Msie, 1)],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(o.modern(Some(b"Mozilla/4.0 (compatible; MSIE 9.0; Opera 10.5)")));
+        assert!(!o.modern(Some(b"Mozilla/4.0 (compatible; MSIE 9.0; Opera 9.5)")));
+        // Konqueror after "Mozilla/5.0 (compatible; ".
+        let k = Browsers::build(&ir::Browsers {
+            modern: vec![modern(Name::Konqueror, 3_050_000)],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(k.modern(Some(b"Mozilla/5.0 (compatible; Konqueror/3.5; Linux)")));
+        assert!(!k.modern(Some(b"Mozilla/5.0 (compatible; Konqueror/3.4; Linux)")));
+        assert_eq!(
+            Browsers::build(&ir::Browsers {
+                modern: vec![modern(Name::Unspecified, 1)],
+                ..Default::default()
+            })
+            .unwrap_err()
+            .0,
+            "browsers.modern.name"
+        );
     }
 
     #[test]

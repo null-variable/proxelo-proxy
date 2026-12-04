@@ -63,6 +63,12 @@ pub enum Var {
     /// `$secure_link` and `$secure_link_expires` (secure_link).
     SecureLink,
     SecureLinkExpires,
+    /// `$msie`: "1" for MSIE, as nginx tells it.
+    Msie,
+    /// `$modern_browser`, `$ancient_browser`: the route's value when the
+    /// User-Agent is that kind.
+    ModernBrowser,
+    AncientBrowser,
     /// `$connections_active` and the others of stub_status.
     ConnectionsActive,
     ConnectionsReading,
@@ -314,6 +320,9 @@ fn var(name: &str) -> Option<Part> {
         "invalid_referer" => Var::InvalidReferer,
         "secure_link" => Var::SecureLink,
         "secure_link_expires" => Var::SecureLinkExpires,
+        "msie" => Var::Msie,
+        "modern_browser" => Var::ModernBrowser,
+        "ancient_browser" => Var::AncientBrowser,
         "connections_active" => Var::ConnectionsActive,
         "connections_reading" => Var::ConnectionsReading,
         "connections_writing" => Var::ConnectionsWriting,
