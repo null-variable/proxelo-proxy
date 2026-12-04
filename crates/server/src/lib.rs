@@ -28,6 +28,7 @@ mod h3;
 mod handoff;
 mod headers;
 mod health;
+mod image;
 mod io;
 mod jwt;
 mod limits;

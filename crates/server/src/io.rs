@@ -16,6 +16,16 @@ pub(crate) struct Stream {
     /// A read or write of the client timed out (nginx c->timedout), or the
     /// request asked to close without a response (444).
     pub timed_out: bool,
+    /// The response is written here instead, for image_filter, which
+    /// needs all of it before anything goes out.
+    pub capture: Option<Capture>,
+}
+
+/// A response held back whole, up to `limit` bytes; a write past it fails.
+pub(crate) struct Capture {
+    pub data: Vec<u8>,
+    pub limit: usize,
+    pub over: bool,
 }
 
 pub(crate) enum Io {
@@ -42,6 +52,7 @@ impl Stream {
         Self {
             io,
             timed_out: false,
+            capture: None,
         }
     }
 
@@ -84,7 +95,18 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match &mut self.get_mut().io {
+        let this = self.get_mut();
+        if let Some(c) = &mut this.capture {
+            let room = c.limit - c.data.len();
+            if room == 0 && !buf.is_empty() {
+                c.over = true;
+                return Poll::Ready(Err(io::Error::other("response held back too long")));
+            }
+            let n = buf.len().min(room);
+            c.data.extend_from_slice(&buf[..n]);
+            return Poll::Ready(Ok(n));
+        }
+        match &mut this.io {
             Io::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Io::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
             Io::Pipe(s) => Pin::new(s).poll_write(cx, buf),
@@ -92,7 +114,11 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().io {
+        let this = self.get_mut();
+        if this.capture.is_some() {
+            return Poll::Ready(Ok(()));
+        }
+        match &mut this.io {
             Io::Tcp(s) => Pin::new(s).poll_flush(cx),
             Io::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
             Io::Pipe(s) => Pin::new(s).poll_flush(cx),

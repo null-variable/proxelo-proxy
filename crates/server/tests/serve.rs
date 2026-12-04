@@ -4000,3 +4000,225 @@ fn access_log_buffer_flush_gzip() {
     assert_eq!(sorted(&out), "/gz/a\n/gz/b");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// image_filter as nginx 1.31.10 answered: the head it rebuilds, the
+/// connection ending after a body it could not take, ranges off, HEAD,
+/// 304, error_page and the buffer limit.
+#[test]
+fn image_filter_like_nginx() {
+    use path_match::Kind::Prefix;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/image");
+    let img = |prefix: &str, f: ir::ImageFilter| {
+        let mut r = route(
+            Prefix,
+            prefix,
+            action::Kind::Static(StaticAction {
+                root: format!("{}/", dir.display()),
+                alias: prefix.len() as u32,
+                ..Default::default()
+            }),
+        );
+        r.filters = Some(ir::Filters {
+            image: Some(f),
+            ..Default::default()
+        });
+        r
+    };
+    use ir::image_filter::Mode;
+    let mode = |m: Mode, w: &str, h: &str| ir::ImageFilter {
+        mode: m.into(),
+        width: w.into(),
+        height: h.into(),
+        buffer_size: 1 << 20,
+        ..Default::default()
+    };
+    let mut resize = img("/r/", mode(Mode::Resize, "100", "100"));
+    resize.response_headers = Some(ir::HeaderOps {
+        add: vec![ir::HeaderValue {
+            name: "X-Kept".into(),
+            value: "yes".into(),
+            always: false,
+        }],
+        ..Default::default()
+    });
+    let mut fallback = img("/fb/", mode(Mode::Resize, "10", "10"));
+    fallback.error_pages = vec![ir::ErrorPage {
+        codes: vec![415],
+        target: Some(ir::error_page::Target::Uri("/test/a.jpg".into())),
+        status: Some(0),
+    }];
+    let mut small = mode(Mode::Resize, "10", "10");
+    small.buffer_size = 1024;
+    let mut none = mode(Mode::Test, "", "");
+    none.buffer_size = 0;
+    let mut gz = img("/gz/", mode(Mode::Size, "", ""));
+    gz.compression = Some(ir::Compression {
+        encodings: vec![ir::compression::Encoding::Gzip.into()],
+        min_length: 1,
+        types: vec!["application/json".into()],
+        ..Default::default()
+    });
+    let snap = snapshot(
+        vec![
+            img("/test/", mode(Mode::Test, "", "")),
+            img("/size/", mode(Mode::Size, "", "")),
+            resize,
+            img(
+                "/var/",
+                ir::ImageFilter {
+                    mode: Mode::Resize.into(),
+                    width: "$arg_w".into(),
+                    height: "$arg_h".into(),
+                    buffer_size: 1 << 20,
+                    ..Default::default()
+                },
+            ),
+            fallback,
+            img("/small/", small),
+            img("/none/", none),
+            gz,
+        ],
+        vec![],
+    );
+    let (_, addr) = start(&snap);
+    // The answers on one connection, and whether it stayed open.
+    let pair = |first: &str| -> (String, Vec<u8>, bool) {
+        let mut s = client(addr);
+        let req = |m: &str, p: &str, extra: &str| {
+            format!("{m} {p} HTTP/1.1\r\nHost: example.com\r\n{extra}\r\n")
+        };
+        let (m, rest) = first.split_once(' ').unwrap();
+        let (p, extra) = rest.split_once('|').unwrap_or((rest, ""));
+        let extra: String = extra
+            .split(';')
+            .filter(|h| !h.is_empty())
+            .map(|h| format!("{h}\r\n"))
+            .collect();
+        s.write_all(req(m, p, &extra).as_bytes()).unwrap();
+        let (head, body) = read_response_to(&mut s, m == "HEAD");
+        // A second request shows whether the connection stayed.
+        let _ = s.write_all(req("GET", "/test/a.jpg", "Connection: close\r\n").as_bytes());
+        let mut more = Vec::new();
+        let _ = s.read_to_end(&mut more);
+        (head, body, more.starts_with(b"HTTP/1.1 200"))
+    };
+    let header = |head: &str, name: &str| -> Option<String> {
+        head.lines().find_map(|l| {
+            let (n, v) = l.split_once(':')?;
+            n.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        })
+    };
+    let etag = |name: &str| {
+        let m = std::fs::metadata(dir.join(name)).unwrap();
+        let t = m
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        format!("\"{t:x}-{:x}\"", m.len())
+    };
+
+    // test: the image as it is, typed by its bytes; ranges are off.
+    let (head, body, open) = pair("GET /test/a.jpg");
+    assert_eq!(status(&head), 200);
+    assert_eq!(body, std::fs::read(dir.join("a.jpg")).unwrap());
+    assert_eq!(header(&head, "content-type").as_deref(), Some("image/jpeg"));
+    assert_eq!(header(&head, "etag"), Some(etag("a.jpg")));
+    assert!(header(&head, "last-modified").is_some());
+    assert_eq!(header(&head, "accept-ranges"), None);
+    assert!(open);
+    // Anything else: 415, and the connection ends.
+    let (head, _, open) = pair("GET /test/h.txt");
+    assert_eq!((status(&head), open), (415, false));
+    let (head, _, open) = pair("GET /test/tr-rot90.gif|Range: bytes=0-1");
+    assert_eq!((status(&head), open), (200, true));
+
+    // size: JSON, a clean head; "{}" for no image.
+    let (head, body, open) = pair("GET /size/d.webp");
+    assert_eq!(
+        body,
+        b"{ \"img\" : { \"width\": 100, \"height\": 50, \"type\": \"webp\" } }\r\n"
+    );
+    assert_eq!(
+        header(&head, "content-type").as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(
+        (header(&head, "etag"), header(&head, "last-modified")),
+        (None, None)
+    );
+    assert!(open);
+    let (head, body, open) = pair("GET /size/missing");
+    assert_eq!(
+        (status(&head), &body[..], open),
+        (200, &b"{}\r\n"[..], false)
+    );
+    let (head, body, _) = pair("HEAD /size/a.jpg");
+    assert_eq!(header(&head, "content-length").as_deref(), Some("61"));
+    assert!(body.is_empty());
+
+    // resize: a new image with a weak ETag, the route's headers kept.
+    let (head, body, open) = pair("GET /r/a.jpg|Range: bytes=0-9");
+    assert_eq!(status(&head), 200);
+    assert_eq!(header(&head, "etag"), Some(format!("W/{}", etag("a.jpg"))));
+    assert_eq!(header(&head, "x-kept").as_deref(), Some("yes"));
+    assert_eq!(header(&head, "accept-ranges"), None);
+    assert_eq!(
+        header(&head, "content-length"),
+        Some(body.len().to_string())
+    );
+    assert!(open);
+    let jpeg = proxelo_gd::Image::decode(proxelo_gd::Format::Jpeg, &body).unwrap();
+    assert_eq!((jpeg.width(), jpeg.height()), (100, 66));
+    // HEAD sends the new length.
+    let (head, hbody, _) = pair("HEAD /r/a.jpg");
+    assert_eq!(
+        header(&head, "content-length"),
+        Some(body.len().to_string())
+    );
+    assert!(hbody.is_empty());
+    // Small enough: the file itself.
+    let (head, body, _) = pair("GET /r/tr.gif");
+    assert_eq!(header(&head, "etag"), Some(etag("tr.gif")));
+    assert_eq!(body, std::fs::read(dir.join("tr.gif")).unwrap());
+    // 304 passes the filter.
+    let (head, _, open) = pair(&format!("GET /r/a.jpg|If-None-Match: {}", etag("a.jpg")));
+    assert_eq!((status(&head), open), (304, true));
+    // Not an image, or a 404 page: 415 with the always headers only, and
+    // the connection ends.
+    let (head, _, open) = pair("GET /r/missing");
+    assert_eq!((status(&head), open), (415, false));
+    assert_eq!(header(&head, "x-kept"), None);
+
+    // Variables: no number is 415, "-" any size.
+    assert_eq!(status(&pair("GET /var/a.jpg?w=0&h=5").0), 415);
+    let (head, body, _) = pair("GET /var/a.jpg?w=-&h=20");
+    assert_eq!(status(&head), 200);
+    let jpeg = proxelo_gd::Image::decode(proxelo_gd::Format::Jpeg, &body).unwrap();
+    assert_eq!((jpeg.width(), jpeg.height()), (30, 20));
+
+    // error_page takes the 415; its answer is not filtered again.
+    let (head, body, open) = pair("GET /fb/h.txt");
+    assert_eq!(status(&head), 200);
+    assert_eq!(body, std::fs::read(dir.join("a.jpg")).unwrap());
+    assert!(!open);
+
+    // A Content-Length over image_filter_buffer: 415 from the header
+    // filter, and the connection stays.
+    let (head, _, open) = pair("GET /small/a.jpg");
+    assert_eq!((status(&head), open), (415, true));
+    assert_eq!(status(&pair("GET /small/tr.gif").0), 200);
+    assert_eq!(status(&pair("GET /none/tr.gif").0), 415);
+
+    // Compression runs on the filter's answer.
+    let (head, body, _) = pair("GET /gz/a.jpg|Accept-Encoding: gzip");
+    assert_eq!(header(&head, "content-encoding").as_deref(), Some("gzip"));
+    let mut json = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(&dechunk(&body)[..]),
+        &mut json,
+    )
+    .unwrap();
+    assert!(json.starts_with("{ \"img\" : { \"width\": 300,"));
+}

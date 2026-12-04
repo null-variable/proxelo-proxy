@@ -52,6 +52,35 @@ pub struct Filters {
     pub addition: Option<Addition>,
     pub charset: Option<Charset>,
     pub userid: Option<Userid>,
+    pub image: Option<ImageFilter>,
+}
+
+/// nginx image_filter.
+#[derive(Debug)]
+pub struct ImageFilter {
+    pub mode: ImageMode,
+    /// Resize and crop bounds; "-" stands for any size.
+    pub width: Option<Template>,
+    pub height: Option<Template>,
+    pub angle: Option<Template>,
+    /// None: 75.
+    pub jpeg_quality: Option<Template>,
+    /// None: 80.
+    pub webp_quality: Option<Template>,
+    pub sharpen: Option<Template>,
+    pub transparency: bool,
+    pub interlace: bool,
+    /// The longest body taken (image_filter_buffer).
+    pub buffer: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageMode {
+    Test,
+    Size,
+    Rotate,
+    Resize,
+    Crop,
 }
 
 impl Filters {
@@ -176,6 +205,57 @@ fn codes(c: &ir::CharsetCodes, f: &str) -> Result<Box<[u32; 256]>, Invalid> {
         return Err((f.to_string(), "code points must be at most U+FFFF".into()));
     }
     Ok(v)
+}
+
+fn image(i: &ir::ImageFilter, names: &[Box<str>]) -> Result<ImageFilter, Invalid> {
+    use ir::image_filter::Mode;
+    let tmpl = |s: &str, at: &str| -> Result<Option<Template>, Invalid> {
+        if s.is_empty() {
+            return Ok(None);
+        }
+        Template::parse_in(s, names)
+            .map(Some)
+            .map_err(|e| (format!("image.{at}"), e))
+    };
+    let mode = match i.mode() {
+        Mode::Unspecified => return Err(("image.mode".into(), "missing".into())),
+        Mode::Test => ImageMode::Test,
+        Mode::Size => ImageMode::Size,
+        Mode::Rotate => ImageMode::Rotate,
+        Mode::Resize => ImageMode::Resize,
+        Mode::Crop => ImageMode::Crop,
+    };
+    let sized = matches!(mode, ImageMode::Resize | ImageMode::Crop);
+    let width = tmpl(&i.width, "width")?;
+    let height = tmpl(&i.height, "height")?;
+    if sized != width.is_some() || sized != height.is_some() {
+        return Err((
+            "image.width".into(),
+            "must be set with height for resize and crop only".into(),
+        ));
+    }
+    let angle = tmpl(&i.angle, "angle")?;
+    if mode == ImageMode::Rotate && angle.is_none() {
+        return Err(("image.angle".into(), "missing".into()));
+    }
+    if !(sized || mode == ImageMode::Rotate) && angle.is_some() {
+        return Err((
+            "image.angle".into(),
+            "must be unset for test and size".into(),
+        ));
+    }
+    Ok(ImageFilter {
+        mode,
+        width,
+        height,
+        angle,
+        jpeg_quality: tmpl(&i.jpeg_quality, "jpeg_quality")?,
+        webp_quality: tmpl(&i.webp_quality, "webp_quality")?,
+        sharpen: tmpl(&i.sharpen, "sharpen")?,
+        transparency: !i.no_transparency,
+        interlace: i.interlace,
+        buffer: i.buffer_size,
+    })
 }
 
 /// Builds `f`; templates may use the lookup variables `names`.
@@ -346,12 +426,17 @@ pub(crate) fn build(f: &ir::Filters, names: &[Box<str>]) -> Result<Filters, Inva
             })
         }
     };
+    let image = match &f.image {
+        None => None,
+        Some(i) => Some(image(i, names)?),
+    };
     Ok(Filters {
         sub,
         ssi,
         addition,
         charset,
         userid,
+        image,
     })
 }
 
@@ -368,6 +453,54 @@ mod tests {
         assert!(!t.matches(b""));
         assert!(Types::new(&["*".into()], false).matches(b"image/png"));
         assert!(!Types::new(&[], false).matches(b"text/html"));
+    }
+
+    #[test]
+    fn image_filters() {
+        use ir::image_filter::Mode;
+        let mk = |mode: Mode, w: &str, h: &str, angle: &str| ir::ImageFilter {
+            mode: mode.into(),
+            width: w.into(),
+            height: h.into(),
+            angle: angle.into(),
+            ..Default::default()
+        };
+        let err = |i: ir::ImageFilter| image(&i, &[]).err().map(|e| e.0);
+        assert_eq!(
+            err(mk(Mode::Unspecified, "", "", "")).as_deref(),
+            Some("image.mode")
+        );
+        for (m, w, h, a, want) in [
+            (Mode::Test, "", "", "", None),
+            (Mode::Size, "", "", "", None),
+            (Mode::Rotate, "", "", "90", None),
+            (Mode::Resize, "1", "2", "", None),
+            (Mode::Crop, "1", "2", "$arg_a", None),
+            (Mode::Resize, "1", "", "", Some("image.width")),
+            (Mode::Crop, "", "2", "", Some("image.width")),
+            (Mode::Test, "1", "2", "", Some("image.width")),
+            (Mode::Rotate, "", "", "", Some("image.angle")),
+            (Mode::Size, "", "", "90", Some("image.angle")),
+            (Mode::Test, "", "", "90", Some("image.angle")),
+        ] {
+            assert_eq!(err(mk(m, w, h, a)).as_deref(), want, "{m:?} {w} {h} {a}");
+        }
+        let mut i = mk(Mode::Crop, "$arg_w", "2", "");
+        i.no_transparency = true;
+        i.interlace = true;
+        i.jpeg_quality = "50".into();
+        let f = image(&i, &[]).unwrap();
+        assert_eq!(f.mode, ImageMode::Crop);
+        assert!(!f.transparency && f.interlace);
+        assert!(f.jpeg_quality.is_some() && f.webp_quality.is_none() && f.sharpen.is_none());
+        assert!(f.width.is_some() && f.height.is_some() && f.angle.is_none());
+        assert_eq!(f.buffer, 0);
+        i.buffer_size = 10;
+        assert_eq!(image(&i, &[]).unwrap().buffer, 10);
+        assert_eq!(
+            err(mk(Mode::Resize, "$", "2", "")).as_deref(),
+            Some("image.width")
+        );
     }
 
     #[test]

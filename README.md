@@ -160,6 +160,7 @@ timeout` and the response headers nginx hides from upstreams.
 | `crates/http1` | HTTP/1.1 codec: in-place parsing, strict framing, chunked decoding, path normalization |
 | `crates/server` | Accept loop, TLS (`tls.rs`) and HTTP/2 (`h2.rs`), request phases (shared with the simulator), variables, static files, proxying, upstream state, header changes, access logs, metrics, snapshot swap, listening sockets that follow the snapshot |
 | `crates/ossl` | The few OpenSSL calls the `openssl` crate has no safe API for (FFI) |
+| `crates/gd` | The libgd calls of image_filter, as nginx makes them (FFI) |
 | `crates/sockopt` | Listening socket options socket2 has no API for: TCP Fast Open and deferred accept (FFI) |
 | `crates/sync` | Control plane client: receives snapshots over the control socket, acks them and reports traffic counters every 5 s for the commit-confirm guard |
 | `fuzz` | `cargo fuzz` targets for the codec (separate workspace, nightly) |
@@ -168,7 +169,8 @@ timeout` and the response headers nginx hides from upstreams.
 
 ```sh
 cargo build --release      # builds the bundled PCRE2; links OpenSSL 3 found by
-                           # pkg-config or Homebrew (or set OPENSSL_DIR)
+                           # pkg-config or Homebrew (or set OPENSSL_DIR), and
+                           # libgd found by pkg-config (libgd-dev, brew gd)
 ./target/release/proxelo-proxy version
 ./target/release/proxelo-proxy check snapshot.bin
 ./target/release/proxelo-proxy serve snapshot.bin --workers 4 --runtime per-core

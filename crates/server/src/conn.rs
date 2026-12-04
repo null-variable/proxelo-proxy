@@ -751,7 +751,12 @@ impl Conn {
         // found (nginx's find_config phase); error_page redirects do not
         // check it again.
         let mut body_checked = false;
+        let mut image = None;
         loop {
+            // A handler that went on to an error page left its capture.
+            if let Some(p) = image.take() {
+                self.image_abort(p);
+            }
             let outcome = phases.run(&mut self.x);
             done.route = phases.route;
             // The route's core settings, for the body it reads and the
@@ -789,7 +794,10 @@ impl Conn {
                 Some(r) => &site.routes[r as usize].response_headers,
                 None => &site.response_headers,
             };
-            return match outcome {
+            // image_filter holds the whole response back to rework it, as
+            // the route found last (after error_page) says.
+            image = self.image_begin(&outcome);
+            let keep = match outcome {
                 Outcome::Proxy(p) => {
                     // An error page made this a GET; its body is not sent on.
                     if self.x.as_get && self.pump_body(Sink::Drop).await.is_err() {
@@ -902,6 +910,15 @@ impl Conn {
                     continue;
                 }
             };
+            let Some(p) = image.take() else {
+                // nginx ends the connection after a body image_filter
+                // could not take, whatever the response it got instead.
+                return keep && !self.x.image_close;
+            };
+            match self.image_end(p, keep).await {
+                Ok(keep) => return keep,
+                Err(status) => phases.fail(status),
+            }
         }
     }
 

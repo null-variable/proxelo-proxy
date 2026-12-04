@@ -25,6 +25,7 @@ proxelo-api.workspace = true
 proxelo-http1.workspace = true
 proxelo-ossl.workspace = true
 proxelo-snapshot.workspace = true
+proxelo-gd.workspace = true
 socket2.workspace = true
 proxelo-sockopt.workspace = true
 hickory-resolver.workspace = true

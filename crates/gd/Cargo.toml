@@ -1,0 +1,16 @@
+[package]
+name = "proxelo-gd"
+description = "The libgd calls nginx image_filter makes, behind a safe API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+links = "gd"
+build = "build.rs"
+
+[build-dependencies]
+pkg-config = "0.3"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

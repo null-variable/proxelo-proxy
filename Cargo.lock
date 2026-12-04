@@ -1979,14 +1979,21 @@ dependencies = [
 
 [[package]]
 name = "proxelo-api"
-version = "0.66.0"
-source = "git+https://github.com/null-variable/proxelo-api?tag=v0.66.0#3e804f11ab960142f2d732dc072d6dd1ab5e9044"
+version = "0.67.1"
+source = "git+https://github.com/null-variable/proxelo-api?tag=v0.67.1#bdefe59c84a3edd6ec39a34925c38b68a949e485"
 dependencies = [
  "prost",
  "protox",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "proxelo-gd"
+version = "0.0.1"
+dependencies = [
+ "pkg-config",
 ]
 
 [[package]]
@@ -2039,6 +2046,7 @@ dependencies = [
  "jiff",
  "openssl",
  "proxelo-api",
+ "proxelo-gd",
  "proxelo-http1",
  "proxelo-ossl",
  "proxelo-snapshot",
