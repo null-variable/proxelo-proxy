@@ -271,10 +271,12 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         Var::ServerName => out.extend_from_slice(&x.host),
         Var::ServerProtocol => out.extend_from_slice(if x.h2 {
             b"HTTP/2.0"
-        } else if x.req.version == Version::Http10 {
-            b"HTTP/1.0"
         } else {
-            b"HTTP/1.1"
+            match x.req.version {
+                Version::Http09 => b"",
+                Version::Http10 => b"HTTP/1.0",
+                Version::Http11 => b"HTTP/1.1",
+            }
         }),
         Var::Https => {
             if x.https() {

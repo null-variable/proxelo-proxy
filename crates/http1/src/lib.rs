@@ -141,6 +141,9 @@ impl Method {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Version {
+    /// A request line without a version: a GET whose answer is the body
+    /// alone, with no head, and the connection then closes.
+    Http09,
     Http10,
     #[default]
     Http11,
@@ -390,17 +393,28 @@ fn trim_ows(buf: &[u8], mut start: usize, mut end: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// nginx takes HTTP/1.0 and HTTP/1.1; a major version above 1 is 505, as
+/// soon as its digits pass 1, and anything else a bad request.
 fn parse_version(v: &[u8]) -> Result<Version, Error> {
     match v {
-        b"HTTP/1.1" => Ok(Version::Http11),
-        b"HTTP/1.0" => Ok(Version::Http10),
-        [b'H', b'T', b'T', b'P', b'/', maj, b'.', min]
-            if maj.is_ascii_digit() && min.is_ascii_digit() =>
-        {
-            Err(Error::VersionNotSupported)
-        }
-        _ => Err(Error::BadRequest),
+        b"HTTP/1.1" => return Ok(Version::Http11),
+        b"HTTP/1.0" => return Ok(Version::Http10),
+        _ => {}
     }
+    let Some(major) = v.strip_prefix(b"HTTP/") else {
+        return Err(Error::BadRequest);
+    };
+    let mut n = 0u32;
+    for (i, &c) in major.iter().enumerate() {
+        if !c.is_ascii_digit() || i == 0 && c == b'0' {
+            break;
+        }
+        n = n * 10 + u32::from(c - b'0');
+        if n > 1 {
+            return Err(Error::VersionNotSupported);
+        }
+    }
+    Err(Error::BadRequest)
 }
 
 fn parse_content_length(v: &[u8]) -> Option<u64> {
@@ -530,15 +544,31 @@ pub fn parse_request_with(buf: &[u8], req: &mut Request, rules: &HeadRules) -> R
         return Ok(false);
     };
     let line = &buf[start..end];
+    // nginx's request line: the method, spaces, the target, then spaces
+    // and a version, or nothing for HTTP/0.9; trailing spaces are taken.
     let sp1 = memchr(b' ', line).ok_or(Error::BadRequest)?;
-    let sp2 = memchr::memrchr(b' ', line).ok_or(Error::BadRequest)?;
-    if sp2 == sp1 || !is_token(&line[..sp1]) {
+    if !is_token(&line[..sp1]) {
         return Err(Error::BadRequest);
     }
-    let version = parse_version(&line[sp2 + 1..])?;
-    let (ts, te) = (start + sp1 + 1, start + sp2);
-    if ts == te || buf[ts..te].iter().any(|&c| c <= 0x20 || c == 0x7f) {
+    let spaces = |from: usize| from + line[from..].iter().take_while(|&&c| c == b' ').count();
+    let t = spaces(sp1);
+    let t_end = memchr(b' ', &line[t..]).map_or(line.len(), |i| t + i);
+    let v = spaces(t_end);
+    let v_end = memchr(b' ', &line[v..]).map_or(line.len(), |i| v + i);
+    if t == t_end || spaces(v_end) != line.len() {
         return Err(Error::BadRequest);
+    }
+    let version = if v == line.len() {
+        Version::Http09
+    } else {
+        parse_version(&line[v..v_end])?
+    };
+    let (ts, te) = (start + t, start + t_end);
+    if buf[ts..te].iter().any(|&c| c < 0x20 || c == 0x7f) {
+        return Err(Error::BadRequest);
+    }
+    if version == Version::Http09 {
+        return request_09(buf, req, Span::new(start, start + sp1), ts, te, next);
     }
 
     req.method_span = Span::new(start, start + sp1);
@@ -558,7 +588,7 @@ pub fn parse_request_with(buf: &[u8], req: &mut Request, rules: &HeadRules) -> R
             return Err(Error::BadRequest);
         }
         req.host = Some(Span::new(ts, te));
-        path_start = start + sp2 + 5;
+        path_start = start + v + 4;
         path_end = path_start + 1;
     } else if target[0] != b'/' {
         let scheme_end = if target.len() > 7 && target[..7].eq_ignore_ascii_case(b"http://") {
@@ -637,9 +667,58 @@ pub fn parse_request_with(buf: &[u8], req: &mut Request, rules: &HeadRules) -> R
     req.keep_alive = match version {
         Version::Http11 => !framing.conn_close,
         Version::Http10 => framing.conn_keep_alive && !framing.conn_close,
+        Version::Http09 => false,
     };
     req.expect_continue = expect && version == Version::Http11;
     req.head_len = head_end;
+    Ok(true)
+}
+
+/// The rest of an HTTP/0.9 request: a GET of an origin-form or absolute
+/// target, with no headers read; the head ends with the request line.
+/// Other targets are refused as a bad request line. Another method is
+/// parsed, for the server to refuse as nginx does: with a 400 that, being an
+/// HTTP/0.9 answer, has no head.
+fn request_09(
+    buf: &[u8],
+    req: &mut Request,
+    method: Span,
+    ts: usize,
+    te: usize,
+    next: usize,
+) -> Result<bool, Error> {
+    let target = &buf[ts..te];
+    let mut path_start = ts;
+    req.host = None;
+    if target[0] != b'/' {
+        let scheme_end = if target.len() > 7 && target[..7].eq_ignore_ascii_case(b"http://") {
+            7
+        } else if target.len() > 8 && target[..8].eq_ignore_ascii_case(b"https://") {
+            8
+        } else {
+            return Err(Error::BadRequest);
+        };
+        let auth = ts + scheme_end;
+        let Some(p) = buf[auth..te].iter().position(|&c| c == b'/' || c == b'?') else {
+            return Err(Error::BadRequest);
+        };
+        if p == 0 {
+            return Err(Error::BadRequest);
+        }
+        req.host = Some(Span::new(auth, auth + p));
+        path_start = auth + p;
+    }
+    req.method_span = method;
+    req.method = Method::from_bytes(method.get(buf));
+    req.version = Version::Http09;
+    req.target = Span::new(path_start, te);
+    let path_end = memchr(b'?', &buf[path_start..te]).map_or(te, |q| path_start + q);
+    req.path = Span::new(path_start, path_end);
+    req.headers.clear();
+    req.body = Body::None;
+    req.keep_alive = false;
+    req.expect_continue = false;
+    req.head_len = next;
     Ok(true)
 }
 
@@ -737,6 +816,7 @@ pub fn parse_response(buf: &[u8], head_request: bool, resp: &mut Response) -> Re
         && match resp.version {
             Version::Http11 => !framing.conn_close,
             Version::Http10 => framing.conn_keep_alive && !framing.conn_close,
+            Version::Http09 => false,
         };
     resp.head_len = head_end;
     Ok(true)

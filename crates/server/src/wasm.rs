@@ -1284,10 +1284,12 @@ fn properties(x: &mut Exchange) -> HashMap<Vec<u8>, Vec<u8>> {
         b"HTTP/3"
     } else if x.h2 {
         b"HTTP/2"
-    } else if x.req.version == Version::Http10 {
-        b"HTTP/1.0"
     } else {
-        b"HTTP/1.1"
+        match x.req.version {
+            Version::Http09 => b"HTTP/0.9",
+            Version::Http10 => b"HTTP/1.0",
+            Version::Http11 => b"HTTP/1.1",
+        }
     };
     put(b"request\0protocol", protocol.to_vec());
     put(b"request\0id", x.request_id().to_vec());

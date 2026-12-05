@@ -140,16 +140,127 @@ fn rejects_smuggling_vectors() {
         (b"GET / HTTP/1.1\r\n\r\n", Error::BadRequest),
         (b"GET / HTTP/1.1\r\nHost: a/b\r\n\r\n", Error::BadRequest),
         (b"GET / HTTP/1.1\r\nHost: a..b\r\n\r\n", Error::BadRequest),
-        (b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n", Error::BadRequest),
         (b"GET /\x7f HTTP/1.1\r\nHost: a\r\n\r\n", Error::BadRequest),
         (b"GET foo HTTP/1.1\r\nHost: a\r\n\r\n", Error::BadRequest),
         (b"G(T / HTTP/1.1\r\nHost: a\r\n\r\n", Error::BadRequest),
         (b"GET / HTTP/2.0\r\nHost: a\r\n\r\n", Error::VersionNotSupported),
         (b"GET / HTTX/1.1\r\nHost: a\r\n\r\n", Error::BadRequest),
-        (b"GET /\r\n\r\n", Error::BadRequest),
     ] {
         assert_eq!(req(raw).err(), Some(want), "{:?}", String::from_utf8_lossy(raw));
     }
+}
+
+#[test]
+fn request_line_as_nginx() {
+    // Spaces repeat around the target and may trail the version.
+    for raw in [
+        &b"GET  /a HTTP/1.0\r\n\r\n"[..],
+        b"GET /a  HTTP/1.0\r\n\r\n",
+        b"GET /a HTTP/1.0 \r\n\r\n",
+    ] {
+        let r = req(raw).unwrap().unwrap();
+        assert_eq!(
+            r.target.get(raw),
+            b"/a",
+            "{:?}",
+            String::from_utf8_lossy(raw)
+        );
+        assert_eq!(r.version, Version::Http10);
+    }
+    let raw = b"CONNECT  a:1  HTTP/1.1\r\nHost: a\r\n\r\n";
+    assert_eq!(req(raw).unwrap().unwrap().target.get(raw), b"/");
+    for (raw, want) in [
+        (&b"GET /a\tHTTP/1.0\r\n\r\n"[..], Error::BadRequest),
+        (b"GET\t/a HTTP/1.0\r\n\r\n", Error::BadRequest),
+        (b"GET /a HTTP/1.0 x\r\n\r\n", Error::BadRequest),
+        (b"GET /a x\r\n", Error::BadRequest),
+        (b"GET\r\n", Error::BadRequest),
+        (b"GET \r\n", Error::BadRequest),
+        (b"GET /a HTTP/0.9\r\n", Error::BadRequest),
+        (b"GET /a HTTP/3.0\r\n", Error::VersionNotSupported),
+        (b"GET /a HTTP/2\r\n", Error::VersionNotSupported),
+        (b"GET /a HTTP/10.0\r\n", Error::VersionNotSupported),
+        (b"GET /a HTTP/12x\r\n", Error::VersionNotSupported),
+        (b"GET /a HTTP/1.2\r\n", Error::BadRequest),
+        (b"GET /a HTTP/1.9\r\n", Error::BadRequest),
+        (b"GET /a HTTP/1.01\r\n", Error::BadRequest),
+        (b"GET /a HTTP/01.1\r\n", Error::BadRequest),
+        (b"GET /a HTTP/02.0\r\n", Error::BadRequest),
+        (b"GET /a HTTP/1\r\n", Error::BadRequest),
+        (b"GET /a HTTP/0.0\r\n", Error::BadRequest),
+        (b"GET /a\x00\r\n", Error::BadRequest),
+    ] {
+        assert_eq!(
+            req(raw).err(),
+            Some(want),
+            "{:?}",
+            String::from_utf8_lossy(raw)
+        );
+    }
+}
+
+#[test]
+fn http09_as_nginx() {
+    // The head is the request line; what follows is not read.
+    for raw in [
+        &b"GET /a?q=1\r\nHost: b\r\n\r\n"[..],
+        b"GET /a?q=1\n",
+        b"GET  /a?q=1 \r\n",
+    ] {
+        let r = req(raw).unwrap().unwrap();
+        assert_eq!(r.version, Version::Http09);
+        assert_eq!(r.target.get(raw), b"/a?q=1");
+        assert_eq!(r.path.get(raw), b"/a");
+        assert!(r.host.is_none() && !r.keep_alive && r.headers.is_empty());
+        assert_eq!(r.body, Body::None);
+        assert_eq!(
+            &raw[r.head_len..],
+            &raw[raw.iter().position(|&c| c == b'\n').unwrap() + 1..]
+        );
+    }
+    let raw = b"GET http://Other:81/a?b\r\n";
+    let r = req(raw).unwrap().unwrap();
+    assert_eq!(r.host.unwrap().get(raw), b"Other:81");
+    assert_eq!(r.target.get(raw), b"/a?b");
+    // As for HTTP/1.x, arguments may follow the host directly.
+    let raw = b"GET http://other?x\r\n";
+    let r = req(raw).unwrap().unwrap();
+    assert_eq!(r.host.unwrap().get(raw), b"other");
+    assert_eq!(r.target.get(raw), b"?x");
+    // A request line not ended yet waits.
+    assert_eq!(req(b"GET /a").map(|r| r.is_some()), Ok(false));
+    // Other methods are the server's to refuse.
+    let raw = b"POST /a\r\n";
+    assert_eq!(req(raw).unwrap().unwrap().method, Method::Post);
+    for raw in [
+        &b"GET a\r\n"[..],
+        b"GET *\r\n",
+        b"OPTIONS *\r\n",
+        b"GET http://other\r\n",
+        b"GET http:///a\r\n",
+        b"CONNECT a:1\r\n",
+    ] {
+        assert_eq!(
+            req(raw).err(),
+            Some(Error::BadRequest),
+            "{:?}",
+            String::from_utf8_lossy(raw)
+        );
+    }
+    // A request after an HTTP/0.9 one on the same buffer starts afresh.
+    let mut r = Request::default();
+    assert!(parse_request(b"GET /a\r\n", &mut r).unwrap());
+    assert!(
+        parse_request(
+            b"POST /b HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nab",
+            &mut r
+        )
+        .unwrap()
+    );
+    assert_eq!(r.version, Version::Http11);
+    assert!(parse_request(b"GET /a\r\n", &mut r).unwrap());
+    assert!(r.headers.is_empty() && r.host.is_none() && !r.keep_alive);
+    assert_eq!(r.body, Body::None);
 }
 
 #[test]

@@ -117,7 +117,7 @@ fn request_ok(x: &Exchange, c: &Compression, resp: &RespFacts) -> bool {
     if x.is_sub() {
         return false;
     }
-    if x.req.version == Version::Http10 && !x.h2 && !c.http10 {
+    if x.req.version == Version::Http09 || x.req.version == Version::Http10 && !x.h2 && !c.http10 {
         return false;
     }
     if x.request_header(b"via").is_some() {
@@ -345,10 +345,10 @@ pub(crate) fn push_chunk(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(b"\r\n");
 }
 
-/// How an encoded body is framed for this client: chunked, or (HTTP/1.0)
-/// raw with the connection closed at the end.
+/// How an encoded body is framed for this client: chunked, or (HTTP/1.0
+/// and 0.9) raw with the connection closed at the end.
 pub(crate) fn chunked_for(x: &Exchange) -> bool {
-    x.h2 || x.req.version != Version::Http10
+    x.h2 || x.req.version == Version::Http11
 }
 
 impl crate::conn::Conn {

@@ -381,6 +381,15 @@ impl Conn {
                     return true;
                 }
             }
+            // HTTP/0.9: the answer is the body alone, then the connection
+            // closes; a method other than GET is refused so.
+            if self.x.req.version == Version::Http09 {
+                self.client.strip_head = Some(0);
+                if self.x.req.method != Method::Get {
+                    self.error(&active(), 400).await;
+                    return true;
+                }
+            }
             let active = active();
             self.x.requests += 1;
             if drain::draining() {

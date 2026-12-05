@@ -4222,3 +4222,87 @@ fn image_filter_like_nginx() {
     .unwrap();
     assert!(json.starts_with("{ \"img\" : { \"width\": 300,"));
 }
+
+/// An HTTP/0.9 request, a GET with no version, is answered as nginx does:
+/// the body alone, whatever made it, and the connection closes. Other
+/// methods get the 400 page, also without a head; a malformed request line
+/// is still an HTTP/1.1 400.
+#[test]
+fn http09_like_nginx() {
+    use path_match::Kind::Prefix;
+    let root = std::env::temp_dir().join(format!("proxelo-h09-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("f")).unwrap();
+    std::fs::write(
+        root.join("f/a.txt"),
+        b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    )
+    .unwrap();
+    let (up, seen) = scripted(|_, s| {
+        let _ = s.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nup!\r\n0\r\n\r\n",
+        );
+    });
+    let mut files = route(Prefix, "/f/", static_root(&root));
+    files.compression = Some(ir::Compression {
+        encodings: vec![ir::compression::Encoding::Gzip.into()],
+        min_length: 1,
+        http10: true,
+        ..Default::default()
+    });
+    let text = route(
+        Prefix,
+        "/t",
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: "p=$server_protocol r=$request s=$status".into(),
+        }),
+    );
+    let snap = snapshot(
+        vec![files, text, route(Prefix, "/p/", proxy(0))],
+        vec![upstream(&[up], 0)],
+    );
+    let (_, addr) = start(&snap);
+    let send = |req: &[u8]| {
+        let mut s = client(addr);
+        s.write_all(req).unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    assert_eq!(send(b"GET /t?a=1\r\n"), "p= r=GET /t?a=1 s=200");
+    // What follows the request line is not read: no second request either.
+    assert_eq!(
+        send(b"GET  /t \nHost: x\r\n\r\nGET /t HTTP/1.1\r\n\r\n"),
+        "p= r=GET  /t  s=200"
+    );
+    // Static files are never compressed for it.
+    assert_eq!(
+        send(b"GET /f/a.txt\r\nAccept-Encoding: gzip\r\n\r\n"),
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    );
+    // An error page; the upstream's chunked body is passed unframed and the
+    // upstream is asked in HTTP/1.1.
+    let page = send(b"GET /f/none\r\n");
+    assert!(
+        page.starts_with("<html>\r\n<head><title>404 Not Found"),
+        "{page}"
+    );
+    assert_eq!(send(b"GET /p/x\r\n"), "up!");
+    assert!(seen.recv().unwrap().starts_with("GET /p/x HTTP/1.1\r\n"));
+    let bad = send(b"HEAD /t\r\n");
+    assert!(
+        bad.starts_with("<html>\r\n<head><title>400 Bad Request"),
+        "{bad}"
+    );
+    for raw in [
+        &b"GET /t x\r\n"[..],
+        b"GET t\r\n",
+        b"GET /t HTTP/1.2\r\n\r\n",
+    ] {
+        assert!(
+            send(raw).starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "{raw:?}"
+        );
+    }
+    assert!(send(b"GET /t HTTP/2\r\n\r\n").starts_with("HTTP/1.1 505 "));
+}

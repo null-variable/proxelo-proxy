@@ -19,6 +19,10 @@ pub(crate) struct Stream {
     /// The response is written here instead, for image_filter, which
     /// needs all of it before anything goes out.
     pub capture: Option<Capture>,
+    /// An HTTP/0.9 answer: the head is dropped and the body alone goes out.
+    /// The number of bytes of the head's ending "\r\n\r\n" seen so far;
+    /// 4 passes everything.
+    pub strip_head: Option<u8>,
 }
 
 /// A response held back whole, up to `limit` bytes; a write past it fails.
@@ -53,6 +57,7 @@ impl Stream {
             io,
             timed_out: false,
             capture: None,
+            strip_head: None,
         }
     }
 
@@ -105,6 +110,28 @@ impl AsyncWrite for Stream {
             let n = buf.len().min(room);
             c.data.extend_from_slice(&buf[..n]);
             return Poll::Ready(Ok(n));
+        }
+        if let Some(seen) = &mut this.strip_head
+            && *seen < 4
+        {
+            for (i, &c) in buf.iter().enumerate() {
+                *seen = match (*seen, c) {
+                    (0 | 2, b'\r') => *seen + 1,
+                    (1 | 3, b'\n') => *seen + 1,
+                    (_, b'\r') => 1,
+                    _ => 0,
+                };
+                if *seen == 4 {
+                    // The rest of this write is body; the head counts as
+                    // written.
+                    return match Pin::new(&mut *this).poll_write(cx, &buf[i + 1..]) {
+                        Poll::Ready(Ok(n)) => Poll::Ready(Ok(i + 1 + n)),
+                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                        Poll::Pending => Poll::Ready(Ok(i + 1)),
+                    };
+                }
+            }
+            return Poll::Ready(Ok(buf.len()));
         }
         match &mut this.io {
             Io::Tcp(s) => Pin::new(s).poll_write(cx, buf),

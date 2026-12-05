@@ -686,14 +686,16 @@ impl<'s> Phases<'s> {
         if r.status == 444 {
             return Ok(Outcome::Close);
         }
-        if is_redirect(r.status) {
-            expand(x, &r.text);
-            return Ok(Outcome::Redirect(r.status));
-        }
-        if r.text.parts().is_empty() && r.status >= 300 {
+        if r.text.parts().is_empty() && r.status >= 300 && !is_redirect(r.status) {
             return Err(Next::Error(r.status));
         }
+        // nginx ngx_http_send_response: the status is set before the text
+        // is evaluated, so $status in it is the one returned.
+        x.sent.status = r.status;
         expand(x, &r.text);
+        if is_redirect(r.status) {
+            return Ok(Outcome::Redirect(r.status));
+        }
         Ok(Outcome::Text(r.status))
     }
 }
