@@ -28,14 +28,21 @@ use crate::{Active, Server, drain};
 
 /// nginx http3_max_concurrent_streams.
 const MAX_STREAMS: u32 = 128;
+/// nginx NGX_HTTP_V3_MAX_UNI_STREAMS: control and the two QPACK streams.
+const MAX_UNI_STREAMS: u32 = 3;
+/// nginx's hq-interop ALPN protocol.
+const HQ: &[u8] = b"hq-interop";
 const PIPE: usize = 64 * 1024;
 const MAX_HEAD: usize = 64 * 1024;
 /// nginx quic idle timeout (keepalive_timeout).
 const IDLE: std::time::Duration = std::time::Duration::from_secs(75);
 
 /// The QUIC server settings of a listener: TLS 1.3 with its sites'
-/// certificates, ALPN "h3".
+/// certificates, ALPN "h3" and with http3_hq "hq-interop", and nginx's
+/// transport parameters: per-stream credit of http3_stream_buffer_size and
+/// that times the streams for the connection.
 pub(crate) fn config(rt: &Arc<Runtime>, li: usize) -> Result<quinn::ServerConfig, String> {
+    let q = &rt.listeners[li].quic;
     let err = |e: &dyn std::fmt::Display| format!("listeners[{li}].http3: {e}");
     let mut keys: Vec<Option<Arc<CertifiedKey>>> = Vec::with_capacity(rt.certificates.len());
     for c in rt.certificates.iter() {
@@ -59,15 +66,83 @@ pub(crate) fn config(rt: &Arc<Runtime>, li: usize) -> Result<quinn::ServerConfig
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(resolver));
     tls.alpn_protocols = vec![b"h3".to_vec()];
+    if q.hq {
+        tls.alpn_protocols.push(HQ.to_vec());
+    }
     tls.max_early_data_size = 0;
     let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| err(&e))?;
-    let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic));
+    let mut cfg = quinn::ServerConfig::new(Arc::new(quic), Arc::new(token_key(&q.host_key)));
+    let window = |n: u64| quinn::VarInt::from_u64(n).map_err(|e| err(&e));
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(MAX_STREAMS.into())
+        .max_concurrent_uni_streams(MAX_UNI_STREAMS.into())
+        .stream_receive_window(window(q.stream_buffer)?)
+        .receive_window(window(
+            q.stream_buffer
+                .saturating_mul(u64::from(MAX_STREAMS + MAX_UNI_STREAMS)),
+        )?)
+        .enable_segmentation_offload(q.gso)
         .max_idle_timeout(Some(IDLE.try_into().map_err(|e| err(&e))?));
     cfg.transport_config(Arc::new(transport));
     Ok(cfg)
+}
+
+/// The key address validation tokens (Retry and NEW_TOKEN) are sealed
+/// with: nginx's av_token_key derived from quic_host_key, or random
+/// without one.
+fn token_key(host_key: &[u8]) -> ring::hkdf::Prk {
+    let key = if host_key.is_empty() {
+        rand_key()
+    } else {
+        derive_key("av_token_key", host_key)
+    };
+    ring::hkdf::Prk::new_less_safe(ring::hkdf::HKDF_SHA256, &key)
+}
+
+/// The endpoint's settings: the stateless reset key, nginx's sr_token_key
+/// derived from quic_host_key, so a reset made after a restart still ends
+/// the client's connection.
+pub(crate) fn endpoint_config(host_key: &[u8]) -> quinn::EndpointConfig {
+    if host_key.is_empty() {
+        return quinn::EndpointConfig::default();
+    }
+    let key = derive_key("sr_token_key", host_key);
+    quinn::EndpointConfig::new(Arc::new(ring::hmac::Key::new(
+        ring::hmac::HMAC_SHA256,
+        &key,
+    )))
+}
+
+/// A 32-byte key derived from quic_host_key as nginx's ngx_quic_derive_key
+/// derives it: HKDF-SHA256 with the salt "ngx_quic" and the info
+/// `0, 32, len(label), label, 0`.
+fn derive_key(label: &str, host_key: &[u8]) -> [u8; 32] {
+    let mut info = vec![0, 32, label.len() as u8];
+    info.extend_from_slice(label.as_bytes());
+    info.push(0);
+    let mut key = [0u8; 32];
+    ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"ngx_quic")
+        .extract(host_key)
+        .expand(&[&info], Len(32))
+        .and_then(|okm| okm.fill(&mut key))
+        .expect("32 bytes is a valid HKDF-SHA256 output length");
+    key
+}
+
+struct Len(usize);
+
+impl ring::hkdf::KeyType for Len {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+fn rand_key() -> [u8; 32] {
+    let mut k = [0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut k)
+        .expect("the system random source works");
+    k
 }
 
 /// A certificate in rustls form.
@@ -118,11 +193,17 @@ impl Server {
         addr: SocketAddr,
         socket: std::net::UdpSocket,
     ) -> std::io::Result<()> {
-        let Some(cfg) = self.active().quic_config(addr) else {
+        let active = self.active();
+        let Some(cfg) = active.quic_config(addr) else {
             return Ok(());
         };
+        // The reset key stays the socket's for its life, as nginx's does
+        // until the listen socket is opened anew.
+        let host_key = active.quic_listener(addr).map(|l| &*l.quic.host_key);
+        let endpoint_cfg = endpoint_config(host_key.unwrap_or_default());
+        drop(active);
         let endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
+            endpoint_cfg,
             Some(cfg),
             socket,
             Arc::new(quinn::TokioRuntime),
@@ -142,7 +223,14 @@ impl Server {
                             endpoint.set_server_config(Some(cfg));
                         }
                     }
+                    // quic_retry: an address not validated yet gets a
+                    // Retry packet; the client comes back with its token.
+                    let retry = active.quic_listener(addr).is_some_and(|l| l.quic.retry);
                     drop(active);
+                    if retry && !incoming.remote_address_validated() {
+                        let _ = incoming.retry();
+                        continue;
+                    }
                     tokio::spawn(self.clone().quic_connection(addr, incoming));
                 }
                 () = drain::started() => {
@@ -163,9 +251,11 @@ impl Server {
         };
         crate::metrics::connection_opened();
         let _closed = crate::scopeguard(crate::metrics::connection_closed);
-        let server_name: Box<[u8]> = conn
+        let hs = conn
             .handshake_data()
-            .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+            .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
+        let hq = hs.as_ref().and_then(|d| d.protocol.as_deref()) == Some(HQ);
+        let server_name: Box<[u8]> = hs
             .and_then(|d| d.server_name)
             .map(|n| n.to_ascii_lowercase().into_bytes().into())
             .unwrap_or_default();
@@ -178,6 +268,10 @@ impl Server {
         let local = conn
             .local_ip()
             .map_or(addr, |ip| SocketAddr::new(ip, addr.port()));
+        if hq {
+            self.hq_connection(addr, local, peer, info, conn).await;
+            return;
+        }
         let Ok(mut h3) = h3::server::builder()
             .max_field_section_size(32 * 1024)
             .build::<_, Bytes>(h3_quinn::Connection::new(conn))
@@ -221,15 +315,61 @@ impl Server {
     }
 }
 
+impl Server {
+    /// hq-interop (http3_hq): each bidirectional stream carries one HTTP/1.x
+    /// or HTTP/0.9 exchange as it would on TCP, served by a [`Conn`] on the
+    /// stream itself; the answer ends with the stream. As for HTTP/3, at
+    /// most MAX_STREAMS are open at once.
+    async fn hq_connection(
+        self: Arc<Self>,
+        addr: SocketAddr,
+        local: SocketAddr,
+        peer: SocketAddr,
+        info: TlsInfo,
+        conn: quinn::Connection,
+    ) {
+        loop {
+            let next = tokio::select! {
+                s = conn.accept_bi() => s,
+                () = drain::started() => {
+                    // Open streams finish; no new ones.
+                    conn.close(0u32.into(), b"");
+                    return;
+                }
+            };
+            let Ok((send, recv)) = next else {
+                return;
+            };
+            let server = self.clone();
+            let info = info.clone();
+            tokio::spawn(async move {
+                let mut c = Conn::new(Stream::quic(send, recv), addr, local, peer);
+                c.x.tls = Some(info);
+                c.x.h3 = true;
+                c.x.hq = true;
+                c.serve(move || server.active()).await;
+            });
+        }
+    }
+}
+
 impl Active {
     /// The QUIC settings of the HTTP/3 listener bound to `addr`.
     fn quic_config(&self, addr: SocketAddr) -> Option<quinn::ServerConfig> {
-        let i = self
-            .rt
+        let i = self.quic_index(addr)?;
+        self.quic.get(i)?.clone()
+    }
+
+    /// The HTTP/3 listener bound to `addr`.
+    fn quic_listener(&self, addr: SocketAddr) -> Option<&proxelo_snapshot::Listener> {
+        Some(&self.rt.listeners[self.quic_index(addr)?])
+    }
+
+    fn quic_index(&self, addr: SocketAddr) -> Option<usize> {
+        self.rt
             .listeners
             .iter()
-            .position(|l| l.http3 && l.addrs.contains(&addr))?;
-        self.quic.get(i)?.clone()
+            .position(|l| l.http3 && l.addrs.contains(&addr))
     }
 
     /// Distinguishes snapshots, so endpoints pick up new certificates.
@@ -466,5 +606,29 @@ async fn relay<R: tokio::io::AsyncRead + Unpin>(
         }
         buf.data[buf.end..buf.end + n].copy_from_slice(&tmp[..n]);
         buf.end += n;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn host_key_derivation_matches_nginx() {
+        // OpenSSL's HKDF over the same inputs: salt "ngx_quic", key 32 x
+        // 0x01, info 00 20 0c "sr_token_key" 00.
+        let k = super::derive_key("sr_token_key", &[1u8; 32]);
+        assert_eq!(hex(&k), SR);
+        let k = super::derive_key("av_token_key", &[1u8; 32]);
+        assert_eq!(hex(&k), AV);
+        assert_ne!(
+            super::derive_key("sr_token_key", &[2u8; 32]),
+            super::derive_key("sr_token_key", &[1u8; 32])
+        );
+    }
+
+    const SR: &str = "41513f0b97215760adf9f16759e2075f8f2e66b660f0ef494086aeb913571ffb";
+    const AV: &str = "79e804abd32bf640eb447c78c322716b65a00ac0ac4df02a4aa3fd5f6ce84264";
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
     }
 }

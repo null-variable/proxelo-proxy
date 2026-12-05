@@ -235,13 +235,12 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
             }
         }
         Var::RequestUri => out.extend_from_slice(x.req.target.get(&x.head)),
-        Var::Host => {
-            if x.host.is_empty() {
-                _ = write!(out, "{}", x.local.ip());
-            } else {
-                out.extend_from_slice(&x.host);
-            }
-        }
+        // nginx: the request's host, else the site's first server_name.
+        Var::Host => out.extend_from_slice(if x.host.is_empty() {
+            &x.server_name
+        } else {
+            &x.host
+        }),
         Var::Scheme => out.extend_from_slice(if x.https() { b"https" } else { b"http" }),
         Var::RequestMethod => {
             if x.as_get {
@@ -268,7 +267,8 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         },
         Var::RemotePort => push_u64(out, u64::from(x.peer.port())),
         Var::ServerAddr => _ = write!(out, "{}", x.local.ip()),
-        Var::ServerName => out.extend_from_slice(&x.host),
+        // nginx: the site's first server_name, whatever the request asked.
+        Var::ServerName => out.extend_from_slice(&x.server_name),
         Var::ServerProtocol => out.extend_from_slice(if x.h2 {
             b"HTTP/2.0"
         } else {
@@ -284,7 +284,7 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
             }
         }
         Var::Http2 if x.h2 => out.extend_from_slice(if x.https() { b"h2" } else { b"h2c" }),
-        Var::Http3 if x.h3 => out.extend_from_slice(b"h3"),
+        Var::Http3 if x.h3 => out.extend_from_slice(if x.hq { b"hq" } else { b"h3" }),
         Var::Http2 | Var::Http3 => {}
         Var::SslProtocol => {
             if let Some(t) = &x.tls {

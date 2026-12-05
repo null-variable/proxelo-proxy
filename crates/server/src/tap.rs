@@ -166,7 +166,7 @@ pub(crate) fn record(x: &Exchange, site: &str, route: Option<&str>) {
         upstream_status: u32::from(x.sent.upstream_status),
         bytes_sent: x.sent.bytes,
         headers,
-        protocol: if x.h3 {
+        protocol: if x.h3 && !x.hq {
             "3"
         } else if x.h2 {
             "2"

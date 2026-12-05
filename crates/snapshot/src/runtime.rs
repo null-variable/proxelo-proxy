@@ -378,12 +378,62 @@ pub struct Listener {
     pub h2_streams: u32,
     /// HTTP/3 over QUIC on the same addresses (UDP).
     pub http3: bool,
+    /// How QUIC runs on them.
+    pub quic: Quic,
     /// How request heads are read on this listener.
     pub head: RequestHead,
     hosts: Hosts,
     /// The site answering requests whose host matches no site. nginx uses the
     /// first server of a listen socket when none is marked default.
     default_site: Option<u32>,
+}
+
+/// A site's name as nginx's first server_name, for $server_name, $host
+/// without a request host and server_name_in_redirect: as written, except
+/// that ".example.com" is "example.com" and a regex keeps its "~".
+fn server_name(h: &ir::HostMatch) -> Box<[u8]> {
+    match h.kind() {
+        host_match::Kind::Regex => format!("~{}", h.value).into_bytes().into(),
+        _ => h
+            .value
+            .strip_prefix('.')
+            .unwrap_or(&h.value)
+            .as_bytes()
+            .into(),
+    }
+}
+
+/// QUIC settings of an HTTP/3 listener (nginx ngx_http_v3_module).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quic {
+    /// Also take hq-interop: HTTP/1.x and 0.9 requests, one per stream.
+    pub hq: bool,
+    /// Flow control credit per stream (http3_stream_buffer_size).
+    pub stream_buffer: u64,
+    /// Validate addresses with a Retry packet first (quic_retry).
+    pub retry: bool,
+    /// Segmentation offload (quic_gso).
+    pub gso: bool,
+    /// The secret tokens derive from (quic_host_key); empty: random.
+    pub host_key: Box<[u8]>,
+}
+
+impl Quic {
+    pub(crate) fn build(q: Option<&ir::Quic>) -> Self {
+        let q = q.cloned().unwrap_or_default();
+        Self {
+            hq: q.hq,
+            // nginx's default.
+            stream_buffer: if q.stream_buffer_size == 0 {
+                64 * 1024
+            } else {
+                q.stream_buffer_size
+            },
+            retry: q.retry,
+            gso: q.gso,
+            host_key: q.host_key.into(),
+        }
+    }
 }
 
 /// Options of a listening socket and the connections it accepts (nginx
@@ -624,8 +674,9 @@ pub struct Site {
     pub filters: Option<Arc<Filters>>,
     /// Core settings of responses made before a route is chosen.
     pub http: Arc<Http>,
-    /// The first hostname, for server_name_in_redirect; nginx uses the
-    /// first server_name. Empty for a site with none or a wildcard first.
+    /// nginx's first server_name, for $server_name, $host without a Host
+    /// and server_name_in_redirect: `.name` as `name`, a regex as `~re`.
+    /// Empty for a site with none.
     pub server_name: Box<[u8]>,
     /// ssl_reject_handshake: TLS handshakes for this site fail.
     pub reject_handshake: bool,
@@ -1746,6 +1797,7 @@ impl Runtime {
                     l.http2_max_concurrent_streams
                 },
                 http3: l.http3,
+                quic: Quic::build(l.quic.as_ref()),
                 head: RequestHead::build(l.head.as_ref()),
                 hosts: Hosts::default(),
                 default_site: l.default_site,
@@ -1831,12 +1883,7 @@ impl Runtime {
                 filters: b.filters(site.filters.as_ref(), "filters")?,
                 http: Http::build(site.http.as_ref(), &default_http, b.names)
                     .map_err(|(f, e)| b.err(format!("http.{f}"), e))?,
-                server_name: site
-                    .hostnames
-                    .first()
-                    .filter(|h| h.kind() == host_match::Kind::Exact)
-                    .map(|h| h.value.as_bytes().into())
-                    .unwrap_or_default(),
+                server_name: site.hostnames.first().map(server_name).unwrap_or_default(),
                 routes: b.routes.into(),
                 reject_handshake: site.reject_handshake,
                 early_read,
@@ -3060,6 +3107,11 @@ mod tests {
             None,
         );
         let rt = Runtime::build(&snap).unwrap();
+        let names: Vec<&[u8]> = rt.sites.iter().map(|s| &*s.server_name).collect();
+        assert_eq!(names[0], b"default.test");
+        assert_eq!(names[1], b"*.example.com");
+        assert_eq!(names[5], br"~^(www\.)?shop\d+\.");
+        assert_eq!(names[7], b"dot.test", "the first name, without its dot");
         let l = &rt.listeners[0];
         let site = |h: &[u8]| l.site(Some(h)).unwrap();
         assert_eq!(site(b"exact.example.com"), Some(7), "exact before wildcard");

@@ -160,6 +160,7 @@ fn conn(x: &Exchange) -> (DuplexStream, Conn) {
     c.x.proxy = x.proxy;
     c.x.h2 = x.h2;
     c.x.h3 = x.h3;
+    c.x.hq = x.hq;
     c.x.depth = x.depth + 1;
     c.x.conn_id = x.conn_id;
     c.x.requests = x.requests.saturating_sub(1);

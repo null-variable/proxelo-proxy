@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use proxelo_api::snapshot::v1::{
@@ -93,6 +94,10 @@ fn dechunked_len(mut b: &[u8]) -> usize {
 }
 
 fn start(upstream: SocketAddr) -> SocketAddr {
+    start_quic(upstream, None)
+}
+
+fn start_quic(upstream: SocketAddr, quic: Option<ir::Quic>) -> SocketAddr {
     let addr = std::net::UdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -107,6 +112,7 @@ fn start(upstream: SocketAddr) -> SocketAddr {
             }),
             http2: true,
             http3: true,
+            quic,
             ..Default::default()
         }],
         certificates: vec![Certificate {
@@ -200,6 +206,34 @@ impl rustls::client::danger::ServerCertVerifier for AnyCert {
     }
 }
 
+fn client(alpn: &[u8]) -> quinn::Endpoint {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCert))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    ep
+}
+
+/// Sends `req` on its own hq-interop stream and reads the answer, or the
+/// stream's reset code.
+async fn hq(conn: &quinn::Connection, req: &[u8]) -> Result<Vec<u8>, quinn::VarInt> {
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(req).await.unwrap();
+    send.finish().unwrap();
+    match recv.read_to_end(1 << 20).await {
+        Ok(v) => Ok(v),
+        Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) => Err(code),
+        Err(e) => panic!("{e}"),
+    }
+}
+
 async fn get(addr: SocketAddr, method: &str, body: &[u8]) -> (u16, Vec<u8>, http::HeaderMap) {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -279,4 +313,125 @@ async fn tls_responses_advertise_h3() {
     let out = String::from_utf8_lossy(&raw);
     let want = format!("Alt-Svc: h3=\":{}\"; ma=86400", addr.port());
     assert!(out.contains(&want), "{out}");
+}
+
+#[tokio::test]
+async fn hq_interop_streams_carry_http1_and_http09() {
+    let quic = ir::Quic {
+        hq: true,
+        retry: true,
+        stream_buffer_size: 10240,
+        ..Default::default()
+    };
+    let addr = start_quic(echo(), Some(quic));
+    let ep = client(b"hq-interop");
+    let conn = ep.connect(addr, "example.com").unwrap().await.unwrap();
+    let alpn = conn
+        .handshake_data()
+        .unwrap()
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .unwrap()
+        .protocol
+        .unwrap();
+    assert_eq!(alpn, b"hq-interop");
+    // HTTP/1.1: one request per stream, ended with FIN although the answer
+    // keeps the connection alive; a second request on it is not read.
+    let out = hq(
+        &conn,
+        b"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\nGET /b HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let out = String::from_utf8_lossy(&out);
+    assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+    assert!(out.contains("Connection: keep-alive\r\n"), "{out}");
+    assert!(out.ends_with("GET /a HTTP/1.1 body=0"), "{out}");
+    assert!(!out.contains("Alt-Svc"), "{out}");
+    // HTTP/0.9: the body alone.
+    let out = hq(&conn, b"GET /c\r\n").await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&out), "GET /c HTTP/1.1 body=0");
+    // A request body within one stream buffer.
+    let mut req = b"POST /d HTTP/1.1\r\nHost: example.com\r\nContent-Length: 9000\r\n\r\n".to_vec();
+    req.extend_from_slice(&[7u8; 9000]);
+    let out = hq(&conn, &req).await.unwrap();
+    assert!(String::from_utf8_lossy(&out).ends_with("POST /d HTTP/1.1 body=9000"));
+    // A head cut short by FIN is reset with H3_INTERNAL_ERROR, as nginx
+    // resets it.
+    let code = hq(&conn, b"GET /e HTTP/1.1\r\nHost: exa")
+        .await
+        .unwrap_err();
+    assert_eq!(code, quinn::VarInt::from_u32(0x102));
+    // nginx's transport limits: three unidirectional streams.
+    for _ in 0..3 {
+        conn.open_uni().await.unwrap();
+    }
+    let fourth = tokio::time::timeout(Duration::from_millis(200), conn.open_uni()).await;
+    assert!(fourth.is_err(), "a fourth uni stream opened");
+}
+
+#[tokio::test]
+async fn hq_is_refused_unless_enabled() {
+    let addr = start(echo());
+    let ep = client(b"hq-interop");
+    assert!(ep.connect(addr, "example.com").unwrap().await.is_err());
+}
+
+/// Relays UDP between a client and `server`, counting the server's Retry
+/// packets (long header, type 3).
+fn retry_counter(server: SocketAddr) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let front = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let back = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    back.connect(server).unwrap();
+    let addr = front.local_addr().unwrap();
+    let retries = Arc::new(AtomicUsize::new(0));
+    let client = Arc::new(std::sync::Mutex::new(None));
+    let (f2, b2, c2, r2) = (
+        front.try_clone().unwrap(),
+        back.try_clone().unwrap(),
+        client.clone(),
+        retries.clone(),
+    );
+    thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        while let Ok((n, from)) = front.recv_from(&mut buf) {
+            *client.lock().unwrap() = Some(from);
+            let _ = back.send(&buf[..n]);
+        }
+    });
+    thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        while let Ok(n) = b2.recv(&mut buf) {
+            if n > 0 && buf[0] & 0xf0 == 0xf0 {
+                r2.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(to) = *c2.lock().unwrap() {
+                let _ = f2.send_to(&buf[..n], to);
+            }
+        }
+    });
+    (addr, retries)
+}
+
+#[tokio::test]
+async fn quic_retry_validates_addresses() {
+    use std::sync::atomic::Ordering;
+    for retry in [false, true] {
+        let quic = ir::Quic {
+            retry,
+            ..Default::default()
+        };
+        let (addr, retries) = retry_counter(start_quic(echo(), Some(quic)));
+        let conn = client(b"h3")
+            .connect(addr, "example.com")
+            .unwrap()
+            .await
+            .unwrap();
+        conn.close(0u32.into(), b"");
+        assert_eq!(
+            retries.load(Ordering::Relaxed),
+            usize::from(retry),
+            "retry {retry}"
+        );
+    }
 }

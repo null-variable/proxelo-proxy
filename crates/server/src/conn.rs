@@ -287,6 +287,17 @@ impl Conn {
         let answered = self.requests(active).await;
         self.stat.enter(Phase::Off);
         let h = std::sync::Arc::clone(&self.x.http);
+        // An hq-interop stream ends its answer with the stream's FIN. One
+        // that ends otherwise is reset as nginx resets it: a timeout with
+        // H3_GENERAL_PROTOCOL_ERROR, no answer with H3_INTERNAL_ERROR.
+        if let crate::io::Io::Quic(s) = &mut self.client.io {
+            let _ = match (self.client.timed_out, answered) {
+                (true, _) => s.0.reset(0x101u32.into()),
+                (false, true) => s.0.finish(),
+                (false, false) => s.0.reset(0x102u32.into()),
+            };
+            return;
+        }
         // A client that timed out, or return 444: closed at once, reset
         // with reset_timedout_connection, and without close_notify.
         if self.client.timed_out {
@@ -335,7 +346,7 @@ impl Conn {
         let tcp = match &mut self.client.io {
             crate::io::Io::Tcp(s) => s,
             crate::io::Io::Tls(s) => s.get_mut(),
-            crate::io::Io::Pipe(_) => return,
+            crate::io::Io::Pipe(_) | crate::io::Io::Quic(_) => return,
         };
         if tcp.shutdown().await.is_err() {
             return;
@@ -398,7 +409,9 @@ impl Conn {
             self.x.active = Some(std::sync::Arc::clone(&active));
             let keep = self.handle(&active).await;
             self.x.active = None;
-            if !keep {
+            // An hq-interop stream carries one request, whatever its
+            // Connection header said (nginx ngx_http_finalize_connection).
+            if !keep || self.x.hq {
                 return true;
             }
             self.keepalive_timeout = self
@@ -710,7 +723,7 @@ impl Conn {
             self.x.req.keep_alive = false;
             if self.x.req.version != Version::Http11
                 || self.x.h2
-                || self.x.h3
+                || self.x.h3 && !self.x.hq
                 || !site.allow_connect
             {
                 return self.page(405).await;

@@ -64,8 +64,11 @@ pub(crate) struct Exchange {
     pub session: Option<crate::stream::Session>,
     /// Served through HTTP/2.
     pub h2: bool,
-    /// The request came over HTTP/3.
+    /// The request came over QUIC: HTTP/3, or with `hq` hq-interop.
     pub h3: bool,
+    /// The request came over hq-interop (http3_hq): HTTP/1.x or 0.9 on a
+    /// QUIC stream.
+    pub hq: bool,
     pub started: Instant,
     /// Requests served on this connection, this one included.
     pub requests: u64,
@@ -284,6 +287,7 @@ impl Exchange {
             session: None,
             h2: false,
             h3: false,
+            hq: false,
             started: Instant::now(),
             requests: 0,
             conn_id: 0,

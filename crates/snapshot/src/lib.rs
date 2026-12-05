@@ -43,10 +43,11 @@ pub use runtime::{
     Captures, Certificate, CheckKind, ClientAuth, ClientAuthMode, ClientOcsp, Dav, ErrorPage,
     ErrorTarget, Fallback, FileTest, Gateway, GatewayParam, GatewayProtocol, HeaderOps,
     HeaderValue, HealthCheck, LeastTime, Listener, ListenerTls, MatchError, Memcached, Mp4, NextOn,
-    OcspResponder, Pattern, PostAction, Proxy, Resolved, Return, Rewrite, RewriteCond, RewriteFlag,
-    RewriteIf, RewriteRule, Route, Runtime, Site, SocketOpts, Stapling, StaticHandlers, Sticky,
-    StickyCookie, StickyLearn, Stream, StreamContent, StreamRoute, Target, TimeMetric, TryFiles,
-    Upstream, UpstreamTls, alias_rest, discovered_key, parse_size, resolve_key,
+    OcspResponder, Pattern, PostAction, Proxy, Quic, Resolved, Return, Rewrite, RewriteCond,
+    RewriteFlag, RewriteIf, RewriteRule, Route, Runtime, Site, SocketOpts, Stapling,
+    StaticHandlers, Sticky, StickyCookie, StickyLearn, Stream, StreamContent, StreamRoute, Target,
+    TimeMetric, TryFiles, Upstream, UpstreamTls, alias_rest, discovered_key, parse_size,
+    resolve_key,
 };
 pub use template::{Part, Template, Var, variable};
 pub use wasm::{WasmFilter, WasmModule, hex};
@@ -454,6 +455,9 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
         if l.http3 && l.tls.is_none() {
             return field(format!("listeners[{i}].http3"), "requires tls");
         }
+        if l.quic.is_some() && !l.http3 {
+            return field(format!("listeners[{i}].quic"), "requires http3");
+        }
     }
     for (i, u) in snap.upstreams.iter().enumerate() {
         if u.tls
@@ -736,6 +740,32 @@ mod tests {
                 site: 3
             })
         );
+    }
+
+    #[test]
+    fn quic_settings() {
+        let mut s = valid();
+        s.listeners[0].quic = Some(Default::default());
+        assert_eq!(
+            validate(&s),
+            Err(LoadError::Field {
+                field: "listeners[0].quic".into(),
+                error: "requires http3"
+            })
+        );
+        let q = |q: proxelo_api::snapshot::v1::Quic| Quic::build(Some(&q));
+        // nginx's 64k default; a value is taken as it is.
+        assert_eq!(q(Default::default()).stream_buffer, 65536);
+        assert_eq!(q(Default::default()), Quic::build(None));
+        let set = q(proxelo_api::snapshot::v1::Quic {
+            hq: true,
+            stream_buffer_size: 1,
+            retry: true,
+            gso: true,
+            host_key: b"k".to_vec(),
+        });
+        assert!(set.hq && set.retry && set.gso);
+        assert_eq!((set.stream_buffer, &*set.host_key), (1, &b"k"[..]));
     }
 
     #[test]

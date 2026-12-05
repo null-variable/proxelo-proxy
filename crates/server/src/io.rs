@@ -37,6 +37,8 @@ pub(crate) enum Io {
     Tls(Box<SslStream<TcpStream>>),
     /// One HTTP/2 stream, bridged as an HTTP/1.1 exchange (see `h2`).
     Pipe(DuplexStream),
+    /// One QUIC stream of hq-interop, which carries HTTP/1.x as it is.
+    Quic(Box<(quinn::SendStream, quinn::RecvStream)>),
 }
 
 impl Stream {
@@ -50,6 +52,10 @@ impl Stream {
 
     pub fn pipe(s: DuplexStream) -> Self {
         Self::new(Io::Pipe(s))
+    }
+
+    pub fn quic(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
+        Self::new(Io::Quic(Box::new((send, recv))))
     }
 
     fn new(io: Io) -> Self {
@@ -66,7 +72,7 @@ impl Stream {
         match &self.io {
             Io::Tcp(s) => Some(s),
             Io::Tls(s) => Some(s.get_ref()),
-            Io::Pipe(_) => None,
+            Io::Pipe(_) | Io::Quic(_) => None,
         }
     }
 
@@ -90,6 +96,7 @@ impl AsyncRead for Stream {
             Io::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Io::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
             Io::Pipe(s) => Pin::new(s).poll_read(cx, buf),
+            Io::Quic(s) => Pin::new(&mut s.1).poll_read(cx, buf),
         }
     }
 }
@@ -137,6 +144,9 @@ impl AsyncWrite for Stream {
             Io::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Io::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
             Io::Pipe(s) => Pin::new(s).poll_write(cx, buf),
+            Io::Quic(s) => Pin::new(&mut s.0)
+                .poll_write(cx, buf)
+                .map_err(io::Error::from),
         }
     }
 
@@ -149,6 +159,7 @@ impl AsyncWrite for Stream {
             Io::Tcp(s) => Pin::new(s).poll_flush(cx),
             Io::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
             Io::Pipe(s) => Pin::new(s).poll_flush(cx),
+            Io::Quic(s) => Pin::new(&mut s.0).poll_flush(cx),
         }
     }
 
@@ -157,6 +168,7 @@ impl AsyncWrite for Stream {
             Io::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Io::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
             Io::Pipe(s) => Pin::new(s).poll_shutdown(cx),
+            Io::Quic(s) => Pin::new(&mut s.0).poll_shutdown(cx),
         }
     }
 }

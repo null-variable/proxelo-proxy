@@ -1280,7 +1280,7 @@ fn properties(x: &mut Exchange) -> HashMap<Vec<u8>, Vec<u8>> {
             b"http".to_vec()
         },
     );
-    let protocol: &[u8] = if x.h3 {
+    let protocol: &[u8] = if x.h3 && !x.hq {
         b"HTTP/3"
     } else if x.h2 {
         b"HTTP/2"

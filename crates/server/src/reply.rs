@@ -391,6 +391,27 @@ mod tests {
     }
 
     #[test]
+    fn host_and_server_name_as_nginx() {
+        let mut x = exchange(None);
+        x.server_name = b"first.example".to_vec();
+        let t = proxelo_snapshot::Template::parse("$host $server_name $http3").unwrap();
+        let mut out = Vec::new();
+        x.host = b"asked.example".to_vec();
+        crate::vars::expand_into(&mut x, &t, &mut out, None);
+        assert_eq!(out, b"asked.example first.example ");
+        // No Host: the first server_name, not the local address.
+        out.clear();
+        x.host.clear();
+        x.h3 = true;
+        crate::vars::expand_into(&mut x, &t, &mut out, None);
+        assert_eq!(out, b"first.example first.example h3");
+        out.clear();
+        x.hq = true;
+        crate::vars::expand_into(&mut x, &t, &mut out, None);
+        assert_eq!(out, b"first.example first.example hq");
+    }
+
+    #[test]
     fn location_origin_flags() {
         let mut x = exchange(None);
         x.local = "127.0.0.1:8080".parse().unwrap();
