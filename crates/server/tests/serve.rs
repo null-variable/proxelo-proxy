@@ -4306,3 +4306,53 @@ fn http09_like_nginx() {
     }
     assert!(send(b"GET /t HTTP/2\r\n\r\n").starts_with("HTTP/1.1 505 "));
 }
+
+/// A request body that does not parse while it is being discarded gets
+/// nginx's 400 in place of the response, or closes after the error page
+/// already chosen; one that parses leaves the connection at the next
+/// request.
+#[test]
+fn bad_discarded_body_like_nginx() {
+    use path_match::Kind::Prefix;
+    let root = std::env::temp_dir().join(format!("proxelo-discard-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("f")).unwrap();
+    std::fs::write(root.join("f/a.txt"), b"file").unwrap();
+    let text = route(
+        Prefix,
+        "/t",
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: "text".into(),
+        }),
+    );
+    let snap = snapshot(vec![route(Prefix, "/f/", static_root(&root)), text], vec![]);
+    let (_, addr) = start(&snap);
+    let send = |req: &[u8]| {
+        let mut s = client(addr);
+        s.write_all(req).unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let bad = "Transfer-Encoding: chunked\r\n\r\nzz\r\n";
+    for (target, status) in [
+        ("GET /f/a.txt", "400 Bad Request"),
+        ("GET /t", "400 Bad Request"),
+        ("GET /f/none", "404 Not Found"),
+        ("HEAD /f/a.txt", "400 Bad Request"),
+    ] {
+        let out = send(format!("{target} HTTP/1.1\r\nHost: x\r\n{bad}").as_bytes());
+        assert!(
+            out.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+            "{target}: {out}"
+        );
+        assert!(out.contains("Connection: close\r\n"), "{target}: {out}");
+        assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{target}: {out}");
+    }
+    let out = send(
+        b"GET /f/a.txt HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nGET /t HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+    assert!(out.ends_with("\r\n\r\ntext"), "{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}

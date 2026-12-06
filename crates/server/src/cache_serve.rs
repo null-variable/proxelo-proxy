@@ -564,7 +564,7 @@ impl Conn {
         if self.x.req.method == Method::Head || body == 0 {
             return Some(self.respond(keep).await);
         }
-        if keep && self.pump_body(crate::conn::Sink::Drop).await.is_err() {
+        if keep && !self.discard_body().await {
             return Some(false);
         }
         if plan.reframe {
@@ -726,7 +726,7 @@ impl Conn {
         if self.x.req.method == Method::Head || body == 0 {
             return Ok(self.respond(keep).await);
         }
-        if keep && self.pump_body(crate::conn::Sink::Drop).await.is_err() {
+        if keep && !self.discard_body().await {
             return Ok(false);
         }
         self.x.sent.bytes += body;

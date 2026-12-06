@@ -199,7 +199,7 @@ impl Conn {
         }
         self.x.sent.bytes += body_len;
         self.x.sent.body_bytes = body_len;
-        if keep && self.pump_body(crate::conn::Sink::Drop).await.is_err() {
+        if keep && !self.discard_body().await {
             return false;
         }
         // The head and the first part of the file go out in one write.
@@ -290,7 +290,7 @@ impl Conn {
         }
         // Flushes count what they write, the head included.
         self.x.sent.bytes = 0;
-        if keep && self.pump_body(crate::conn::Sink::Drop).await.is_err() {
+        if keep && !self.discard_body().await {
             return false;
         }
         let mut plain = std::mem::take(&mut self.zin);
@@ -546,7 +546,7 @@ impl Conn {
         }
         self.x.sent.bytes += body_len;
         self.x.sent.body_bytes = body_len;
-        if keep && self.pump_body(crate::conn::Sink::Drop).await.is_err() {
+        if keep && !self.discard_body().await {
             return false;
         }
         self.out.extend_from_slice(HEADER);
@@ -648,7 +648,7 @@ impl Conn {
         let body = span.end - span.start;
         self.x.sent.bytes += body;
         self.x.sent.body_bytes = body;
-        if keep && self.pump_body(crate::conn::Sink::Drop).await.is_err() {
+        if keep && !self.discard_body().await {
             return false;
         }
         // The part of the head the span covers, then the part of the data.

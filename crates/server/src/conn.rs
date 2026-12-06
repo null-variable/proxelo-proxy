@@ -1161,7 +1161,7 @@ impl Conn {
     /// Writes `out` after draining the request body, so the connection is at
     /// the next request when `keep` holds.
     pub async fn respond(&mut self, keep: KeepAlive) -> KeepAlive {
-        if keep && self.pump_body(Sink::Drop).await.is_err() {
+        if keep && !self.discard_body().await {
             return false;
         }
         self.client
@@ -1169,6 +1169,28 @@ impl Conn {
             .await
             .is_ok()
             && keep
+    }
+
+    /// Reads and drops the rest of the request body before a response that
+    /// keeps the connection; false when the response must not go out. A
+    /// closed client gets nothing; a body that does not parse gets nginx's
+    /// (ngx_http_discard_request_body) 400 instead, or the error page being
+    /// sent made again to close the connection.
+    pub(crate) async fn discard_body(&mut self) -> bool {
+        match self.pump_body(Sink::Drop).await {
+            Ok(()) => true,
+            Err(Fail::BadBody) => {
+                self.x.req.keep_alive = false;
+                let status = if self.x.paged {
+                    self.x.sent.status
+                } else {
+                    400
+                };
+                Box::pin(self.page(status)).await;
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     pub async fn page(&mut self, status: u16) -> KeepAlive {
