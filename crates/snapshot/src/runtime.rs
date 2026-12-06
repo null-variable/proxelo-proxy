@@ -2825,6 +2825,21 @@ impl Listener {
         };
         Ok(found.or(self.default_site))
     }
+
+    /// Finds the site for a request: by its host, or for one without a
+    /// host the site named "" (nginx looks the empty name up), else the
+    /// default site.
+    pub fn request_site(&self, host: Option<&[u8]>) -> Result<Option<u32>, MatchError> {
+        match host {
+            Some(_) => self.site(host),
+            None => Ok(self
+                .hosts
+                .exact
+                .get(&b""[..])
+                .copied()
+                .or(self.default_site)),
+        }
+    }
 }
 
 enum Found {
@@ -3029,6 +3044,20 @@ mod tests {
             "first site is the default"
         );
         assert_eq!(l.site(None), Ok(Some(0)));
+        assert_eq!(l.request_site(None), Ok(Some(0)));
+        assert_eq!(l.request_site(Some(b"c.example")), Ok(Some(1)));
+
+        // server_name "": a request without a host takes that site, while
+        // error pages and a handshake without SNI keep the default.
+        let mut named = snap.clone();
+        named.sites[1].hostnames.push(HostMatch {
+            kind: host_match::Kind::Exact as i32,
+            value: String::new(),
+        });
+        let rt = Runtime::build(&named).unwrap();
+        assert_eq!(rt.listeners[0].request_site(None), Ok(Some(1)));
+        assert_eq!(rt.listeners[0].site(None), Ok(Some(0)));
+        assert_eq!(rt.listeners[0].site(Some(b"")), Ok(Some(1)));
 
         let snap = snapshot(snap.sites, Some(1));
         let rt = Runtime::build(&snap).unwrap();

@@ -89,7 +89,7 @@ pub fn simulate(rt: &Runtime, r: &HttpRequest) -> SimResult {
     if let Err(status) = x.begin() {
         return page(out, status);
     }
-    let site = match listener.site(x.host()) {
+    let site = match listener.request_site(x.host()) {
         Ok(Some(s)) => s,
         Ok(None) => {
             out.trace.push("no site".into());

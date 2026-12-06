@@ -709,7 +709,7 @@ impl Conn {
             self.x.alt_svc.extend_from_slice(b"\"; ma=86400\r\n");
             self.x.reset_extra();
         }
-        let site_index = match listener.site(self.x.host()) {
+        let site_index = match listener.request_site(self.x.host()) {
             Ok(Some(site)) => site,
             Ok(None) => return self.page(404).await,
             Err(MatchError) => return self.page(500).await,
