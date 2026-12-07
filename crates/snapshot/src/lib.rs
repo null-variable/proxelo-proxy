@@ -14,6 +14,7 @@ mod filters;
 mod http;
 mod json;
 mod lookup;
+mod mail;
 mod runtime;
 mod template;
 mod wasm;
@@ -38,6 +39,7 @@ pub use http::{
     Referers, RequestHead, SecureLink, ServerTokens, Symlinks,
 };
 pub use lookup::{GeoTable, Lookup, MapTable, SplitTable, Table, murmur2};
+pub use mail::{AuthMethods, Capabilities, Mail, MailProtocol, MailStartTls};
 pub use runtime::{
     ALIAS_ALL, AccessLog, Action, Autoindex, AutoindexFormat, Balancing, Buffers, BuildError,
     Captures, Certificate, CheckKind, ClientAuth, ClientAuthMode, ClientOcsp, Dav, ErrorPage,
@@ -575,6 +577,59 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
         }
     }
 
+    for (i, m) in snap.mails.iter().enumerate() {
+        use proxelo_api::snapshot::v1::mail::{AuthMethod, Protocol, StartTls};
+        let at = format!("mails[{i}]");
+        if m.auth_http.is_empty() {
+            return field(format!("{at}.auth_http"), "required");
+        }
+        let tls_needed = m.ssl || m.starttls != StartTls::Unspecified as i32;
+        match &m.tls {
+            None if tls_needed => {
+                return field(format!("{at}.tls"), "required with ssl or starttls");
+            }
+            None => {}
+            Some(t) => {
+                if let Err((f, e)) = check_tls(t) {
+                    return field(format!("{at}.tls.{f}"), e);
+                }
+                if t.default_certificate.is_none_or(|c| c as usize >= certs) {
+                    return field(
+                        format!("{at}.tls.default_certificate"),
+                        "no such certificate",
+                    );
+                }
+            }
+        }
+        if m.ssl && m.starttls != StartTls::Unspecified as i32 {
+            return field(
+                format!("{at}.starttls"),
+                "is not offered on an ssl listener",
+            );
+        }
+        let smtp = m.protocol == Protocol::Smtp as i32;
+        let pop3 = m.protocol == Protocol::Pop3 as i32;
+        for (j, &a) in m.auth_methods.iter().enumerate() {
+            let a = AuthMethod::try_from(a).unwrap_or_default();
+            let ok = match a {
+                AuthMethod::Apop => pop3,
+                AuthMethod::None => smtp,
+                AuthMethod::Login => !pop3,
+                AuthMethod::Unspecified => false,
+                _ => true,
+            };
+            if !ok {
+                return field(format!("{at}.auth_methods[{j}]"), "not for this protocol");
+            }
+        }
+        if !smtp && (m.greeting_delay_ms != 0 || m.smtp_auth || m.no_xclient) {
+            return field(
+                at,
+                "greeting_delay_ms, smtp_auth and no_xclient are for SMTP",
+            );
+        }
+    }
+
     for (s, site) in snap.sites.iter().enumerate() {
         if let Some(&listener) = site.listeners.iter().find(|&&l| l as usize >= listeners) {
             return Err(LoadError::SiteListener { site: s, listener });
@@ -766,6 +821,80 @@ mod tests {
         });
         assert!(set.hq && set.retry && set.gso);
         assert_eq!((set.stream_buffer, &*set.host_key), (1, &b"k"[..]));
+    }
+
+    #[test]
+    fn mail_settings() {
+        use proxelo_api::snapshot::v1 as ir;
+        use proxelo_api::snapshot::v1::mail::{AuthMethod, Protocol, StartTls};
+        let mail = |f: &dyn Fn(&mut ir::Mail)| {
+            let mut s = valid();
+            let mut m = ir::Mail {
+                address: "127.0.0.1:1110".into(),
+                protocol: Protocol::Pop3 as i32,
+                auth_http: "127.0.0.1:9/auth".into(),
+                ..Default::default()
+            };
+            f(&mut m);
+            s.certificates = vec![ir::Certificate::default()];
+            s.mails = vec![m];
+            validate(&s).map_err(|e| e.to_string())
+        };
+        assert_eq!(mail(&|_| {}), Ok(()));
+        let err = |f: &dyn Fn(&mut ir::Mail)| mail(f).unwrap_err();
+        assert_eq!(
+            err(&|m| m.auth_http.clear()),
+            "mails[0].auth_http: required"
+        );
+        assert_eq!(
+            err(&|m| m.ssl = true),
+            "mails[0].tls: required with ssl or starttls"
+        );
+        assert_eq!(
+            err(&|m| m.starttls = StartTls::Only as i32),
+            "mails[0].tls: required with ssl or starttls"
+        );
+        let tls = |m: &mut ir::Mail| {
+            m.tls = Some(ir::ListenerTls {
+                default_certificate: Some(0),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            err(&|m| {
+                tls(m);
+                m.ssl = true;
+                m.starttls = StartTls::On as i32;
+            }),
+            "mails[0].starttls: is not offered on an ssl listener"
+        );
+        assert_eq!(
+            err(&|m| m.auth_methods = vec![AuthMethod::None as i32]),
+            "mails[0].auth_methods[0]: not for this protocol"
+        );
+        assert_eq!(
+            err(&|m| {
+                m.protocol = Protocol::Imap as i32;
+                m.auth_methods = vec![AuthMethod::Apop as i32];
+            }),
+            "mails[0].auth_methods[0]: not for this protocol"
+        );
+        assert_eq!(
+            err(&|m| m.auth_methods = vec![AuthMethod::Login as i32]),
+            "mails[0].auth_methods[0]: not for this protocol"
+        );
+        assert_eq!(
+            err(&|m| m.smtp_auth = true),
+            "mails[0]: greeting_delay_ms, smtp_auth and no_xclient are for SMTP"
+        );
+        assert_eq!(
+            mail(&|m| {
+                m.protocol = Protocol::Smtp as i32;
+                m.auth_methods = vec![AuthMethod::None as i32, AuthMethod::Login as i32];
+                m.smtp_auth = true;
+            }),
+            Ok(())
+        );
     }
 
     #[test]

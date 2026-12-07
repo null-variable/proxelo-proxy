@@ -428,6 +428,22 @@ pub(crate) fn build_streams(rt: &Runtime) -> Result<Box<[Option<SslContext>]>, S
         .collect()
 }
 
+/// The TLS contexts of mail servers, for `ssl` listeners and STARTTLS.
+pub(crate) fn build_mails(rt: &Runtime) -> Result<Box<[Option<SslContext>]>, String> {
+    rt.mails
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let Some(t) = &m.tls else {
+                return Ok(None);
+            };
+            let cert = t.default_certificate.map(|c| &rt.certificates[c as usize]);
+            let b = context(t, false, cert).map_err(|e| format!("mails[{i}].tls: {e}"))?;
+            Ok(Some(b.build()))
+        })
+        .collect()
+}
+
 /// Builds the contexts `build` would, without the SNI wiring, so OpenSSL's
 /// verdict on settings and certificates is known without serving.
 pub(crate) fn check(rt: &Runtime) -> Result<(), String> {
@@ -452,7 +468,8 @@ pub(crate) fn check(rt: &Runtime) -> Result<(), String> {
             }
         }
     }
-    build_streams(rt).map(drop)
+    build_streams(rt)?;
+    build_mails(rt).map(drop)
 }
 
 /// The client certificate check of a connection ($ssl_client_verify).

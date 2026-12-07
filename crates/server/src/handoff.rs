@@ -256,7 +256,7 @@ fn receive_sockets(s: &UnixStream) -> io::Result<Inherited> {
         fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
         let socket = match kind {
             Kind::Udp | Kind::Quic => Socket::Udp(std::net::UdpSocket::from(fd)),
-            Kind::Http | Kind::Tcp => Socket::Tcp(std::net::TcpListener::from(fd)),
+            Kind::Http | Kind::Tcp | Kind::Mail => Socket::Tcp(std::net::TcpListener::from(fd)),
         };
         socket.set_nonblocking()?;
         map.entry((addr, kind)).or_default().push(socket);

@@ -1,5 +1,6 @@
 //! The listening socket options socket2 has no API for: TCP Fast Open
-//! (nginx listen fastopen=) and Linux deferred accept (listen deferred).
+//! (nginx listen fastopen=) and Linux deferred accept (listen deferred);
+//! and the host name, as nginx reads it for $hostname and mail greetings.
 
 use std::io;
 use std::os::fd::AsRawFd;
@@ -89,6 +90,19 @@ pub fn deferred(fd: &impl AsRawFd) -> io::Result<u32> {
     get_int(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT).map(|v| u32::try_from(v).unwrap_or(0))
 }
 
+/// The host name, lowercased as nginx stores it.
+pub fn hostname() -> io::Result<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer outlives the call and its length is passed; the
+    // last byte stays 0, so the name is terminated even when truncated.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Ok(String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +125,24 @@ mod tests {
         assert!(deferred(&l).unwrap() >= 1);
         set_deferred(&l, false).unwrap();
         assert_eq!(deferred(&l).unwrap(), 0);
+    }
+
+    #[test]
+    fn hostname_is_lowercase() {
+        let h = hostname().unwrap();
+        assert!(!h.is_empty());
+        assert_eq!(h, h.to_ascii_lowercase());
+        assert_eq!(
+            h,
+            String::from_utf8(
+                std::process::Command::new("hostname")
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .unwrap()
+            .trim()
+            .to_ascii_lowercase()
+        );
     }
 }

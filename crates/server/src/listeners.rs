@@ -42,6 +42,8 @@ pub(crate) enum Kind {
     Udp,
     /// HTTP/3 on a listener's address.
     Quic,
+    /// A mail proxy server.
+    Mail,
 }
 
 impl Kind {
@@ -51,6 +53,7 @@ impl Kind {
             Self::Tcp => "tcp",
             Self::Udp => "udp",
             Self::Quic => "quic",
+            Self::Mail => "mail",
         }
     }
 
@@ -60,6 +63,7 @@ impl Kind {
             "tcp" => Some(Self::Tcp),
             "udp" => Some(Self::Udp),
             "quic" => Some(Self::Quic),
+            "mail" => Some(Self::Mail),
             _ => None,
         }
     }
@@ -199,7 +203,19 @@ impl Listeners {
                 s.socket,
             )
         });
-        for (at, addrs, kind, reuse_port, backlog, socket) in listeners.chain(quic).chain(streams) {
+        let mails = rt.mails.iter().enumerate().map(|(i, m)| {
+            (
+                format!("mails[{i}]"),
+                &m.addrs,
+                Kind::Mail,
+                m.reuse_port,
+                m.backlog,
+                m.socket,
+            )
+        });
+        for (at, addrs, kind, reuse_port, backlog, socket) in
+            listeners.chain(quic).chain(streams).chain(mails)
+        {
             for &addr in addrs.iter() {
                 let key = (addr, kind);
                 if want.contains(&key) {
@@ -277,6 +293,7 @@ impl Listeners {
                     worker.spawn(async move {
                         let _ = match (kind, s) {
                             (Kind::Http, Socket::Tcp(s)) => server.accept(addr, s).await,
+                            (Kind::Mail, Socket::Tcp(s)) => server.accept_mail(addr, s).await,
                             (_, Socket::Tcp(s)) => server.accept_stream(addr, s).await,
                             (Kind::Quic, Socket::Udp(s)) => server.serve_quic(addr, s).await,
                             (_, Socket::Udp(s)) => server.serve_udp(addr, s).await,

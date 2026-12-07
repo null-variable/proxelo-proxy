@@ -210,27 +210,22 @@ pub async fn resolve(n: &ResolveName) -> Answer {
     }
 }
 
-enum Lookup {
-    Gone,
-    Failed(String),
-}
-
-/// Looks `n` up with the name servers of `r` (nginx resolver).
-async fn lookup(
-    n: &ResolveName,
+/// A resolver asking the name servers of `r` (nginx resolver), and the
+/// time a lookup may take.
+pub(crate) fn resolver(
     r: &proxelo_api::snapshot::v1::Resolver,
-) -> Result<(Vec<SocketAddr>, Option<Duration>), Lookup> {
+) -> Result<
+    (
+        hickory_resolver::Resolver<hickory_resolver::net::runtime::TokioRuntimeProvider>,
+        Duration,
+    ),
+    String,
+> {
     use hickory_resolver::Resolver;
     use hickory_resolver::config::{
         ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig,
     };
     use hickory_resolver::net::runtime::TokioRuntimeProvider;
-    let fail = |e: String| Lookup::Failed(e);
-    let (host, port) = n
-        .address
-        .rsplit_once(':')
-        .and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?)))
-        .ok_or_else(|| fail("not host:port".into()))?;
     let servers = r
         .servers
         .iter()
@@ -238,14 +233,14 @@ async fn lookup(
             let a: SocketAddr = s
                 .parse()
                 .or_else(|_| s.parse().map(|ip| SocketAddr::new(ip, 53)))
-                .map_err(|_| fail(format!("resolver {s}: not an address")))?;
+                .map_err(|_| format!("resolver {s}: not an address"))?;
             let mut udp = ConnectionConfig::udp();
             let mut tcp = ConnectionConfig::tcp();
             udp.port = a.port();
             tcp.port = a.port();
             Ok(NameServerConfig::new(a.ip(), true, vec![udp, tcp]))
         })
-        .collect::<Result<Vec<_>, Lookup>>()?;
+        .collect::<Result<Vec<_>, String>>()?;
     let mut b = Resolver::builder_with_config(
         ResolverConfig::from_parts(None, vec![], servers),
         TokioRuntimeProvider::default(),
@@ -263,7 +258,26 @@ async fn lookup(
         (true, false) => LookupIpStrategy::Ipv6Only,
         _ => LookupIpStrategy::Ipv4AndIpv6,
     };
-    let resolver = b.build().map_err(|e| fail(e.to_string()))?;
+    Ok((b.build().map_err(|e| e.to_string())?, limit))
+}
+
+enum Lookup {
+    Gone,
+    Failed(String),
+}
+
+/// Looks `n` up with the name servers of `r` (nginx resolver).
+async fn lookup(
+    n: &ResolveName,
+    r: &proxelo_api::snapshot::v1::Resolver,
+) -> Result<(Vec<SocketAddr>, Option<Duration>), Lookup> {
+    let fail = |e: String| Lookup::Failed(e);
+    let (host, port) = n
+        .address
+        .rsplit_once(':')
+        .and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?)))
+        .ok_or_else(|| fail("not host:port".into()))?;
+    let (resolver, limit) = resolver(r).map_err(fail)?;
     // An absolute name: no search domains.
     let fqdn = format!("{host}.");
     let found = match timeout(limit, resolver.lookup_ip(fqdn.as_str())).await {

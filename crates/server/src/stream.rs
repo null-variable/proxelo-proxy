@@ -201,7 +201,7 @@ fn parse_hello(hs: &[u8]) -> Option<Hello> {
 }
 
 /// The PROXY protocol v1 header for a session from `src` to `dst`.
-fn proxy_header(out: &mut Vec<u8>, src: SocketAddr, dst: SocketAddr) {
+pub(crate) fn proxy_header(out: &mut Vec<u8>, src: SocketAddr, dst: SocketAddr) {
     let canon = |a: SocketAddr| SocketAddr::new(a.ip().to_canonical(), a.port());
     let (src, dst) = (canon(src), canon(dst));
     let family = match (src.ip(), dst.ip()) {

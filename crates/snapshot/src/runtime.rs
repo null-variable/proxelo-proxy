@@ -39,6 +39,7 @@ pub struct Runtime {
     pub rate_zones: Box<[RateZone]>,
     pub conn_zones: Box<[ConnZone]>,
     pub streams: Box<[Stream]>,
+    pub mails: Box<[crate::Mail]>,
     /// Variables of map, geo and split_clients, by `Part::Lookup` index.
     pub lookups: Arc<[Lookup]>,
     /// Compression settings of routes and sites, by their index.
@@ -460,7 +461,7 @@ pub struct SocketOpts {
 }
 
 impl SocketOpts {
-    fn build(
+    pub(crate) fn build(
         k: Option<&ir::SoKeepalive>,
         dual_stack: bool,
         b: Option<&ir::SocketBuffers>,
@@ -1428,7 +1429,7 @@ fn ms(v: u32, default: Duration) -> Duration {
 /// nginx's default for the proxy timeouts and the upstream keepalive timeout.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn resolve(addr: &str) -> Result<Box<[SocketAddr]>, String> {
+pub(crate) fn resolve(addr: &str) -> Result<Box<[SocketAddr]>, String> {
     let addrs: Vec<_> = addr.to_socket_addrs().map_err(|e| e.to_string())?.collect();
     if addrs.is_empty() {
         return Err("resolved to no addresses".into());
@@ -1449,7 +1450,7 @@ fn ticket_keys(keys: &[Vec<u8>]) -> Result<Box<[Box<[u8]>]>, String> {
         .collect()
 }
 
-fn listener_tls(t: &ir::ListenerTls) -> Result<ListenerTls, String> {
+pub(crate) fn listener_tls(t: &ir::ListenerTls) -> Result<ListenerTls, String> {
     Ok(ListenerTls {
         min_version: tls_version(t.min_version(), 0x0303),
         max_version: tls_version(t.max_version(), 0x0304),
@@ -2134,6 +2135,18 @@ impl Runtime {
             .enumerate()
             .map(|(i, s)| stream(s, &format!("streams[{i}]"), &names, snap.variables.len()))
             .collect::<Result<_, _>>()?;
+        // nginx greets with the host name when a server has no server_name.
+        let hostname = if snap.mails.iter().any(|m| m.server_name.is_empty()) {
+            proxelo_sockopt::hostname().unwrap_or_else(|_| "localhost".into())
+        } else {
+            String::new()
+        };
+        let mails = snap
+            .mails
+            .iter()
+            .enumerate()
+            .map(|(i, m)| crate::mail::build(m, &format!("mails[{i}]"), &hostname))
+            .collect::<Result<_, _>>()?;
         let cache_zones = snap
             .cache_zones
             .iter()
@@ -2160,6 +2173,7 @@ impl Runtime {
             revision: snap.revision,
             wasm_modules,
             streams,
+            mails,
             listeners: listeners.into(),
             sites: sites.into(),
             upstreams: upstreams.into(),
@@ -2735,6 +2749,7 @@ impl Runtime {
             rate_zones: Box::default(),
             conn_zones: Box::default(),
             streams: Box::default(),
+            mails: Box::default(),
             lookups: Arc::from([]),
             compressions: Arc::from([]),
             cache_zones: Box::default(),

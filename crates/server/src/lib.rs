@@ -34,6 +34,7 @@ mod jwt;
 mod limits;
 mod listeners;
 mod log;
+mod mail;
 pub mod metrics;
 mod mp4;
 mod ocsp;
@@ -100,6 +101,7 @@ pub struct Active {
     tls: Box<[Option<tls::Acceptor>]>,
     /// TLS of streams that terminate it, indexed like `rt.streams`.
     stream_tls: Box<[Option<openssl::ssl::SslContext>]>,
+    mail_tls: Box<[Option<openssl::ssl::SslContext>]>,
     metrics: metrics::Table,
     logs: log::Logs,
     zones: limits::Zones,
@@ -403,6 +405,7 @@ fn build(
     let caches = cache::zones(&rt, old.map(|o| (&*o.rt, &*o.caches)));
     let tls = tls::build(&rt)?;
     let stream_tls = tls::build_streams(&rt)?;
+    let mail_tls = tls::build_mails(&rt)?;
     let quic = rt
         .listeners
         .iter()
@@ -428,6 +431,7 @@ fn build(
         dynamic: dynamic::Cache::new(&rt, shards),
         tls,
         stream_tls,
+        mail_tls,
         quic,
         wasm,
         rt,
