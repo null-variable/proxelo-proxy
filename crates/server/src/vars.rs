@@ -162,23 +162,7 @@ fn lookup(x: &mut Exchange, i: u32) -> (u32, u32) {
             }
         }
         Table::Geo(t) => {
-            let ip = if l.source.parts().is_empty() {
-                Some(x.peer.ip())
-            } else {
-                std::str::from_utf8(&src)
-                    .ok()
-                    .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-            };
-            // nginx geo proxy: from a listed proxy, the address
-            // X-Forwarded-For reports.
-            let ip = match (ip, &t.proxy) {
-                (Some(ip), Some(ri)) => {
-                    let mut a = std::net::SocketAddr::new(ip, 0);
-                    crate::access::forwarded_for(x, &mut a, ri);
-                    Some(a.ip())
-                }
-                (ip, _) => ip,
-            };
+            let ip = lookup_addr(x, l, &src, t.proxy.as_ref());
             let v = match ip {
                 Some(ip) => t.find(ip),
                 None => t.find_none(),
@@ -190,6 +174,13 @@ fn lookup(x: &mut Exchange, i: u32) -> (u32, u32) {
             let v = t.find(murmur2(&src));
             src.clear();
             src.extend_from_slice(v);
+        }
+        Table::Geoip(t) => {
+            let ip = lookup_addr(x, l, &src, t.proxy.as_ref());
+            src.clear();
+            if let Some(ip) = ip {
+                t.find_into(ip, &mut src);
+            }
         }
         Table::Json(t) => {
             let n = src.len();
@@ -205,6 +196,32 @@ fn lookup(x: &mut Exchange, i: u32) -> (u32, u32) {
         *slot = Some(span);
     }
     span
+}
+
+/// The address a geo or geoip lookup reads: its source, else the client's;
+/// from a listed proxy, the one X-Forwarded-For reports (nginx geo proxy,
+/// geoip_proxy).
+fn lookup_addr(
+    x: &mut Exchange,
+    l: &proxelo_snapshot::Lookup,
+    src: &[u8],
+    proxy: Option<&proxelo_snapshot::RealIp>,
+) -> Option<std::net::IpAddr> {
+    let ip = if l.source.parts().is_empty() {
+        Some(x.peer.ip())
+    } else {
+        std::str::from_utf8(src)
+            .ok()
+            .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+    };
+    match (ip, proxy) {
+        (Some(ip), Some(ri)) => {
+            let mut a = std::net::SocketAddr::new(ip, 0);
+            crate::access::forwarded_for(x, &mut a, ri);
+            Some(a.ip())
+        }
+        (ip, _) => ip,
+    }
 }
 
 /// nginx set: gives the set variable in lookup slot `i` the expansion of

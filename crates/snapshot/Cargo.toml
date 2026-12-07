@@ -16,6 +16,8 @@ cel.workspace = true
 openssl.workspace = true
 base64.workspace = true
 serde_json.workspace = true
+maxminddb.workspace = true
+serde.workspace = true
 proxelo-sockopt.workspace = true
 
 [lints]

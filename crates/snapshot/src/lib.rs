@@ -11,6 +11,7 @@ mod compression;
 mod cond;
 mod edits;
 mod filters;
+mod geoip;
 mod http;
 mod json;
 mod lookup;

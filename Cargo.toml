@@ -10,11 +10,13 @@ repository = "https://github.com/null-variable/proxelo-proxy"
 publish = false
 
 [workspace.dependencies]
-proxelo-api = { git = "https://github.com/null-variable/proxelo-api", tag = "v0.70.0" }
+proxelo-api = { git = "https://github.com/null-variable/proxelo-api", tag = "v0.71.0" }
 prost = "0.14"
 arc-swap = "1.9"
 cel = { version = "0.16", default-features = false }
 foldhash = "0.2"
+maxminddb = "0.33"
+serde = "1"
 bytes = "1"
 h2 = "0.4"
 h3 = "0.0.8"

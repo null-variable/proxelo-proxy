@@ -11,6 +11,7 @@ use foldhash::fast::FixedState;
 use proxelo_api::snapshot::v1::{self as ir, lookup, lookup_json_step, lookup_map_entry};
 
 use crate::access::{Cidr, RealIp};
+pub use crate::geoip::GeoipTable;
 use crate::runtime::{Captures, MatchError, Pattern};
 use crate::template::{self, Template};
 
@@ -35,6 +36,7 @@ pub enum Table {
     Geo(GeoTable),
     Split(SplitTable),
     Json(JsonTable),
+    Geoip(GeoipTable),
 }
 
 /// nginx json_set: the value at `path` in the source JSON.
@@ -331,6 +333,27 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
 }
 
+/// nginx geo proxy and geoip_proxy: X-Forwarded-For from these CIDRs.
+fn forwarded(
+    proxies: &[String],
+    recursive: bool,
+    field: impl Fn(usize) -> String,
+) -> Result<Option<RealIp>, Invalid> {
+    if proxies.is_empty() {
+        return Ok(None);
+    }
+    let from = proxies
+        .iter()
+        .enumerate()
+        .map(|(i, p)| Cidr::parse(p).map_err(|err| (field(i), err)))
+        .collect::<Result<_, _>>()?;
+    Ok(Some(RealIp {
+        from,
+        header: b"x-forwarded-for".as_slice().into(),
+        recursive,
+    }))
+}
+
 /// The lookups and their names, which templates resolve against.
 pub(crate) type Built = (Box<[Lookup]>, Box<[Box<str>]>);
 
@@ -357,6 +380,8 @@ pub(crate) fn build(vars: &[String], list: &[ir::Lookup]) -> Result<Built, Inval
             table: Table::Set,
         });
     }
+    // Lookups naming one database file share it.
+    let mut dbs: Vec<(&str, crate::geoip::Db)> = Vec::new();
     for (i, l) in list.iter().enumerate() {
         let at = |f: &str| format!("lookups[{i}].{f}");
         if !valid_name(&l.name) {
@@ -474,23 +499,9 @@ pub(crate) fn build(vars: &[String], list: &[ir::Lookup]) -> Result<Built, Inval
                 }
                 v4.sort_by_key(|p| std::cmp::Reverse(p.0));
                 v6.sort_by_key(|p| std::cmp::Reverse(p.0));
-                let proxy = if g.proxies.is_empty() {
-                    None
-                } else {
-                    let from = g
-                        .proxies
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| {
-                            Cidr::parse(p).map_err(|err| (at(&format!("geo.proxies[{i}]")), err))
-                        })
-                        .collect::<Result<_, _>>()?;
-                    Some(RealIp {
-                        from,
-                        header: b"x-forwarded-for".as_slice().into(),
-                        recursive: g.proxy_recursive,
-                    })
-                };
+                let proxy = forwarded(&g.proxies, g.proxy_recursive, |i| {
+                    at(&format!("geo.proxies[{i}]"))
+                })?;
                 Table::Geo(GeoTable {
                     v4: v4.into(),
                     v6: v6.into(),
@@ -565,6 +576,26 @@ pub(crate) fn build(vars: &[String], list: &[ir::Lookup]) -> Result<Built, Inval
                     max_depth,
                 })
             }
+            Some(lookup::Kind::Geoip(g)) => {
+                let field = ir::lookup_geoip::Field::try_from(g.field)
+                    .ok()
+                    .filter(|f| *f != ir::lookup_geoip::Field::Unspecified)
+                    .ok_or_else(|| (at("geoip.field"), "missing".into()))?;
+                let db = match dbs.iter().find(|(p, _)| **p == *g.path) {
+                    Some((_, db)) => db.clone(),
+                    None => {
+                        let db = maxminddb::Reader::open_readfile(&g.path)
+                            .map_err(|e| (at("geoip.path"), format!("{}: {e}", g.path)))?;
+                        let db = std::sync::Arc::new(db);
+                        dbs.push((g.path.as_str(), db.clone()));
+                        db
+                    }
+                };
+                let proxy = forwarded(&g.proxies, g.proxy_recursive, |i| {
+                    at(&format!("geoip.proxies[{i}]"))
+                })?;
+                Table::Geoip(GeoipTable { db, field, proxy })
+            }
             None => return Err((at("kind"), "missing".into())),
         };
         names.push(l.name.as_str().into());
@@ -581,6 +612,7 @@ pub(crate) fn build(vars: &[String], list: &[ir::Lookup]) -> Result<Built, Inval
 mod tests {
     use super::*;
     use crate::template::Part;
+    use std::sync::Arc;
 
     fn map(entries: Vec<ir::LookupMapEntry>, hostnames: bool) -> ir::Lookup {
         ir::Lookup {
@@ -893,6 +925,59 @@ mod tests {
         };
         let (_, names) = build(&[], &[a, b]).unwrap();
         assert_eq!(names.len(), 2);
+    }
+
+    #[test]
+    fn geoip_lookups() {
+        use ir::lookup_geoip::Field;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/");
+        let geoip = |name: &str, file: &str, field: Field, proxies: &[&str]| ir::Lookup {
+            name: name.into(),
+            source: String::new(),
+            kind: Some(lookup::Kind::Geoip(ir::LookupGeoip {
+                path: format!("{dir}{file}"),
+                field: field as i32,
+                proxies: proxies.iter().map(|p| (*p).into()).collect(),
+                proxy_recursive: true,
+            })),
+        };
+        let (ls, _) = build(
+            &[],
+            &[
+                geoip("cc", "country.mmdb", Field::CountryCode, &["10.0.0.0/8"]),
+                geoip("cn", "country.mmdb", Field::CountryName, &[]),
+                geoip("org", "asn.mmdb", Field::Org, &[]),
+            ],
+        )
+        .unwrap();
+        let (Table::Geoip(a), Table::Geoip(b), Table::Geoip(c)) =
+            (&ls[0].table, &ls[1].table, &ls[2].table)
+        else {
+            panic!("tables");
+        };
+        // One reader per file.
+        assert!(Arc::ptr_eq(&a.db, &b.db) && !Arc::ptr_eq(&a.db, &c.db));
+        let ri = a.proxy.as_ref().unwrap();
+        assert!(
+            ri.recursive
+                && ri.trusted("10.9.9.9".parse().unwrap())
+                && &*ri.header == b"x-forwarded-for"
+        );
+        assert!(b.proxy.is_none() && b.field == Field::CountryName);
+        let err = |l| build(&[], &[l]).unwrap_err();
+        let (f, e) = err(geoip("x", "none.mmdb", Field::City, &[]));
+        assert!(
+            f == "lookups[0].geoip.path" && e.contains("none.mmdb"),
+            "{f} {e}"
+        );
+        assert_eq!(
+            err(geoip("x", "city.mmdb", Field::Unspecified, &[])).0,
+            "lookups[0].geoip.field"
+        );
+        assert_eq!(
+            err(geoip("x", "city.mmdb", Field::City, &["bogus"])).0,
+            "lookups[0].geoip.proxies[0]"
+        );
     }
 
     #[test]

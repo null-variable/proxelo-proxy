@@ -1271,6 +1271,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipnetwork"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf370abdafd54d13e54a620e8c3e1145f28e46cc9d704bc6d94414559df41763"
+
+[[package]]
 name = "itertools"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1503,6 +1509,18 @@ name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
+
+[[package]]
+name = "maxminddb"
+version = "0.33.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "317d6b918ba3893345af072f52cb56bcfcb532a9d0ebcf861ab3c25b37a316ac"
+dependencies = [
+ "ipnetwork",
+ "memchr",
+ "serde",
+ "thiserror",
+]
 
 [[package]]
 name = "mcf"
@@ -1979,8 +1997,8 @@ dependencies = [
 
 [[package]]
 name = "proxelo-api"
-version = "0.70.0"
-source = "git+https://github.com/null-variable/proxelo-api?tag=v0.70.0#dbe4e6a0028312bf0c807a852680741cbe747791"
+version = "0.71.0"
+source = "git+https://github.com/null-variable/proxelo-api?tag=v0.71.0#6e0facc62d235648c0c21f47aa14932b0cc7120c"
 dependencies = [
  "prost",
  "protox",
@@ -2072,11 +2090,13 @@ dependencies = [
  "base64 0.22.1",
  "cel",
  "foldhash 0.2.0",
+ "maxminddb",
  "openssl",
  "pcre2",
  "prost",
  "proxelo-api",
  "proxelo-sockopt",
+ "serde",
  "serde_json",
 ]
 

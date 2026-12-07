@@ -1221,6 +1221,54 @@ fn geo_proxy() {
     assert_eq!(ask("X-Forwarded-For: bogus\r\n"), "lo lo");
 }
 
+/// nginx geoip with geoip_proxy and geoip_proxy_recursive: the answers
+/// nginx 1.31.10 gave for the same database and X-Forwarded-For values.
+#[test]
+fn geoip_proxy() {
+    use ir::lookup_geoip::Field;
+    use path_match::Kind::Prefix;
+    let ret = action::Kind::Return(ir::ReturnAction {
+        status: 200,
+        text: "$cc $rc $c3".into(),
+    });
+    let mut snap = snapshot(vec![route(Prefix, "/", ret)], vec![]);
+    let db = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../snapshot/testdata/country.mmdb"
+    );
+    let geoip = |name: &str, field: Field, recursive: bool| ir::Lookup {
+        name: name.into(),
+        kind: Some(ir::lookup::Kind::Geoip(ir::LookupGeoip {
+            path: db.into(),
+            field: field as i32,
+            proxies: vec!["127.0.0.0/8".into(), "10.1.0.0/16".into()],
+            proxy_recursive: recursive,
+        })),
+        ..Default::default()
+    };
+    snap.lookups = vec![
+        geoip("cc", Field::CountryCode, false),
+        geoip("rc", Field::CountryCode, true),
+        geoip("c3", Field::CountryCode3, false),
+    ];
+    let (_, addr) = start(&snap);
+    let ask = |xff: &str| {
+        let (h, b) = get(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: example.com\r\n{xff}\r\n"),
+        );
+        assert_eq!(status(&h), 200, "{h}");
+        String::from_utf8(b).unwrap()
+    };
+    assert_eq!(ask(""), "KR KR KOR");
+    assert_eq!(ask("X-Forwarded-For: 2001:db8::5\r\n"), "US US USA");
+    assert_eq!(ask("X-Forwarded-For: 10.2.0.1\r\n"), "XK XK ");
+    assert_eq!(ask("X-Forwarded-For: 8.8.8.8\r\n"), "  ");
+    assert_eq!(ask("X-Forwarded-For: bogus\r\n"), "KR KR KOR");
+    // Recursive passes the trusted 10.1.0.1 for 10.2.0.1.
+    assert_eq!(ask("X-Forwarded-For: 10.2.0.1, 10.1.0.1\r\n"), "DE XK DEU");
+}
+
 /// nginx mp4: a file cut at ?start= and ?end= is the one nginx 1.31.10
 /// sends, byte for byte (the .cut files are its answers).
 #[test]
