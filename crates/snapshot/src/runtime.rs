@@ -1536,6 +1536,8 @@ pub struct Stream {
     pub conn_limits: Box<[u32]>,
     pub access_log: Option<u32>,
     pub proxy_protocol: bool,
+    /// Send PROXY protocol v2 rather than v1.
+    pub proxy_protocol_v2: bool,
     pub connect_timeout: Duration,
     pub timeout: Duration,
     pub responses: Option<u32>,
@@ -1731,6 +1733,7 @@ fn stream(
         conn_limits: s.conn_limits.clone().into(),
         access_log: s.access_log,
         proxy_protocol: s.proxy_protocol,
+        proxy_protocol_v2: s.proxy_protocol_v2,
         connect_timeout: ms(s.connect_timeout_ms, DEFAULT_TIMEOUT),
         timeout: ms(s.timeout_ms, Duration::from_secs(600)),
         responses: s.responses,

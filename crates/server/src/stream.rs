@@ -222,6 +222,159 @@ pub(crate) fn proxy_header(out: &mut Vec<u8>, src: SocketAddr, dst: SocketAddr) 
     );
 }
 
+/// The PROXY protocol v2 header for a session from `src` to `dst`, as nginx
+/// writes it: the client's TLS details as TLVs, then a CRC32C over it all.
+fn proxy_header_v2(out: &mut Vec<u8>, src: SocketAddr, dst: SocketAddr, tls: Option<&V2Tls>) {
+    let start = out.len();
+    out.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
+    // Both sides v4 (or v4-mapped) is AF_INET, otherwise AF_INET6.
+    let v4 = |a: IpAddr| match a {
+        IpAddr::V4(v) => Some(v),
+        IpAddr::V6(v) => v.to_ipv4_mapped(),
+    };
+    let v6 = |a: IpAddr| match a {
+        IpAddr::V4(v) => v.to_ipv6_mapped(),
+        IpAddr::V6(v) => v,
+    };
+    match (v4(src.ip()), v4(dst.ip())) {
+        (Some(s), Some(d)) => {
+            out.extend_from_slice(&[0x21, 0x11, 0, 0]);
+            out.extend_from_slice(&s.octets());
+            out.extend_from_slice(&d.octets());
+        }
+        _ => {
+            out.extend_from_slice(&[0x21, 0x21, 0, 0]);
+            out.extend_from_slice(&v6(src.ip()).octets());
+            out.extend_from_slice(&v6(dst.ip()).octets());
+        }
+    }
+    out.extend_from_slice(&src.port().to_be_bytes());
+    out.extend_from_slice(&dst.port().to_be_bytes());
+    if let Some(t) = tls {
+        if !t.authority.is_empty() {
+            tlv(out, 0x02, &t.authority);
+        }
+        if !t.alpn.is_empty() {
+            tlv(out, 0x01, &t.alpn);
+        }
+        let ssl = out.len();
+        out.extend_from_slice(&[0x20, 0, 0, t.client]);
+        out.extend_from_slice(&t.verify.to_be_bytes());
+        tlv(out, 0x21, t.version.as_bytes());
+        if !t.cn.is_empty() {
+            tlv(out, 0x22, &t.cn);
+        }
+        tlv(out, 0x23, t.cipher.as_bytes());
+        if !t.sig_alg.is_empty() {
+            tlv(out, 0x24, t.sig_alg.as_bytes());
+        }
+        if !t.key_alg.is_empty() {
+            tlv(out, 0x25, t.key_alg.as_bytes());
+        }
+        let n = (out.len() - ssl - 3) as u16;
+        out[ssl + 1..ssl + 3].copy_from_slice(&n.to_be_bytes());
+    }
+    out.extend_from_slice(&[0x03, 0, 4, 0, 0, 0, 0]);
+    let n = (out.len() - start - 16) as u16;
+    out[start + 14..start + 16].copy_from_slice(&n.to_be_bytes());
+    let crc = crc32c(&out[start..]);
+    let end = out.len();
+    out[end - 4..].copy_from_slice(&crc.to_be_bytes());
+}
+
+fn tlv(out: &mut Vec<u8>, kind: u8, value: &[u8]) {
+    out.push(kind);
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value);
+}
+
+/// CRC-32C (Castagnoli), the checksum of the PROXY protocol v2 TLV.
+fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0x82F6_3B78 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+/// What PROXY protocol v2 tells the upstream of the client's TLS session.
+#[derive(Debug, Default)]
+struct V2Tls {
+    /// SNI name and selected ALPN protocol, empty without one.
+    pub authority: Vec<u8>,
+    pub alpn: Vec<u8>,
+    /// PP2_CLIENT_SSL, CERT_CONN and CERT_SESS bits.
+    pub client: u8,
+    /// The verify result: 0 when a sent certificate passed, else nonzero.
+    pub verify: u32,
+    pub version: &'static str,
+    pub cipher: &'static str,
+    /// The client certificate's CN, empty without one.
+    pub cn: Vec<u8>,
+    /// The server certificate's signature and key algorithms.
+    pub sig_alg: &'static str,
+    pub key_alg: String,
+}
+
+impl V2Tls {
+    fn of(ssl: &openssl::ssl::SslRef) -> Self {
+        use openssl::nid::Nid;
+        use openssl::pkey::Id;
+        let mut t = Self {
+            authority: ssl
+                .servername_raw(openssl::ssl::NameType::HOST_NAME)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default(),
+            alpn: ssl
+                .selected_alpn_protocol()
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default(),
+            client: 0x01,
+            verify: 1,
+            version: ssl.version_str(),
+            cipher: ssl.current_cipher().map(|c| c.name()).unwrap_or(""),
+            ..Self::default()
+        };
+        if let Some(cert) = ssl.peer_certificate() {
+            t.client |= 0x04;
+            if !ssl.session_reused() {
+                t.client |= 0x02;
+            }
+            t.verify = ssl.verify_result().as_raw() as u32;
+            if let Some(cn) = cert.subject_name().entries_by_nid(Nid::COMMONNAME).next() {
+                t.cn = cn
+                    .data()
+                    .to_string()
+                    .map(String::into_bytes)
+                    .unwrap_or_default();
+            }
+        }
+        if let Some(cert) = ssl.certificate() {
+            t.sig_alg = cert
+                .signature_algorithm()
+                .object()
+                .nid()
+                .short_name()
+                .unwrap_or("");
+            if let Ok(key) = cert.public_key() {
+                let alg = match key.id() {
+                    Id::RSA | Id::RSA_PSS => "RSA",
+                    Id::EC => "EC",
+                    Id::DSA => "DSA",
+                    _ => "",
+                };
+                if !alg.is_empty() {
+                    t.key_alg = format!("{alg}{}", key.bits());
+                }
+            }
+        }
+        t
+    }
+}
+
 /// A session's exchange: the stream variables over the snapshot's lookups.
 fn exchange(active: &Active, local: SocketAddr, peer: SocketAddr, udp: bool) -> Exchange {
     let mut x = Exchange::new(local, peer);
@@ -871,7 +1024,13 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         Err(status) => return Ended::Status(status),
     };
     let mut first = Vec::new();
-    if s.proxy_protocol {
+    if s.proxy_protocol_v2 {
+        let tls = match &client.io {
+            crate::io::Io::Tls(t) => Some(V2Tls::of(t.ssl())),
+            _ => None,
+        };
+        proxy_header_v2(&mut first, x.peer, x.local, tls.as_ref());
+    } else if s.proxy_protocol {
         proxy_header(&mut first, x.peer, x.local);
     }
     first.extend_from_slice(&early);
@@ -1124,6 +1283,69 @@ mod tests {
             assert_eq!(client_hello(&h[..cut]), Hello::Partial, "cut {cut}");
         }
         assert_eq!(client_hello(b"GET / HTTP/1.1\r\n"), Hello::NotTls);
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    // The headers nginx 1.31.10 proxy_protocol v2 wrote for the same sessions.
+    #[test]
+    fn proxy_protocol_v2() {
+        let v4 = |p: u16| SocketAddr::new([127, 0, 0, 1].into(), p);
+        let mut out = b"x".to_vec();
+        proxy_header_v2(&mut out, v4(0xb5e8), v4(18720), None);
+        assert_eq!(
+            out[1..],
+            hex("0d0a0d0a000d0a515549540a211100137f0000017f000001b5e84920030004ff787f60")
+        );
+        out.clear();
+        let lo6 = |p: u16| SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), p);
+        proxy_header_v2(&mut out, lo6(0xad70), lo6(18722), None);
+        assert_eq!(
+            out,
+            hex(concat!(
+                "0d0a0d0a000d0a515549540a2121002b0000000000000000000000000000000100000000",
+                "000000000000000000000001ad704922030004621105f1"
+            ))
+        );
+        out.clear();
+        let mut tls = V2Tls {
+            client: 1,
+            verify: 1,
+            version: "TLSv1.3",
+            cipher: "TLS_AES_256_GCM_SHA384",
+            sig_alg: "ecdsa-with-SHA256",
+            key_alg: "EC256".into(),
+            ..V2Tls::default()
+        };
+        proxy_header_v2(&mut out, v4(0xdb62), v4(18721), Some(&tls));
+        assert_eq!(
+            out,
+            hex(concat!(
+                "0d0a0d0a000d0a515549540a2111005a7f0000017f000001db6249212000440100000001",
+                "210007544c5376312e33230016544c535f4145535f3235365f47434d5f5348413338342400",
+                "1165636473612d776974682d534841323536250005454332353603000471032c9a"
+            ))
+        );
+        out.clear();
+        tls.authority = b"sni.test".to_vec();
+        tls.client = 7;
+        tls.verify = 18;
+        tls.cn = b"client one".to_vec();
+        proxy_header_v2(&mut out, v4(0xdb54), v4(18721), Some(&tls));
+        assert_eq!(
+            out,
+            hex(concat!(
+                "0d0a0d0a000d0a515549540a211100727f0000017f000001db544921020008736e692e74",
+                "6573742000510700000012210007544c5376312e3322000a636c69656e74206f6e652300",
+                "16544c535f4145535f3235365f47434d5f53484133383424001165636473612d77697468",
+                "2d53484132353625000545433235360300041eed6c80"
+            ))
+        );
     }
 
     #[test]
