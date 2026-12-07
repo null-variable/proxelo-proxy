@@ -4590,11 +4590,10 @@ fn xslt_like_nginx() {
     assert_eq!(header(&head, "content-length"), None, "{head}");
     assert!(header(&head, "etag").unwrap().starts_with('"'), "{head}");
     assert!(header(&head, "last-modified").is_some(), "{head}");
-    // A type not listed passes as it is, whole: the response is held back
-    // before its type is known, so ranges are off for the route.
+    // A file of a type not listed passes as it is, ranges and all.
     let (head, body, _) = one("/page/page.xsl", "Range: bytes=0-4\r\n");
-    assert_eq!(status(&head), 200, "{head}");
-    assert_eq!(body, data("page.xsl"));
+    assert_eq!(status(&head), 206, "{head}");
+    assert_eq!(body, b"<?xml");
     assert!(header(&head, "etag").unwrap().starts_with('"'), "{head}");
     assert!(header(&head, "last-modified").is_some());
 

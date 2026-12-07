@@ -2,9 +2,9 @@
 //! stylesheets holds its response back whole: the body filters before it
 //! in nginx (sub_filter, ssi, addition) run as it is made, then a body of
 //! a listed type is parsed with libxml2, transformed by each stylesheet in
-//! turn with libxslt and sent again, compressed after. The response is
-//! held back before its type is known, so ranges are not served under
-//! the filter, as nginx does for the types it transforms.
+//! turn with libxslt and sent again, compressed after. Ranges are not
+//! served for what is held back, as nginx does for the types it
+//! transforms; a static file of another type is not held back at all.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -176,9 +176,16 @@ impl crate::conn::Conn {
     pub(crate) fn xslt_begin(&mut self, outcome: &crate::phases::Outcome) -> Option<Pending> {
         use crate::phases::Outcome;
         // Subrequests are left alone.
-        if self.x.is_sub()
-            || matches!(outcome, Outcome::Access(_) | Outcome::Close)
-            || self.x.filters.as_ref()?.xslt.is_none()
+        let conf = self.x.filters.as_ref()?.xslt.as_ref()?;
+        if self.x.is_sub() || matches!(outcome, Outcome::Access(_) | Outcome::Close) {
+            return None;
+        }
+        // A file's type is known before it is read: one the filter leaves
+        // alone is served as it is, ranges and all.
+        if matches!(outcome, Outcome::File(..))
+            && !conf
+                .types
+                .matches(crate::reply::mime_for(&self.x.http, &self.x.path))
         {
             return None;
         }
