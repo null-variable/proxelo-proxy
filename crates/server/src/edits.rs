@@ -4,7 +4,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use proxelo_snapshot::{CookieName, HeaderRewrite, MatchError, ProxyEdits, RewriteMatch};
+use proxelo_snapshot::{CookieName, HeaderRewrite, MatchError, ProxyEdits, RewriteMatch, Template};
 
 use crate::exchange::Exchange;
 use crate::reply;
@@ -48,8 +48,22 @@ pub(crate) fn push_line(
 /// The local address of an upstream connection (nginx proxy_bind): `None`
 /// when the route has none or its expansion is empty or not an address,
 /// which nginx logs and connects without.
-pub(crate) fn bind(x: &mut Exchange, e: Option<&ProxyEdits>) -> Option<SocketAddr> {
-    let t = e?.bind.as_ref()?;
+pub(crate) fn bind(x: &mut Exchange, e: Option<&ProxyEdits>) -> Option<Local> {
+    let e = e?;
+    local(x, e.bind.as_ref()?, e.bind_transparent)
+}
+
+/// The local address of an upstream connection (nginx proxy_bind).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Local {
+    pub addr: SocketAddr,
+    /// The address may be one the host does not own (transparent).
+    pub transparent: bool,
+}
+
+/// Expands the proxy_bind template `t`; `None` for an empty expansion or
+/// one that is no address, which nginx logs and connects without.
+pub(crate) fn local(x: &mut Exchange, t: &Template, transparent: bool) -> Option<Local> {
     let mut out = std::mem::take(&mut x.tmpl);
     out.clear();
     expand_into(x, t, &mut out, None);
@@ -61,7 +75,7 @@ pub(crate) fn bind(x: &mut Exchange, e: Option<&ProxyEdits>) -> Option<SocketAdd
         );
     }
     x.tmpl = out;
-    addr
+    addr.map(|addr| Local { addr, transparent })
 }
 
 /// An IP address with an optional port, IPv6 in brackets with a port.

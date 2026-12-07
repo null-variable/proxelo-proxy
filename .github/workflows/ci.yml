@@ -21,6 +21,17 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # proxy_bind transparent needs CAP_NET_ADMIN, which the runner's sudo
+      # gives; the step fails unless a transparent bind succeeds there.
+      - name: Transparent bind
+        run: |
+          bins=$(cargo test -q -p proxelo-server --test stream --test serve --no-run --message-format json | jq -r 'select(.executable != null) | .target.name + " " + .executable')
+          stream=$(echo "$bins" | awk '$1=="stream"{print $2}')
+          serve=$(echo "$bins" | awk '$1=="serve"{print $2}')
+          for t in bind_transparent udp_bind; do
+            sudo env PROXELO_REQUIRE_TRANSPARENT=1 "$stream" --exact "$t"
+          done
+          sudo env PROXELO_REQUIRE_TRANSPARENT=1 "$serve" --exact proxy_request_edits
       - run: cargo build --release --workspace
       - run: cargo build --release -p proxelo-proxy --features jemalloc
       - run: cargo build --release -p proxelo-proxy --features mimalloc

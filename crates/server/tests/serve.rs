@@ -1704,6 +1704,10 @@ fn proxy_request_edits() {
         with("/noheaders/", 0, &|p| p.no_request_headers = true),
         with("/bind/", 0, &|p| p.bind = "127.0.0.1".into()),
         with("/badbind/", 0, &|p| p.bind = "$arg_b".into()),
+        with("/tbind/", 0, &|p| {
+            p.bind = "127.0.0.1".into();
+            p.bind_transparent = true;
+        }),
         with("/hidden/", 1, &|_| {}),
         with("/passed/", 1, &|p| {
             p.pass_headers = vec!["x-accel-redirect".into(), "server".into(), "date".into()];
@@ -1777,6 +1781,17 @@ fn proxy_request_edits() {
         let (h, _) = get(addr, &format!("GET {path} HTTP/1.1\r\n{host}\r\n"));
         assert_eq!(status(&h), 200, "{path} {h}");
         recv();
+    }
+    // transparent: connects where IP_TRANSPARENT is allowed (Linux with
+    // CAP_NET_ADMIN), else fails as nginx's bind does.
+    let (h, _) = get(addr, &format!("GET /tbind/x HTTP/1.1\r\n{host}\r\n"));
+    let required = std::env::var_os("PROXELO_REQUIRE_TRANSPARENT").is_some();
+    assert!(!required || transparent_allowed(), "IP_TRANSPARENT refused");
+    if transparent_allowed() {
+        assert_eq!(status(&h), 200, "{h}");
+        recv();
+    } else {
+        assert_eq!(status(&h), 502, "{h}");
     }
 
     let (h, _) = get(addr, &format!("GET /hidden/ HTTP/1.1\r\n{host}\r\n"));
@@ -4640,4 +4655,15 @@ fn xslt_like_nginx() {
         header(&head, "content-length"),
         Some(data("page.html").len().to_string())
     );
+}
+
+/// Whether this process may set IP_TRANSPARENT.
+fn transparent_allowed() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        s.set_ip_transparent_v4(true).is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }

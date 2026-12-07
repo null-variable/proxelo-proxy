@@ -28,6 +28,8 @@ pub struct ProxyEdits {
     pub no_request_body: bool,
     /// The local address of upstream connections.
     pub bind: Option<Template>,
+    /// The local address may be one the host does not own (transparent).
+    pub bind_transparent: bool,
     /// proxy_store and the like.
     pub store: Option<Store>,
 }
@@ -210,6 +212,7 @@ pub(crate) fn build(
         no_request_headers: p.no_request_headers,
         no_request_body: p.no_request_body,
         bind: optional(&p.bind, "bind")?,
+        bind_transparent: p.bind_transparent && !p.bind.is_empty(),
         store: p
             .store
             .as_ref()

@@ -97,7 +97,7 @@ async fn sender(
     ups: &State,
     i: usize,
     p: &Proxy,
-    local: Option<std::net::SocketAddr>,
+    local: Option<crate::edits::Local>,
 ) -> Result<SendRequest<Bytes>, u16> {
     let pool = &ups.pools()[i];
     let mut slot = pool.h2.lock().await;

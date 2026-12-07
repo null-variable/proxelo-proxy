@@ -1550,6 +1550,8 @@ pub struct Stream {
     pub upstream_socket: Buffers,
     /// Local address of upstream connections (proxy_bind).
     pub bind: Option<Template>,
+    /// The local address may be one the host does not own (transparent).
+    pub bind_transparent: bool,
     /// Bytes per second from the client and from the upstream
     /// (proxy_upload_rate, proxy_download_rate); `None`: unlimited.
     pub upload_rate: Option<Template>,
@@ -1742,6 +1744,7 @@ fn stream(
         next_timeout: opt_ms(s.next_upstream_timeout_ms),
         socket_keepalive: s.socket_keepalive,
         bind: optional(&s.bind, "bind")?,
+        bind_transparent: s.bind_transparent && !s.bind.is_empty(),
         upload_rate: optional(&s.upload_rate, "upload_rate")?,
         download_rate: optional(&s.download_rate, "download_rate")?,
         requests: s.requests,

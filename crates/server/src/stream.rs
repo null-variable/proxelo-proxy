@@ -443,7 +443,10 @@ async fn connect<'a>(
     ups: &'a State,
 ) -> Result<(UpStream, Picked<'a>), u16> {
     crate::proxy::balancing_key(x, &active.rt.upstreams[upstream as usize]);
-    let local = bind(x, s.bind.as_ref());
+    let local = s
+        .bind
+        .as_ref()
+        .and_then(|t| crate::edits::local(x, t, s.bind_transparent));
     let mut choice = Choice::default();
     let mut tries = 0;
     let first = Instant::now();
@@ -659,21 +662,34 @@ fn rate(x: &mut Exchange, t: Option<&Template>) -> u64 {
     v.unwrap_or(0)
 }
 
-/// The local address proxy_bind asks for, as for HTTP.
-fn bind(x: &mut Exchange, t: Option<&Template>) -> Option<SocketAddr> {
-    let t = t?;
-    let mut out = std::mem::take(&mut x.tmpl);
-    out.clear();
-    crate::vars::expand_into(x, t, &mut out, None);
-    let addr = crate::edits::local_addr(&out);
-    if addr.is_none() && !out.is_empty() {
-        eprintln!(
-            "invalid local address \"{}\"",
-            String::from_utf8_lossy(&out)
-        );
-    }
-    x.tmpl = out;
-    addr
+/// A UDP socket for `target`, bound to `local` (nginx proxy_bind, with
+/// SO_REUSEADDR for a fixed port as nginx sets on Linux) or to any address.
+fn udp_socket(
+    target: SocketAddr,
+    local: Option<crate::edits::Local>,
+) -> std::io::Result<UdpSocket> {
+    let domain = if target.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    sock.set_nonblocking(true)?;
+    let addr = match local {
+        Some(l) => {
+            if l.transparent {
+                crate::upstream::set_transparent(&sock, target.is_ipv4())?;
+            }
+            if l.addr.port() != 0 {
+                sock.set_reuse_address(true)?;
+            }
+            l.addr
+        }
+        None if target.is_ipv4() => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        None => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    sock.bind(&addr.into())?;
+    UdpSocket::from_std(sock.into())
 }
 
 /// The stream's set steps, in order.
@@ -1129,14 +1145,11 @@ async fn udp_session(
     };
     let target = ups.pools()[picked.index].addr;
     x.sent.upstream_addr = Some(target);
-    let local = bind(x, s.bind.as_ref()).unwrap_or_else(|| {
-        if target.is_ipv4() {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        }
-    });
-    let up = match UdpSocket::bind(local).await {
+    let local = s
+        .bind
+        .as_ref()
+        .and_then(|t| crate::edits::local(x, t, s.bind_transparent));
+    let up = match udp_socket(target, local) {
         Ok(u) if u.connect(target).await.is_ok() => u,
         _ => {
             ups.failed(picked.index);

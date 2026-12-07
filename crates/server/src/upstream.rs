@@ -1161,7 +1161,7 @@ impl State {
         &self,
         i: usize,
         limit: Duration,
-        local: Option<SocketAddr>,
+        local: Option<crate::edits::Local>,
         keepalive: bool,
         buffers: proxelo_snapshot::Buffers,
     ) -> Result<UpStream, ConnectError> {
@@ -1173,7 +1173,7 @@ impl State {
         &self,
         i: usize,
         limit: Duration,
-        local: Option<SocketAddr>,
+        local: Option<crate::edits::Local>,
         keepalive: bool,
         buffers: proxelo_snapshot::Buffers,
     ) -> Result<UpStream, ConnectError> {
@@ -1184,7 +1184,7 @@ impl State {
         &self,
         i: usize,
         limit: Duration,
-        local: Option<SocketAddr>,
+        local: Option<crate::edits::Local>,
         keepalive: bool,
         buffers: proxelo_snapshot::Buffers,
         h2: bool,
@@ -1243,7 +1243,7 @@ impl State {
 /// nginx does.
 pub(crate) async fn tcp_connect(
     addr: SocketAddr,
-    local: Option<SocketAddr>,
+    local: Option<crate::edits::Local>,
     keepalive: bool,
     buffers: proxelo_snapshot::Buffers,
 ) -> std::io::Result<TcpStream> {
@@ -1260,13 +1260,37 @@ pub(crate) async fn tcp_connect(
     }
     crate::set_buffers(&s, buffers);
     if let Some(local) = local {
+        if local.transparent {
+            set_transparent(&s, addr.is_ipv4())?;
+        }
         // A fixed port is shared by connections to different targets.
-        if local.port() != 0 {
+        if local.addr.port() != 0 {
             s.set_reuseaddr(true)?;
         }
-        s.bind(local)?;
+        s.bind(local.addr)?;
     }
     s.connect(addr).await
+}
+
+/// nginx proxy_bind transparent: IP_TRANSPARENT (IPV6_TRANSPARENT), so
+/// the socket may bind an address the host does not own. It needs
+/// CAP_NET_ADMIN; without it, or off Linux, the connection fails as
+/// nginx's does.
+pub(crate) fn set_transparent(s: &impl std::os::fd::AsFd, v4: bool) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let s = socket2::SockRef::from(s);
+        if v4 {
+            s.set_ip_transparent_v4(true)
+        } else {
+            s.set_ip_transparent_v6(true)
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (s, v4);
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
 }
 
 /// Whether nginx's next_upstream_timeout forbids another target after

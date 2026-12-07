@@ -453,3 +453,99 @@ fn udp_requests() {
     assert_eq!(ports[2], ports[3], "{ports:?}");
     assert_ne!(ports[1], ports[2], "{ports:?}");
 }
+
+/// proxy_bind ... transparent: the socket may take an address the host
+/// does not own. It needs CAP_NET_ADMIN on Linux; without it, or
+/// elsewhere, the connection fails as nginx's does, and the session ends
+/// with nothing.
+#[test]
+fn bind_transparent() {
+    let up = backend(|peer, _| peer.ip().to_string().into_bytes());
+    let addr = free_addr();
+    let mut snap = ir::Snapshot {
+        revision: 1,
+        upstreams: vec![upstream(up)],
+        ..Default::default()
+    };
+    snap.streams = vec![ir::Stream {
+        bind: "127.0.0.1".into(),
+        bind_transparent: true,
+        half_close: true,
+        ..stream(addr)
+    }];
+    start(&snap);
+    let mut c = client(addr);
+    c.shutdown(Shutdown::Write).unwrap();
+    let got = read_all(&mut c);
+    // CI runs this as root to see the bind succeed.
+    let required = std::env::var_os("PROXELO_REQUIRE_TRANSPARENT").is_some();
+    assert!(!required || transparent_allowed(), "IP_TRANSPARENT refused");
+    if transparent_allowed() {
+        assert_eq!(got, "127.0.0.1");
+    } else {
+        assert_eq!(got, "");
+    }
+}
+
+/// Whether this process may set IP_TRANSPARENT.
+fn transparent_allowed() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        s.set_ip_transparent_v4(true).is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// proxy_bind for UDP: a fixed address, and transparent as for TCP.
+#[test]
+fn udp_bind() {
+    let up = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let up_addr = up.local_addr().unwrap();
+    thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        loop {
+            let Ok((_, from)) = up.recv_from(&mut buf) else {
+                continue;
+            };
+            let _ = up.send_to(from.ip().to_string().as_bytes(), from);
+        }
+    });
+    let plain = free_udp();
+    let transparent = free_udp();
+    let mut snap = ir::Snapshot {
+        revision: 1,
+        upstreams: vec![upstream(up_addr)],
+        ..Default::default()
+    };
+    snap.streams = vec![
+        ir::Stream {
+            udp: true,
+            bind: "127.0.0.1".into(),
+            ..stream(plain)
+        },
+        ir::Stream {
+            udp: true,
+            bind: "127.0.0.1".into(),
+            bind_transparent: true,
+            ..stream(transparent)
+        },
+    ];
+    start(&snap);
+    let ask = |at: SocketAddr| {
+        let c = UdpSocket::bind("127.0.0.1:0").unwrap();
+        c.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        c.send_to(b"q", at).unwrap();
+        let mut buf = [0u8; 64];
+        c.recv(&mut buf)
+            .ok()
+            .map(|n| String::from_utf8_lossy(&buf[..n]).into_owned())
+    };
+    assert_eq!(ask(plain).as_deref(), Some("127.0.0.1"));
+    let required = std::env::var_os("PROXELO_REQUIRE_TRANSPARENT").is_some();
+    assert!(!required || transparent_allowed(), "IP_TRANSPARENT refused");
+    let want = transparent_allowed().then_some("127.0.0.1");
+    assert_eq!(ask(transparent).as_deref(), want);
+}
