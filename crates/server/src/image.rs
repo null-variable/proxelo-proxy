@@ -384,7 +384,7 @@ impl crate::conn::Conn {
         // The error page for a body the filter refused is not filtered
         // (nginx filter_finalize).
         if self.x.is_sub()
-            || self.x.image_failed
+            || self.x.filter_failed
             || matches!(outcome, Outcome::Access(_) | Outcome::Close)
         {
             return None;
@@ -421,8 +421,8 @@ impl crate::conn::Conn {
     /// `close` when nginx refused the body, after which the connection
     /// ends.
     fn refuse(&mut self, close: bool) -> u16 {
-        self.x.image_failed = true;
-        self.x.image_close = close;
+        self.x.filter_failed = true;
+        self.x.filter_close = close;
         415
     }
 
@@ -469,7 +469,7 @@ fn final_head(raw: &[u8]) -> Option<(usize, proxelo_http1::Response)> {
 
 /// The status, header lines and body of a captured answer, past interim
 /// ones. `None` when it is incomplete.
-fn split(raw: &[u8]) -> Option<(u16, &[u8], Vec<u8>)> {
+pub(crate) fn split(raw: &[u8]) -> Option<(u16, &[u8], Vec<u8>)> {
     use proxelo_http1::{Body, ChunkedDecoder};
     let (at, resp) = final_head(raw)?;
     let head = &raw[at..at + resp.head_len];

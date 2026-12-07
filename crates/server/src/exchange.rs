@@ -181,10 +181,10 @@ pub(crate) struct Exchange {
     pub no_ranges: bool,
     /// image_filter refused the response: the error page that follows is
     /// not filtered.
-    pub image_failed: bool,
+    pub filter_failed: bool,
     /// The refusal came after the head (nginx's body filter): the
     /// connection then ends.
-    pub image_close: bool,
+    pub filter_close: bool,
     /// The Alt-Svc line every response of this connection carries; empty
     /// unless the listener serves HTTP/3.
     pub alt_svc: Vec<u8>,
@@ -337,8 +337,8 @@ impl Exchange {
             as_get_upstream: false,
             drop_upstream_body: false,
             no_ranges: false,
-            image_failed: false,
-            image_close: false,
+            filter_failed: false,
+            filter_close: false,
             alt_svc: Vec::new(),
             waf_rules: Vec::new(),
             filters: None,
@@ -453,8 +453,8 @@ impl Exchange {
         self.as_get = false;
         self.drop_upstream_body = false;
         self.no_ranges = false;
-        self.image_failed = false;
-        self.image_close = false;
+        self.filter_failed = false;
+        self.filter_close = false;
         self.paged = false;
         if !self.is_sub() {
             self.ssi = None;

@@ -61,6 +61,7 @@ mod upstream;
 mod vars;
 mod wasm;
 mod worker;
+mod xslt;
 
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
@@ -111,6 +112,8 @@ pub struct Active {
     quic: Box<[Option<quinn::ServerConfig>]>,
     /// proxy-wasm plugins of route filters, by site and route.
     wasm: wasm::Table,
+    /// XSLT stylesheets and entity DTDs of route filters, by path.
+    xslt: xslt::Table,
 }
 
 pub struct Server {
@@ -413,6 +416,7 @@ fn build(
         .map(|(i, l)| l.http3.then(|| h3::config(&rt, i)).transpose())
         .collect::<Result<_, _>>()?;
     let wasm = wasm::build(&rt, old.map(|o| &o.wasm))?;
+    let xslt = xslt::build(&rt)?;
     let upstreams = rt
         .upstreams
         .iter()
@@ -434,6 +438,7 @@ fn build(
         mail_tls,
         quic,
         wasm,
+        xslt,
         rt,
     })
 }

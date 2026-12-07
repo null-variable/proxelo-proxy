@@ -10,7 +10,7 @@ repository = "https://github.com/null-variable/proxelo-proxy"
 publish = false
 
 [workspace.dependencies]
-proxelo-api = { git = "https://github.com/null-variable/proxelo-api", tag = "v0.71.0" }
+proxelo-api = { git = "https://github.com/null-variable/proxelo-api", tag = "v0.72.1" }
 prost = "0.14"
 arc-swap = "1.9"
 cel = { version = "0.16", default-features = false }
@@ -47,6 +47,7 @@ tonic = { version = "0.14", default-features = false, features = ["channel", "co
 tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "signal", "macros"] }
 proxelo-gd = { path = "crates/gd" }
+proxelo-xslt = { path = "crates/xslt" }
 proxelo-http1 = { path = "crates/http1" }
 proxelo-ossl = { path = "crates/ossl" }
 proxelo-server = { path = "crates/server" }

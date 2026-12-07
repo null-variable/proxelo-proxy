@@ -1,0 +1,3 @@
+<?xml version="1.0"?>
+<!DOCTYPE doc [<!ENTITY ext SYSTEM "file:///etc/hostname"><!ENTITY pub PUBLIC "-//X//Y" "file:///etc/hostname">]>
+<doc><title>x&ext;y</title></doc>

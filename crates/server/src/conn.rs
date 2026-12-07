@@ -774,10 +774,14 @@ impl Conn {
         // check it again.
         let mut body_checked = false;
         let mut image = None;
+        let mut xslt = None;
         loop {
             // A handler that went on to an error page left its capture.
             if let Some(p) = image.take() {
                 self.image_abort(p);
+            }
+            if let Some(p) = xslt.take() {
+                self.xslt_abort(p);
             }
             let outcome = phases.run(&mut self.x);
             done.route = phases.route;
@@ -819,6 +823,10 @@ impl Conn {
             // image_filter holds the whole response back to rework it, as
             // the route found last (after error_page) says.
             image = self.image_begin(&outcome);
+            // So does the XSLT filter, but for a body image_filter keeps.
+            if image.is_none() {
+                xslt = self.xslt_begin(&outcome);
+            }
             let keep = match outcome {
                 Outcome::Proxy(p) => {
                     // An error page made this a GET; its body is not sent on.
@@ -932,10 +940,19 @@ impl Conn {
                     continue;
                 }
             };
+            if let Some(p) = xslt.take() {
+                match self.xslt_end(&active.xslt, p, keep).await {
+                    Ok(keep) => return keep,
+                    Err(status) => {
+                        phases.fail(status);
+                        continue;
+                    }
+                }
+            }
             let Some(p) = image.take() else {
-                // nginx ends the connection after a body image_filter
-                // could not take, whatever the response it got instead.
-                return keep && !self.x.image_close;
+                // nginx ends the connection after a body a filter could not
+                // take, whatever the response it got instead.
+                return keep && !self.x.filter_close;
             };
             match self.image_end(p, keep).await {
                 Ok(keep) => return keep,

@@ -4404,3 +4404,241 @@ fn bad_discarded_body_like_nginx() {
     assert!(out.ends_with("\r\n\r\ntext"), "{out}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn xslt_like_nginx() {
+    use path_match::Kind::Prefix;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../xslt/tests/data");
+    let sheet = |name: &str, params: &[&str]| ir::XsltSheet {
+        path: dir.join(name).display().to_string(),
+        params: params.iter().map(|p| p.to_string()).collect(),
+    };
+    let tmp = std::env::temp_dir().join(format!("proxelo-xslt-{}", std::process::id()));
+    let xs = |prefix: &str, x: ir::Xslt| {
+        let root = if matches!(prefix, "/ext/" | "/noext/") {
+            &tmp
+        } else {
+            &dir
+        };
+        let mut r = route(
+            Prefix,
+            prefix,
+            action::Kind::Static(StaticAction {
+                root: format!("{}/", root.display()),
+                alias: prefix.len() as u32,
+                ..Default::default()
+            }),
+        );
+        r.filters = Some(ir::Filters {
+            xslt: Some(x),
+            ..Default::default()
+        });
+        r
+    };
+    let ents = dir.join("ents.dtd").display().to_string();
+    let snap = snapshot(
+        vec![
+            // xslt_string_param q "it's \"$arg_q\"" replaces the inherited
+            // xslt_param, as nginx merges the list.
+            xs(
+                "/page/",
+                ir::Xslt {
+                    sheets: vec![sheet("page.xsl", &["s='a%20b':who='param'"])],
+                    params: vec![ir::XsltParam {
+                        name: "q".into(),
+                        value: "it's \"$arg_q\"".into(),
+                        string: true,
+                    }],
+                    entities: ents.clone(),
+                    ..Default::default()
+                },
+            ),
+            xs(
+                "/chain/",
+                ir::Xslt {
+                    sheets: vec![sheet("page.xsl", &[]), sheet("wrap.xsl", &["tag=$arg_t"])],
+                    params: vec![ir::XsltParam {
+                        name: "who".into(),
+                        value: "'world'".into(),
+                        string: false,
+                    }],
+                    entities: ents.clone(),
+                    ..Default::default()
+                },
+            ),
+            xs(
+                "/text/",
+                ir::Xslt {
+                    sheets: vec![sheet("text.xsl", &[])],
+                    types: vec!["text/plain".into(), "text/xml".into()],
+                    entities: ents.clone(),
+                    last_modified: true,
+                    ..Default::default()
+                },
+            ),
+            {
+                let mut r = xs(
+                    "/ep/",
+                    ir::Xslt {
+                        sheets: vec![sheet("text.xsl", &[])],
+                        entities: ents.clone(),
+                        ..Default::default()
+                    },
+                );
+                r.error_pages = vec![ir::ErrorPage {
+                    codes: vec![500],
+                    target: Some(ir::error_page::Target::Uri("/ep/doc.xml".into())),
+                    status: None,
+                }];
+                r
+            },
+            xs(
+                "/ext/",
+                ir::Xslt {
+                    sheets: vec![sheet("text.xsl", &[])],
+                    external_entities: true,
+                    ..Default::default()
+                },
+            ),
+            xs(
+                "/noext/",
+                ir::Xslt {
+                    sheets: vec![sheet("text.xsl", &[])],
+                    ..Default::default()
+                },
+            ),
+            xs(
+                "/unq/",
+                ir::Xslt {
+                    sheets: vec![sheet("page.xsl", &["s=a%20b"])],
+                    ..Default::default()
+                },
+            ),
+        ],
+        vec![],
+    );
+    let (_, addr) = start(&snap);
+    let get = |req: &str| -> (String, Vec<u8>, Vec<u8>) {
+        let mut s = client(addr);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut all = Vec::new();
+        s.read_to_end(&mut all).unwrap();
+        let end = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&all[..end]).into_owned();
+        let body = all[end..].to_vec();
+        (head, body, all)
+    };
+    let header = |head: &str, name: &str| -> Option<String> {
+        head.lines().find_map(|l| {
+            let (n, v) = l.split_once(':')?;
+            n.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        })
+    };
+    let one = |p: &str, extra: &str| {
+        get(&format!(
+            "GET {p} HTTP/1.1\r\nHost: example.com\r\n{extra}Connection: close\r\n\r\n"
+        ))
+    };
+    let data = |n: &str| std::fs::read(dir.join(n)).unwrap();
+
+    // Parameters: global string, stylesheet XPath and URL-unescaped; a
+    // Range is not answered under the filter.
+    let (head, body, _) = one("/page/doc.xml?q=x", "Range: bytes=0-3\r\n");
+    assert_eq!(status(&head), 200, "{head}");
+    assert_eq!(body, data("page.html"));
+    assert_eq!(
+        header(&head, "content-type").as_deref(),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        header(&head, "content-length"),
+        Some(body.len().to_string())
+    );
+    assert_eq!(header(&head, "last-modified"), None);
+    assert_eq!(header(&head, "etag"), None);
+    assert_eq!(header(&head, "accept-ranges"), None);
+
+    // Two stylesheets: the last one's media type and encoding.
+    let (head, body, _) = one("/chain/doc.xml?t=w", "");
+    assert_eq!(status(&head), 200);
+    assert_eq!(body, data("chain.xml"));
+    assert_eq!(
+        header(&head, "content-type").as_deref(),
+        Some("application/x-wrapped; charset=ISO-8859-1")
+    );
+
+    // xslt_last_modified: Last-Modified kept, ETag weakened; the type
+    // stays without a charset.
+    let (head, body, _) = one("/text/doc.xml", "");
+    assert_eq!(status(&head), 200);
+    assert_eq!(String::from_utf8(body).unwrap(), "T:Hello & 안녕");
+    assert_eq!(header(&head, "content-type").as_deref(), Some("text/xml"));
+    assert!(header(&head, "last-modified").is_some());
+    assert!(header(&head, "etag").unwrap().starts_with("W/\""), "{head}");
+
+    // A 304 passes as it is, its validators kept.
+    // (if_modified_since exact: the date of the file itself, which
+    // xslt_last_modified keeps.)
+    let (h, _, _) = one("/text/doc.xml", "");
+    let modified = header(&h, "last-modified").unwrap();
+    let (head, body, _) = one(
+        "/page/doc.xml",
+        &format!("If-Modified-Since: {modified}\r\n"),
+    );
+    assert_eq!(status(&head), 304, "{head}");
+    assert!(body.is_empty());
+    assert_eq!(header(&head, "content-length"), None, "{head}");
+    assert!(header(&head, "etag").unwrap().starts_with('"'), "{head}");
+    assert!(header(&head, "last-modified").is_some(), "{head}");
+    // A type not listed passes as it is, whole: the response is held back
+    // before its type is known, so ranges are off for the route.
+    let (head, body, _) = one("/page/page.xsl", "Range: bytes=0-4\r\n");
+    assert_eq!(status(&head), 200, "{head}");
+    assert_eq!(body, data("page.xsl"));
+    assert!(header(&head, "etag").unwrap().starts_with('"'), "{head}");
+    assert!(header(&head, "last-modified").is_some());
+
+    // Not well-formed, and a failed transform: 500, then the connection
+    // ends whatever follows.
+    for p in ["/text/bad.xml", "/unq/doc.xml"] {
+        let (head, _, all) = get(&format!(
+            "GET {p} HTTP/1.1\r\nHost: example.com\r\n\r\nGET /text/doc.xml HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        ));
+        assert_eq!(status(&head), 500, "{p}");
+        assert_eq!(header(&head, "connection").as_deref(), Some("close"), "{p}");
+        assert_eq!(all.windows(9).filter(|w| w == b"HTTP/1.1 ").count(), 1);
+    }
+
+    // The error page after a failed transform is transformed too.
+    let (head, body, _) = one("/ep/bad.xml", "");
+    assert_eq!(status(&head), 500, "{head}");
+    assert_eq!(String::from_utf8(body).unwrap(), "T:Hello & 안녕");
+    assert_eq!(header(&head, "connection").as_deref(), Some("close"));
+
+    // xml_external_entities: a SYSTEM entity reads its file, else nothing.
+    std::fs::create_dir_all(&tmp).unwrap();
+    let ext = tmp.join("ext-abs.xml");
+    std::fs::write(
+        &ext,
+        format!(
+            "<?xml version=\"1.0\"?>\n<!DOCTYPE doc [<!ENTITY e SYSTEM \"{}\">]>\n<doc><title>x&e;y</title></doc>\n",
+            dir.join("e.txt").display()
+        ),
+    )
+    .unwrap();
+    for (p, want) in [("/ext/", "T:xEXTy"), ("/noext/", "T:xy")] {
+        let (head, body, _) = one(&format!("{p}ext-abs.xml"), "");
+        assert_eq!(status(&head), 200, "{p} {head}");
+        assert_eq!(String::from_utf8(body).unwrap(), want, "{p}");
+    }
+    std::fs::remove_dir_all(&tmp).unwrap();
+    // HEAD: the head of the transformed GET.
+    let (head, body, _) =
+        get("HEAD /page/doc.xml?q=x HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
+    assert_eq!(status(&head), 200);
+    assert!(body.is_empty());
+    assert_eq!(
+        header(&head, "content-length"),
+        Some(data("page.html").len().to_string())
+    );
+}

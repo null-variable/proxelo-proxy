@@ -1997,8 +1997,8 @@ dependencies = [
 
 [[package]]
 name = "proxelo-api"
-version = "0.71.0"
-source = "git+https://github.com/null-variable/proxelo-api?tag=v0.71.0#6e0facc62d235648c0c21f47aa14932b0cc7120c"
+version = "0.72.1"
+source = "git+https://github.com/null-variable/proxelo-api?tag=v0.72.1#3e5dd3e7e26e56347b400785418f23d1a01810cb"
 dependencies = [
  "prost",
  "protox",
@@ -2069,6 +2069,7 @@ dependencies = [
  "proxelo-ossl",
  "proxelo-snapshot",
  "proxelo-sockopt",
+ "proxelo-xslt",
  "quinn",
  "ring",
  "rustix",
@@ -2119,6 +2120,14 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower",
+]
+
+[[package]]
+name = "proxelo-xslt"
+version = "0.0.1"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]
 
 [[package]]

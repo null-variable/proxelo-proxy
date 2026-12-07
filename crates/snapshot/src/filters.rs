@@ -53,6 +53,36 @@ pub struct Filters {
     pub charset: Option<Charset>,
     pub userid: Option<Userid>,
     pub image: Option<ImageFilter>,
+    pub xslt: Option<Xslt>,
+}
+
+/// nginx xslt_stylesheet and its companions. The files are loaded by the
+/// server when the snapshot is applied.
+#[derive(Debug)]
+pub struct Xslt {
+    pub sheets: Box<[XsltSheet]>,
+    /// xslt_param and xslt_string_param, for every stylesheet.
+    pub params: Box<[XsltParam]>,
+    /// text/xml and the listed ones.
+    pub types: Types,
+    pub entities: Option<Box<str>>,
+    pub external_entities: bool,
+    pub last_modified: bool,
+}
+
+#[derive(Debug)]
+pub struct XsltSheet {
+    pub path: Box<str>,
+    /// name=value:name=value lists, values URL-escaped.
+    pub params: Box<[Template]>,
+}
+
+#[derive(Debug)]
+pub struct XsltParam {
+    pub name: Box<str>,
+    pub value: Template,
+    /// A string (xslt_string_param), not an XPath expression.
+    pub string: bool,
 }
 
 /// nginx image_filter.
@@ -430,6 +460,10 @@ pub(crate) fn build(f: &ir::Filters, names: &[Box<str>]) -> Result<Filters, Inva
         None => None,
         Some(i) => Some(image(i, names)?),
     };
+    let xslt = match &f.xslt {
+        None => None,
+        Some(x) => Some(xslt(x, names)?),
+    };
     Ok(Filters {
         sub,
         ssi,
@@ -437,6 +471,52 @@ pub(crate) fn build(f: &ir::Filters, names: &[Box<str>]) -> Result<Filters, Inva
         charset,
         userid,
         image,
+        xslt,
+    })
+}
+
+fn xslt(x: &ir::Xslt, names: &[Box<str>]) -> Result<Xslt, Invalid> {
+    let tmpl = |s: &str, at: String| Template::parse_in(s, names).map_err(|e| (at, e));
+    if x.sheets.is_empty() {
+        return Err(("xslt.sheets".into(), "must not be empty".into()));
+    }
+    let mut sheets = Vec::with_capacity(x.sheets.len());
+    for (i, sh) in x.sheets.iter().enumerate() {
+        if sh.path.is_empty() {
+            return Err((format!("xslt.sheets[{i}].path"), "must not be empty".into()));
+        }
+        let params = sh
+            .params
+            .iter()
+            .enumerate()
+            .map(|(j, p)| tmpl(p, format!("xslt.sheets[{i}].params[{j}]")))
+            .collect::<Result<_, _>>()?;
+        sheets.push(XsltSheet {
+            path: sh.path.as_str().into(),
+            params,
+        });
+    }
+    let mut params = Vec::with_capacity(x.params.len());
+    for (i, p) in x.params.iter().enumerate() {
+        if p.name.is_empty() {
+            return Err((format!("xslt.params[{i}].name"), "must not be empty".into()));
+        }
+        params.push(XsltParam {
+            name: p.name.as_str().into(),
+            value: tmpl(&p.value, format!("xslt.params[{i}].value"))?,
+            string: p.string,
+        });
+    }
+    // text/xml is always among them, as nginx's default type.
+    let mut types = x.types.clone();
+    types.push("text/xml".to_owned());
+    Ok(Xslt {
+        sheets: sheets.into(),
+        params: params.into(),
+        types: Types::new(&types, false),
+        entities: (!x.entities.is_empty()).then(|| x.entities.as_str().into()),
+        external_entities: x.external_entities,
+        last_modified: x.last_modified,
     })
 }
 

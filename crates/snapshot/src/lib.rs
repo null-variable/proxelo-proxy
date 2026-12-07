@@ -33,7 +33,7 @@ pub use cond::{Cond, Expr, Facts};
 pub use edits::{CookieFlags, CookieName, HeaderRewrite, ProxyEdits, RewriteMatch, Store};
 pub use filters::{
     Addition, Charset, Filters, ImageFilter, ImageMode, Mirror, Recode, Ssi, SubFilter, Types,
-    Userid, UseridMode,
+    Userid, UseridMode, Xslt, XsltParam, XsltSheet,
 };
 pub use http::{
     BodyInFile, Expires, ExpiresTime, Http, IfModifiedSince, KeepaliveDisable, LingeringClose,
