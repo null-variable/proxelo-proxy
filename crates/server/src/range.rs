@@ -25,13 +25,13 @@ pub(crate) enum Answer {
     Partial,
 }
 
-/// The answer and, for a partial one, the spans in request order. A fixed
-/// array, so parsing a Range header does not allocate.
+/// The answer and, for a partial one, the spans in request order. Only a
+/// request with a Range header allocates; the answer is held in every
+/// response's future, so it stays small.
 #[derive(Debug)]
 pub(crate) struct Ranges {
     pub answer: Answer,
-    n: usize,
-    spans: [Span; MAX_RANGES],
+    spans: Vec<Span>,
 }
 
 impl Ranges {
@@ -40,13 +40,12 @@ impl Ranges {
     const fn of(answer: Answer) -> Self {
         Ranges {
             answer,
-            n: 0,
-            spans: [Span { start: 0, end: 0 }; MAX_RANGES],
+            spans: Vec::new(),
         }
     }
 
     pub fn parts(&self) -> &[Span] {
-        &self.spans[..self.n]
+        &self.spans
     }
 }
 
@@ -102,11 +101,10 @@ pub(crate) fn parse(value: &[u8], len: u64, max_ranges: Option<u32>) -> Ranges {
             return Ranges::of(Answer::Unsatisfiable);
         }
         if start < end {
-            if r.n == limit {
+            if r.spans.len() == limit {
                 return Ranges::WHOLE;
             }
-            r.spans[r.n] = Span { start, end };
-            r.n += 1;
+            r.spans.push(Span { start, end });
             size = size.saturating_add(end - start);
         } else if start == 0 {
             // "0-" or "-0" of an empty file, or an empty suffix.
@@ -117,7 +115,7 @@ pub(crate) fn parse(value: &[u8], len: u64, max_ranges: Option<u32>) -> Ranges {
         }
         p = &p[1..];
     }
-    match r.n {
+    match r.spans.len() {
         0 => Ranges::of(Answer::Unsatisfiable),
         1 => r,
         // nginx serves overlapping or oversized lists whole rather than
