@@ -275,6 +275,10 @@ async fn stream(
     let chunked = head(&req, &mut first);
     let io = H2Io::new(first, req.into_body(), chunked, respond, is_head);
     let mut c = Conn::new(Stream::h2(io), from.listener, from.local, from.peer);
+    // A stream is a whole connection's worth of buffers for one request:
+    // those of the worker's last stream are taken over instead of grown
+    // anew, and given back when this one ends.
+    SPARE.with_borrow_mut(|s| s.lend(&mut c));
     c.x.tls = Some(from.info);
     c.x.proxy = from.proxy;
     c.x.h2 = true;
@@ -282,6 +286,76 @@ async fn stream(
     // body at once, rather than regrowing per stream.
     c.out.reserve(2048);
     c.serve(move || -> Arc<Active> { server.active() }).await;
+    SPARE.with_borrow_mut(|s| s.keep(&mut c));
+}
+
+thread_local! {
+    static SPARE: std::cell::RefCell<Spare> = const { std::cell::RefCell::new(Spare::EMPTY) };
+}
+
+/// Buffers of finished streams, kept for the next stream on the worker.
+/// Few are kept: a stream takes one set while it runs.
+struct Spare {
+    sets: Vec<Buffers>,
+}
+
+/// The buffers of a stream's [`Conn`] that every request fills.
+struct Buffers {
+    read: Vec<u8>,
+    out: Vec<u8>,
+    head: Vec<u8>,
+    path: Vec<u8>,
+    scratch: Vec<u8>,
+    doc_root: Vec<u8>,
+    server_name: Vec<u8>,
+}
+
+/// Larger buffers are dropped rather than kept for the next stream.
+const SPARE_MAX: usize = 64 * 1024;
+const SPARE_SETS: usize = 8;
+
+impl Spare {
+    const EMPTY: Self = Self { sets: Vec::new() };
+
+    fn lend(&mut self, c: &mut Conn) {
+        let Some(b) = self.sets.pop() else {
+            return;
+        };
+        c.buf.data = b.read;
+        c.out = b.out;
+        c.x.head = b.head;
+        c.x.path = b.path;
+        c.x.scratch = b.scratch;
+        c.x.doc_root = b.doc_root;
+        c.x.server_name = b.server_name;
+    }
+
+    fn keep(&mut self, c: &mut Conn) {
+        if self.sets.len() == SPARE_SETS {
+            return;
+        }
+        let take = |v: &mut Vec<u8>, zero: bool| {
+            let mut v = std::mem::take(v);
+            if v.capacity() > SPARE_MAX {
+                return Vec::new();
+            }
+            v.clear();
+            // The read buffer is used by length, filled from the stream.
+            if zero {
+                v.resize(v.capacity(), 0);
+            }
+            v
+        };
+        self.sets.push(Buffers {
+            read: take(&mut c.buf.data, true),
+            out: take(&mut c.out, false),
+            head: take(&mut c.x.head, false),
+            path: take(&mut c.x.path, false),
+            scratch: take(&mut c.x.scratch, false),
+            doc_root: take(&mut c.x.doc_root, false),
+            server_name: take(&mut c.x.server_name, false),
+        });
+    }
 }
 
 /// One HTTP/2 stream as the byte stream of an HTTP/1.1 exchange: reads
