@@ -64,12 +64,23 @@ fn cache(name: &str, size: u32) -> Arc<Mutex<Cache>> {
 }
 
 /// Makes `b` keep its sessions in the shared cache `name` of `size`
-/// sessions, for `timeout`.
-pub(crate) fn share(b: &mut SslContextBuilder, name: &str, size: u32, timeout: Duration) {
+/// sessions, for `timeout`. `tickets`: the context issues session tickets.
+pub(crate) fn share(
+    b: &mut SslContextBuilder,
+    name: &str,
+    size: u32,
+    timeout: Duration,
+    tickets: bool,
+) {
     let c = cache(name, size);
     b.set_session_cache_mode(SslSessionCacheMode::SERVER | SslSessionCacheMode::NO_INTERNAL);
     let store = Arc::clone(&c);
-    b.set_new_session_callback(move |_, session| {
+    b.set_new_session_callback(move |ssl, session| {
+        // As nginx: OpenSSL reports TLSv1.3 sessions even when a ticket
+        // resumes them, so with tickets on those are not cached.
+        if tickets && ssl.version2() == Some(openssl::ssl::SslVersion::TLS1_3) {
+            return;
+        }
         let Ok(der) = session.to_der() else { return };
         let id = session.id().to_vec();
         store

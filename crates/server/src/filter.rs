@@ -571,6 +571,12 @@ impl Chain {
         self.run(x, data, false, out).await
     }
 
+    /// Runs a whole body through.
+    async fn all(mut self, x: &mut Exchange, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        self.write(x, data, out).await?;
+        self.finish(x, out).await
+    }
+
     /// Ends the body.
     pub async fn finish(mut self, x: &mut Exchange, out: &mut Vec<u8>) -> io::Result<()> {
         self.run(x, &[], true, out).await?;
@@ -719,14 +725,13 @@ impl crate::conn::Conn {
         out.clear();
         edit_head(&self.out[..head_end], &edit, &[], &mut out);
         let start = out.len();
-        if p.reframe && !head_only {
-            let mut chain = p.chain(None);
-            let mut r = chain
-                .write(&mut self.x, &self.out[head_end..], &mut out)
-                .await;
-            if r.is_ok() {
-                r = chain.finish(&mut self.x, &mut out).await;
-            }
+        let reframe = p.reframe && !head_only;
+        if reframe {
+            let chain = p.chain(None);
+            drop(p);
+            // Boxed: a chain's state is large and most responses pass no
+            // filter; unboxed it would sit in every connection's future.
+            let r = Box::pin(chain.all(&mut self.x, &self.out[head_end..], &mut out)).await;
             if r.is_err() {
                 out.truncate(start);
             }
@@ -736,7 +741,7 @@ impl crate::conn::Conn {
         let n = out.len() - start;
         std::mem::swap(&mut self.out, &mut out);
         self.zout = out;
-        (n, p.reframe && !head_only && !close, close)
+        (n, reframe && !close, close)
     }
 
     /// Sends a complete body of `body` bytes at the end of `out` chunked,

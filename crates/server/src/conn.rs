@@ -282,8 +282,10 @@ impl Conn {
     }
 
     /// Serves requests until the connection ends. `active` gives the newest
-    /// snapshot, read once per request.
-    pub async fn serve(mut self, active: impl Fn() -> std::sync::Arc<Active>) {
+    /// snapshot, read once per request. Borrowed rather than taken: the
+    /// connection then stays where its caller built it instead of being
+    /// copied into this future.
+    pub async fn serve(&mut self, active: impl Fn() -> std::sync::Arc<Active>) {
         let answered = self.requests(active).await;
         self.stat.enter(Phase::Off);
         let h = std::sync::Arc::clone(&self.x.http);
@@ -315,7 +317,7 @@ impl Conn {
             let _ = tokio::time::timeout(Duration::from_secs(1), tls.shutdown()).await;
         }
         if answered && self.lingers(&h) {
-            self.linger(&h).await;
+            Box::pin(self.linger(&h)).await;
         }
     }
 
@@ -330,8 +332,18 @@ impl Conn {
                 !matches!(self.body, BodyLeft::None)
                     || self.buf.end > 0
                     || self.client.tcp_ref().is_some_and(|s| {
+                        // tokio clears read readiness on a short read, so
+                        // not ready means nothing arrived since the request
+                        // (nginx's read->ready): no peek syscall needed.
+                        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                        if s.poll_read_ready(&mut cx).is_pending() {
+                            return false;
+                        }
+                        // Data, not the client's FIN (0) and not "nothing
+                        // yet" (WouldBlock): only data unread would turn
+                        // the close into a reset.
                         let mut b = [std::mem::MaybeUninit::uninit()];
-                        socket2::SockRef::from(s).peek(&mut b).is_ok()
+                        socket2::SockRef::from(s).peek(&mut b).is_ok_and(|n| n > 0)
                     })
             }
         }
@@ -346,7 +358,7 @@ impl Conn {
         let tcp = match &mut self.client.io {
             crate::io::Io::Tcp(s) => s,
             crate::io::Io::Tls(s) => s.get_mut(),
-            crate::io::Io::Pipe(_) | crate::io::Io::Quic(_) => return,
+            crate::io::Io::H2(_) | crate::io::Io::Pipe(_) | crate::io::Io::Quic(_) => return,
         };
         if tcp.shutdown().await.is_err() {
             return;
@@ -512,7 +524,7 @@ impl Conn {
             } else {
                 self.head.timeout
             };
-            let read = tokio::time::timeout(
+            let read = crate::io::timed(
                 wait,
                 self.buf
                     .fill(&mut self.client, self.head.buffer_size, self.head.max_size),
@@ -524,7 +536,11 @@ impl Conn {
                 tokio::select! {
                     r = read => r,
                     () = async {
-                        tokio::time::sleep(min).await;
+                        // No timer for the default of zero: one per idle
+                        // wait costs a timer wheel insert and a driver wakeup.
+                        if !min.is_zero() {
+                            tokio::time::sleep(min).await;
+                        }
                         drain::started().await;
                     } => return Ok(false),
                 }
@@ -599,6 +615,12 @@ impl Conn {
         if self.x.sent.status == 444 {
             return;
         }
+        // Boxed: the subrequest's state is large and rare; unboxed it
+        // would sit in every connection's future.
+        Box::pin(self.post_action_to(p)).await;
+    }
+
+    async fn post_action_to(&mut self, p: &PostAction) {
         let method = if self.x.as_get {
             &b"GET"[..]
         } else {
@@ -837,7 +859,7 @@ impl Conn {
                     let r = match &route.cache {
                         Some(c) => {
                             let o = crate::cache_serve::Origin::Proxy(&p);
-                            self.proxy_cached(active, o, route, c).await
+                            Box::pin(self.proxy_cached(active, o, route, c)).await
                         }
                         None => self.proxy(active, &p, route).await,
                     };
@@ -855,7 +877,7 @@ impl Conn {
                         Action::Gateway(g) => match &route.cache {
                             Some(c) => {
                                 let o = crate::cache_serve::Origin::Gateway(g);
-                                self.proxy_cached(active, o, route, c).await
+                                Box::pin(self.proxy_cached(active, o, route, c)).await
                             }
                             None => self.gateway(active, g, route).await,
                         },
@@ -1085,7 +1107,7 @@ impl Conn {
                 return Ok(());
             }
             if self.buf.end == 0 {
-                match tokio::time::timeout(
+                match crate::io::timed(
                     self.x.http.body_timeout,
                     self.buf
                         .fill(&mut self.client, self.head.buffer_size, self.head.max_size),

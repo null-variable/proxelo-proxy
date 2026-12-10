@@ -238,6 +238,22 @@ pub(crate) fn set_var(x: &mut Exchange, i: u32, t: &Template) {
     }
 }
 
+/// Writes `ip` as its Display does; IPv4, the common case in every log
+/// line, without the formatting machinery.
+fn push_ip(out: &mut Vec<u8>, ip: std::net::IpAddr) {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            for (i, b) in v4.octets().into_iter().enumerate() {
+                if i > 0 {
+                    out.push(b'.');
+                }
+                push_u64(out, u64::from(b));
+            }
+        }
+        std::net::IpAddr::V6(_) => _ = write!(out, "{ip}"),
+    }
+}
+
 fn secs(out: &mut Vec<u8>, s: f64) {
     _ = write!(out, "{s:.3}");
 }
@@ -277,13 +293,13 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
                 out.push(b':');
             }
         }
-        Var::RemoteAddr => _ = write!(out, "{}", x.peer.ip()),
+        Var::RemoteAddr => push_ip(out, x.peer.ip()),
         Var::BinaryRemoteAddr => match x.peer.ip() {
             std::net::IpAddr::V4(a) => out.extend_from_slice(&a.octets()),
             std::net::IpAddr::V6(a) => out.extend_from_slice(&a.octets()),
         },
         Var::RemotePort => push_u64(out, u64::from(x.peer.port())),
-        Var::ServerAddr => _ = write!(out, "{}", x.local.ip()),
+        Var::ServerAddr => push_ip(out, x.local.ip()),
         // nginx: the site's first server_name, whatever the request asked.
         Var::ServerName => out.extend_from_slice(&x.server_name),
         Var::ServerProtocol => out.extend_from_slice(if x.h2 {
@@ -420,11 +436,11 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
             creds.clear();
             x.scratch = creds;
         }
-        Var::RealipRemoteAddr => _ = write!(out, "{}", x.conn_peer.ip()),
+        Var::RealipRemoteAddr => push_ip(out, x.conn_peer.ip()),
         Var::RealipRemotePort => push_u64(out, u64::from(x.conn_peer.port())),
         Var::ProxyProtocolAddr => {
             if let Some(h) = x.proxy {
-                _ = write!(out, "{}", h.src.ip());
+                push_ip(out, h.src.ip());
             }
         }
         Var::ProxyProtocolPort => {
@@ -434,7 +450,7 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         }
         Var::ProxyProtocolServerAddr => {
             if let Some(h) = x.proxy {
-                _ = write!(out, "{}", h.dst.ip());
+                push_ip(out, h.dst.ip());
             }
         }
         Var::ProxyProtocolServerPort => {
@@ -582,6 +598,27 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
             if let Some(c) = x.caps.get(usize::from(i)) {
                 out.extend_from_slice(c);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    #[test]
+    fn push_ip_as_display() {
+        for ip in [
+            "0.0.0.0",
+            "10.0.255.7",
+            "255.255.255.255",
+            "::1",
+            "2001:db8::ff00:42:8329",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            let mut out = b"x".to_vec();
+            super::push_ip(&mut out, ip);
+            assert_eq!(out, format!("x{ip}").into_bytes());
         }
     }
 }

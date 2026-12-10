@@ -265,12 +265,19 @@ pub(crate) enum Coder {
     Gunzip(flate2::write::MultiGzDecoder<Vec<u8>>),
 }
 
+/// nginx's gzip_comp_level `level` for zlib-rs. Its level 1 is zlib-ng's
+/// quick strategy, whose output is much larger than zlib's level 1 (about
+/// 1.6 times on HTML); its level 2 matches zlib's level 1 in size and speed.
+pub(crate) fn gzip_level(level: u32) -> flate2::Compression {
+    flate2::Compression::new(level.max(2))
+}
+
 impl Coder {
     pub fn new(e: Encoding, c: &Compression) -> io::Result<Self> {
         Ok(match e {
             Encoding::Gzip => Self::Gzip(flate2::write::GzEncoder::new(
                 Vec::new(),
-                flate2::Compression::new(c.gzip_level),
+                gzip_level(c.gzip_level),
             )),
             // A 4 MiB window (lgwin 22) as the brotli tools default to.
             Encoding::Brotli => Self::Brotli(Box::new(brotli::CompressorWriter::new(
@@ -453,6 +460,28 @@ impl crate::conn::Conn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// gzip_comp_level 1 compresses as nginx's zlib does: within a few
+    /// percent of level 6 on HTML, not zlib-ng's quick strategy.
+    #[test]
+    fn gzip_level_one_compresses_like_zlib() {
+        use std::io::Write;
+        let html: Vec<u8> = (0..1000)
+            .flat_map(|i| {
+                format!("<li class=\"item\">row {i} lorem ipsum dolor sit amet</li>\n").into_bytes()
+            })
+            .collect();
+        let size = |level| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), gzip_level(level));
+            e.write_all(&html).unwrap();
+            e.finish().unwrap().len()
+        };
+        let (one, six) = (size(1), size(6));
+        assert!(
+            one * 100 <= six * 110,
+            "level 1: {one} bytes, level 6: {six}"
+        );
+    }
 
     #[test]
     fn accept_encoding_as_nginx() {

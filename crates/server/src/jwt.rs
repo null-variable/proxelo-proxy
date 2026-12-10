@@ -80,7 +80,9 @@ pub(crate) async fn remote_keys(url: &Url, ttl: Duration, stale: bool) -> Option
 }
 
 async fn fetch_keys(url: &Url) -> Result<Vec<Key>, String> {
-    let r = crate::fetch::fetch(url, None, None).await?;
+    // Boxed: a fetch's state is large and rare; unboxed it would sit in
+    // every request's future through `access`.
+    let r = Box::pin(crate::fetch::fetch(url, None, None)).await?;
     if r.status != 200 {
         return Err(format!("{url}: status {}", r.status));
     }

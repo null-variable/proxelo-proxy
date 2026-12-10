@@ -240,6 +240,18 @@ impl Server {
                 Ok(_) if !self.admits() => metrics::connection_refused(),
                 Ok((stream, peer)) => {
                     tokio::spawn(self.clone().connection(addr, stream, peer));
+                    // A TLS listener takes one connection per turn, as nginx
+                    // with multi_accept off: handshakes cost enough that a
+                    // burst of them would hold up the connections already
+                    // open. Plain connections are cheap to take in a row.
+                    if self
+                        .active()
+                        .rt
+                        .listener(addr)
+                        .is_some_and(|l| l.tls.is_some())
+                    {
+                        tokio::task::yield_now().await;
+                    }
                 }
                 // Out of descriptors or memory: back off instead of spinning.
                 Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
@@ -256,7 +268,9 @@ impl Server {
         metrics::connection_opened();
         let _closed = scopeguard(metrics::connection_closed);
         let _ = stream.set_nodelay(true);
-        self.http_connection(addr, stream, peer, None).await;
+        // Boxed: the task then stays small, and tokio's moves of it on
+        // spawn and completion do not copy the connection's whole state.
+        boxed(|| self.http_connection(addr, stream, peer, None)).await;
     }
 
     /// Serves one connection of the HTTP listener at `addr`; one a stream
@@ -269,7 +283,12 @@ impl Server {
         passed_to: Option<SocketAddr>,
     ) {
         let mut stream = stream;
-        let Some(local) = passed_to.or_else(|| stream.local_addr().ok()) else {
+        // A socket bound to one address was accepted on it; only a
+        // wildcard one needs asking which.
+        let Some(local) = passed_to
+            .or_else(|| (!addr.ip().is_unspecified()).then_some(addr))
+            .or_else(|| stream.local_addr().ok())
+        else {
             return;
         };
         let active = self.active();
@@ -384,6 +403,14 @@ pub(crate) fn set_buffers<'a>(s: impl Into<socket2::SockRef<'a>>, b: proxelo_sna
     if b.sndbuf != 0 {
         let _ = s.set_send_buffer_size(b.sndbuf as usize);
     }
+}
+
+/// `f()` on the heap, built there: the space is allocated first, so the
+/// future is written in place instead of built on the stack and copied
+/// whole, as `Box::pin(f())` does.
+#[inline(always)]
+pub(crate) fn boxed<F>(f: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::into_pin(Box::write(Box::new_uninit(), f()))
 }
 
 /// Runs `f` when dropped.

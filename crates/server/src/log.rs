@@ -81,23 +81,31 @@ fn serve(rx: &Receiver<Msg>) {
                 Err(_) => break,
             },
         };
-        match msg {
-            Msg::Line { path, mode, bytes } => {
-                w.line(&path, mode, &bytes, Instant::now());
-                RECYCLE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(bytes);
-            }
-            Msg::Reopen => {
-                w.flush_all();
-                w.close();
-            }
-            Msg::Flush(done) => {
-                w.flush_all();
-                let _ = done.send(());
+        // Everything queued meanwhile goes too, so unbuffered lines that
+        // arrived together are written together: one write and one wakeup
+        // for many lines when requests come faster than the disk takes them.
+        let now = Instant::now();
+        let mut next = Some(msg);
+        while let Some(msg) = next.take().or_else(|| rx.try_recv().ok()) {
+            match msg {
+                Msg::Line { path, mode, bytes } => {
+                    w.line(&path, mode, &bytes, now);
+                    RECYCLE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(bytes);
+                }
+                Msg::Reopen => {
+                    w.flush_all();
+                    w.close();
+                }
+                Msg::Flush(done) => {
+                    w.flush_all();
+                    let _ = done.send(());
+                }
             }
         }
+        w.write_unbuffered();
     }
     w.flush_all();
 }
@@ -110,6 +118,9 @@ struct Out {
     buf: Vec<u8>,
     /// When the buffer must be written (flush=), set by its first line.
     deadline: Option<Instant>,
+    /// Lines of an unbuffered log taken from the queue, written once it is
+    /// empty.
+    queued: Vec<u8>,
 }
 
 /// The writer thread's state: what each path has buffered.
@@ -127,7 +138,7 @@ impl Writer {
             out.mode = mode;
         }
         if mode.buffer == 0 {
-            out.write(path, bytes);
+            out.queued.extend_from_slice(bytes);
             return;
         }
         // As nginx: a line that does not fit writes the buffer first; one
@@ -167,6 +178,13 @@ impl Writer {
         }
     }
 
+    /// Writes the unbuffered logs' lines taken from the queue.
+    fn write_unbuffered(&mut self) {
+        for (path, out) in &mut self.outs {
+            out.write_queued(path);
+        }
+    }
+
     fn close(&mut self) {
         for out in self.outs.values_mut() {
             out.file = None;
@@ -175,7 +193,19 @@ impl Writer {
 }
 
 impl Out {
+    fn write_queued(&mut self, path: &str) {
+        if self.queued.is_empty() {
+            return;
+        }
+        let queued = std::mem::take(&mut self.queued);
+        self.write(path, &queued);
+        self.queued = queued;
+        self.queued.clear();
+    }
+
+    /// Writes what is queued and buffered, in that order.
     fn flush(&mut self, path: &str) {
+        self.write_queued(path);
         self.deadline = None;
         if self.buf.is_empty() {
             return;
@@ -192,7 +222,7 @@ impl Out {
         let bytes = if self.mode.gzip > 0 {
             let mut e = flate2::write::GzEncoder::new(
                 Vec::with_capacity(bytes.len() / 4 + 32),
-                flate2::Compression::new(self.mode.gzip),
+                crate::compress::gzip_level(self.mode.gzip),
             );
             let _ = e.write_all(bytes);
             gz = e.finish().unwrap_or_default();
@@ -340,10 +370,14 @@ mod tests {
         // A line larger than the buffer is written on its own.
         w.line(&path, mode, b"0123456789AB\n", t0);
         assert_eq!(read(), b"aaaa\nbbbb\ncc\n0123456789AB\n");
-        // Unbuffered: at once; a mode change writes what was buffered.
+        // Unbuffered: once the queue is drained; a mode change writes what
+        // was buffered.
         w.line(&path, mode, b"dd\n", t0);
         w.line(&path, Mode::default(), b"ee\n", t0);
-        assert_eq!(read(), b"aaaa\nbbbb\ncc\n0123456789AB\ndd\nee\n");
+        w.line(&path, Mode::default(), b"ff\n", t0);
+        assert_eq!(read(), b"aaaa\nbbbb\ncc\n0123456789AB\ndd\n");
+        w.write_unbuffered();
+        assert_eq!(read(), b"aaaa\nbbbb\ncc\n0123456789AB\ndd\nee\nff\n");
         let _ = std::fs::remove_file(&p);
     }
 

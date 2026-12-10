@@ -447,7 +447,7 @@ async fn request(
     c.x.tls = Some(info);
     c.x.h3 = true;
     let active = move || -> Arc<Active> { server.active() };
-    let served = tokio::spawn(c.serve(active));
+    let served = tokio::spawn(async move { c.serve(active).await });
 
     let mut start = Vec::with_capacity(512);
     head(&req, &mut start);

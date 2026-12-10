@@ -2,7 +2,6 @@
 
 use std::cell::Cell;
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -22,11 +21,27 @@ pub(crate) fn id() -> usize {
     ID.get()
 }
 
+/// The current Unix time in whole seconds. Linux's coarse clock is read
+/// without the hardware counter; its few milliseconds of lag do not matter
+/// at this resolution.
+fn unix_secs() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::RealtimeCoarse);
+        u64::try_from(t.tv_sec).unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+}
+
 /// The current time as an HTTP date, formatted at most once per second.
 pub(crate) fn date() -> [u8; DATE_LEN] {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = unix_secs();
     let (at, cached) = DATE.get();
     if at == now {
         return cached;
@@ -81,9 +96,7 @@ pub(crate) fn utc_offset() -> i32 {
 }
 
 pub(crate) fn clock() -> Clock {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+    let now = unix_secs() as i64;
     let cached = CLOCK.get();
     if cached.at == now {
         return cached;

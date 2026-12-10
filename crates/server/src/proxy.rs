@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use proxelo_http1::{Body, ChunkedDecoder, HeaderKind, Method, Version, parse_response, push_hex};
 use proxelo_snapshot::{Balancing, BodyInFile, Proxy, ProxyEdits, Route, Sticky, TimeMetric};
 use tokio::io::AsyncRead;
-use tokio::time::timeout;
 
 use crate::conn::{BodyLeft, Conn, Fail, KeepAlive, upstream_fail};
 use crate::exchange::Exchange;
@@ -48,7 +47,7 @@ pub(crate) async fn read<S: AsyncRead + Unpin>(
     max: usize,
     t: Duration,
 ) -> Result<usize, Fail> {
-    match timeout(t, buf.fill(s, HEAD_BUF, max)).await {
+    match crate::io::timed(t, buf.fill(s, HEAD_BUF, max)).await {
         Ok(Ok(n)) => Ok(n),
         Ok(Err(e)) => Err(upstream_fail(e)),
         Err(_) => Err(Fail::UpstreamTimeout),
@@ -1109,7 +1108,7 @@ impl Conn {
                     None => Ok(None),
                 };
                 let chain = k.map(|k| plan.chain(k));
-                self.body_coded(up, mode, read_timeout, chain, client_chunked, edits)
+                Box::pin(self.body_coded(up, mode, read_timeout, chain, client_chunked, edits))
                     .await
             }
             _ => match window {

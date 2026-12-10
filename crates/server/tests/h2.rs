@@ -1,6 +1,8 @@
 //! HTTP/2 over TLS: request limits that keep a client from piling up work
 //! by resetting streams (rapid reset, CVE-2023-44487).
 
+mod common;
+
 use std::net::{SocketAddr, TcpListener};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -56,10 +58,18 @@ fn start_with(
     trailers: Vec<ir::HeaderValue>,
     http: Option<ir::Http>,
 ) -> SocketAddr {
-    let addr = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    start_site(upstream, streams, trailers, http, None)
+}
+
+/// Like [`start_with`], the site with `site_http`.
+fn start_site(
+    upstream: SocketAddr,
+    streams: u32,
+    trailers: Vec<ir::HeaderValue>,
+    http: Option<ir::Http>,
+    site_http: Option<ir::Http>,
+) -> SocketAddr {
+    let addr = common::free_addr();
     let snap = ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {
@@ -85,6 +95,7 @@ fn start_with(
                 value: "example.com".into(),
             }],
             certificates: vec![0],
+            http: site_http,
             routes: vec![Route {
                 path: Some(PathMatch {
                     kind: path_match::Kind::Prefix as i32,
@@ -165,6 +176,44 @@ async fn serves_requests() {
         let data = body.data().await.unwrap().unwrap();
         assert_eq!(&data[..], b"ok");
     }
+}
+
+/// keepalive_requests of the server the handshake chose bounds the streams
+/// of a connection: GOAWAY after that many, as nginx does.
+#[tokio::test]
+async fn keepalive_requests_bounds_streams() {
+    let (up, _) = slow_upstream(Duration::ZERO);
+    let addr = start_site(
+        up,
+        0,
+        Vec::new(),
+        None,
+        Some(ir::Http {
+            keepalive_requests: 3,
+            ..Default::default()
+        }),
+    );
+    let (mut send, conn) = connect(addr).await;
+    for _ in 0..3 {
+        send = send.ready().await.unwrap();
+        let (resp, _) = send.send_request(get(), true).unwrap();
+        assert_eq!(resp.await.unwrap().status(), 200);
+    }
+    // After GOAWAY the client cannot open a fourth stream; the connection
+    // then ends cleanly.
+    let refused = match send.ready().await {
+        Ok(mut s) => match s.send_request(get(), true) {
+            Ok((r, _)) => r.await.is_err(),
+            Err(_) => true,
+        },
+        Err(_) => true,
+    };
+    assert!(refused, "a fourth stream was served");
+    tokio::time::timeout(Duration::from_secs(5), conn)
+        .await
+        .expect("the connection stays open")
+        .unwrap()
+        .unwrap();
 }
 
 /// Streams the client resets stop counting against its stream limit, but
@@ -312,4 +361,161 @@ async fn early_hints() {
     assert_eq!(hint.status(), 103);
     assert_eq!(hint.headers()["link"], "</a.css>; rel=preload");
     assert_eq!(resp.await.unwrap().status(), 200);
+}
+
+/// An upstream that answers each request with its body (Content-Length or
+/// chunked) as a Content-Length body; GET /big gets [`BIG`] bytes of a
+/// known pattern instead.
+fn echo_upstream() -> SocketAddr {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let s = s.unwrap();
+            thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let big = line.starts_with("GET /big ");
+                    let (mut len, mut chunked) = (0usize, false);
+                    loop {
+                        let mut h = String::new();
+                        r.read_line(&mut h).unwrap();
+                        let lower = h.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+                            chunked = true;
+                        }
+                        if h == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    r.read_exact(&mut body).unwrap();
+                    if chunked {
+                        loop {
+                            let mut size = String::new();
+                            r.read_line(&mut size).unwrap();
+                            let n = usize::from_str_radix(size.trim(), 16).unwrap();
+                            let mut part = vec![0u8; n + 2];
+                            r.read_exact(&mut part).unwrap();
+                            if n == 0 {
+                                break;
+                            }
+                            body.extend_from_slice(&part[..n]);
+                        }
+                    }
+                    if big {
+                        body = (0..BIG).map(|i| (i % 251) as u8).collect();
+                    }
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    if w.write_all(head.as_bytes()).is_err() || w.write_all(&body).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Larger than HTTP/2's default 64 KiB stream window, so the response
+/// waits for the client's window updates.
+const BIG: usize = 1024 * 1024 + 17;
+
+/// A request body reaches the upstream whole: with a content-length, and
+/// without one (sent on as chunked) in several DATA frames.
+#[tokio::test]
+async fn request_bodies() {
+    let (mut send, _conn) = connect(start(echo_upstream(), 0)).await;
+    for with_length in [true, false] {
+        let mut req = http::Request::post("https://example.com/echo");
+        if with_length {
+            req = req.header("content-length", "11");
+        }
+        send = send.ready().await.unwrap();
+        let (resp, mut body) = send.send_request(req.body(()).unwrap(), false).unwrap();
+        body.send_data(Bytes::from_static(b"hello "), false)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        body.send_data(Bytes::from_static(b"world"), true).unwrap();
+        let resp = resp.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let mut got = Vec::new();
+        let mut rb = resp.into_body();
+        while let Some(d) = rb.data().await {
+            let d = d.unwrap();
+            let _ = rb.flow_control().release_capacity(d.len());
+            got.extend_from_slice(&d);
+        }
+        assert_eq!(got, b"hello world", "with content-length: {with_length}");
+    }
+}
+
+/// A response larger than the stream window arrives whole and in order,
+/// and the connection serves the next stream after it.
+#[tokio::test]
+async fn large_response_flow_control() {
+    let (mut send, _conn) = connect(start(echo_upstream(), 0)).await;
+    for _ in 0..2 {
+        send = send.ready().await.unwrap();
+        let req = http::Request::get("https://example.com/big")
+            .body(())
+            .unwrap();
+        let (resp, _) = send.send_request(req, true).unwrap();
+        let resp = resp.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["content-length"], BIG.to_string().as_str());
+        let mut rb = resp.into_body();
+        let mut got = Vec::with_capacity(BIG);
+        while let Some(d) = rb.data().await {
+            let d = d.unwrap();
+            // Slow reader: the server must wait for the window.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let _ = rb.flow_control().release_capacity(d.len());
+            got.extend_from_slice(&d);
+        }
+        assert_eq!(got.len(), BIG);
+        assert!(got.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8));
+    }
+}
+
+/// A stream the client resets in the middle of a large response ends on
+/// the server; the connection keeps serving other streams.
+#[tokio::test]
+async fn reset_mid_response() {
+    let (mut send, _conn) = connect(start(echo_upstream(), 0)).await;
+    send = send.ready().await.unwrap();
+    let req = http::Request::get("https://example.com/big")
+        .body(())
+        .unwrap();
+    let (resp, _) = send.send_request(req, true).unwrap();
+    let resp = resp.await.unwrap();
+    let mut rb = resp.into_body();
+    // Take a little, never release the window, then drop: RST_STREAM.
+    let _ = rb.data().await.unwrap().unwrap();
+    drop(rb);
+    for _ in 0..3 {
+        send = send.ready().await.unwrap();
+        let req = http::Request::post("https://example.com/echo")
+            .header("content-length", "2")
+            .body(())
+            .unwrap();
+        let (resp, mut body) = send.send_request(req, false).unwrap();
+        body.send_data(Bytes::from_static(b"ok"), true).unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp)
+            .await
+            .expect("the connection still serves")
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let d = resp.into_body().data().await.unwrap().unwrap();
+        assert_eq!(&d[..], b"ok");
+    }
 }

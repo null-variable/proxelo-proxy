@@ -248,7 +248,7 @@ impl Conn {
             crate::jwt::check(&mut self.x, j).await?;
         }
         if let Some(o) = &a.oidc {
-            crate::oidc::check(&mut self.x, o).await?;
+            Box::pin(crate::oidc::check(&mut self.x, o)).await?;
         }
         if !a.wasm.is_empty() {
             let plugins = &active.wasm[site as usize][route as usize];
@@ -300,7 +300,10 @@ impl Conn {
             allowed = tally(crate::jwt::check(&mut self.x, j).await, &mut denied)?;
         }
         if !allowed && let Some(o) = &a.oidc {
-            allowed = tally(crate::oidc::check(&mut self.x, o).await, &mut denied)?;
+            allowed = tally(
+                Box::pin(crate::oidc::check(&mut self.x, o)).await,
+                &mut denied,
+            )?;
         }
         if !allowed && let Some(f) = &a.forward_auth {
             allowed = tally(self.forward_auth(active, f).await, &mut denied)?;

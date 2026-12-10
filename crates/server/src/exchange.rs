@@ -264,8 +264,17 @@ fn host_key(raw: &[u8], out: &mut Vec<u8>) {
     out.extend(h.iter().map(u8::to_ascii_lowercase));
 }
 
+/// The settings before a site is chosen, shared: an Http is large, and
+/// each connection and HTTP/2 stream starts with it.
+fn default_http() -> std::sync::Arc<Http> {
+    static DEFAULT: std::sync::LazyLock<std::sync::Arc<Http>> =
+        std::sync::LazyLock::new(|| std::sync::Arc::new(Http::default()));
+    std::sync::Arc::clone(&DEFAULT)
+}
+
 impl Exchange {
     pub fn new(local: SocketAddr, peer: SocketAddr) -> Self {
+        let now = Instant::now();
         Self {
             local,
             peer,
@@ -288,7 +297,7 @@ impl Exchange {
             h2: false,
             h3: false,
             hq: false,
-            started: Instant::now(),
+            started: now,
             requests: 0,
             conn_id: 0,
             request_id: [0; 32],
@@ -309,7 +318,7 @@ impl Exchange {
             paced: 0,
             upstream_pace: proxelo_snapshot::Bandwidth { rate: 0, after: 0 },
             upstream_read: 0,
-            upstream_since: std::time::Instant::now(),
+            upstream_since: now,
             lookups: std::sync::Arc::from([]),
             lookup_vals: Vec::new(),
             lookup_buf: Vec::new(),
@@ -353,9 +362,9 @@ impl Exchange {
             listener: local,
             depth: 0,
             post: None,
-            http: std::sync::Arc::new(Http::default()),
+            http: default_http(),
             server_name: Vec::new(),
-            conn_started: Instant::now(),
+            conn_started: now,
             keep_slashes: false,
             active: None,
             paged: false,

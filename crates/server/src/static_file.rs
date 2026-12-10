@@ -2,6 +2,7 @@
 
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -15,6 +16,9 @@ use crate::reply;
 
 /// File bytes read per write.
 const FILE_CHUNK: usize = 64 * 1024;
+/// The smallest span sent with sendfile(2) rather than read and written.
+#[cfg(target_os = "linux")]
+const SENDFILE_MIN: u64 = 16 * 1024;
 
 /// Multipart boundaries, a process-wide counter as in nginx.
 static BOUNDARIES: AtomicU64 = AtomicU64::new(0);
@@ -39,7 +43,7 @@ impl Conn {
     /// range filter, which runs after error_page: a 416 is not redirected).
     pub async fn send_file(
         &mut self,
-        mut file: File,
+        file: File,
         meta: &Metadata,
         gz: bool,
         ops: &HeaderOps,
@@ -131,9 +135,10 @@ impl Conn {
             return self.unsatisfiable(len, keep).await;
         }
         if encoding.is_some() || plan.reframe || trailed {
-            return self
-                .send_encoded(file, encoding, plan, mime, &modified, vary, status)
-                .await;
+            return Box::pin(
+                self.send_encoded(file, encoding, plan, mime, &modified, vary, status),
+            )
+            .await;
         }
         let parts = ranges.parts();
         let boundary = if parts.len() > 1 {
@@ -209,7 +214,7 @@ impl Conn {
             if boundary != 0 {
                 range::push_part_head(&mut self.out, boundary, mime, span, len);
             }
-            if !self.send_span(&mut file, span, plan.table()).await {
+            if !self.send_span(&file, span, plan.table()).await {
                 return false;
             }
         }
@@ -435,14 +440,33 @@ impl Conn {
     /// charset byte table `map`.
     pub(crate) async fn send_span(
         &mut self,
-        file: &mut File,
+        file: &File,
         span: Span,
         map: Option<&[u8; 256]>,
     ) -> bool {
-        if file.seek(SeekFrom::Start(span.start)).is_err() {
-            return false;
+        let mut at = span.start;
+        // Small files cost less copied into the head's write than spliced
+        // after it.
+        #[cfg(target_os = "linux")]
+        if span.end - span.start >= SENDFILE_MIN
+            && map.is_none()
+            && self.x.bandwidth.is_none()
+            && self.client.can_send_file()
+        {
+            let head = std::mem::take(&mut self.out);
+            let r = self
+                .client
+                .send_file(&head, file, at, span.end, self.x.http.send_timeout)
+                .await;
+            self.out = head;
+            self.out.clear();
+            match r {
+                Ok(None) => return true,
+                Ok(Some(left_at)) => at = left_at,
+                Err(_) => return false,
+            }
         }
-        let mut left = span.end - span.start;
+        let mut left = span.end - at;
         while left > 0 {
             let start = self.out.len();
             // Throttled writes are at most a second's worth, so the pace is
@@ -453,13 +477,15 @@ impl Conn {
             };
             let want = left.min(chunk) as usize;
             self.out.resize(start + want, 0);
-            let n = match file.read(&mut self.out[start..]) {
+            // pread: no seek per span, and the file position is unused.
+            let n = match file.read_at(&mut self.out[start..], at) {
                 Ok(n) if n > 0 => n,
                 // The file shrank after its length was sent.
                 _ => return false,
             };
             self.out.truncate(start + n);
             crate::filter::map_bytes(map, &mut self.out[start..]);
+            at += n as u64;
             left -= n as u64;
             if self
                 .client
@@ -507,7 +533,7 @@ impl Conn {
     /// as a 200 without ranges.
     pub async fn send_flv(
         &mut self,
-        mut file: File,
+        file: File,
         meta: &Metadata,
         start: u64,
         ops: &HeaderOps,
@@ -550,10 +576,7 @@ impl Conn {
             return false;
         }
         self.out.extend_from_slice(HEADER);
-        if !self
-            .send_span(&mut file, Span { start, end: len }, None)
-            .await
-        {
+        if !self.send_span(&file, Span { start, end: len }, None).await {
             return false;
         }
         keep
@@ -564,7 +587,7 @@ impl Conn {
     /// most applies, as nginx's single_range.
     pub async fn send_mp4(
         &mut self,
-        mut file: File,
+        file: File,
         meta: &Metadata,
         cut: crate::mp4::Cut,
         ops: &HeaderOps,
@@ -662,7 +685,7 @@ impl Conn {
             let to = span.end - head_len + cut.data.start;
             if !self
                 .send_span(
-                    &mut file,
+                    &file,
                     Span {
                         start: from,
                         end: to,

@@ -191,12 +191,16 @@ fn settings(
         opts |= SslOptions::NO_TICKET;
     }
     b.set_options(opts);
+    // One read takes what the socket holds, not a record header and then
+    // its body: a request costs one read call less.
+    b.set_read_ahead(true);
     if !t.session_cache_name.is_empty() {
         crate::sessions::share(
             &mut b,
             &t.session_cache_name,
             t.session_cache_size,
             t.session_timeout,
+            t.session_tickets,
         );
     } else if t.session_cache_size == 0 {
         b.set_session_cache_mode(SslSessionCacheMode::OFF);
