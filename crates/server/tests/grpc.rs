@@ -1,6 +1,8 @@
 //! grpc_pass over HTTP/2: which answers move on to the next target
 //! (grpc_next_upstream), and TLS to the upstream (grpcs://).
-use std::net::{SocketAddr, TcpListener};
+mod common;
+
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -100,10 +102,7 @@ fn start_with(
     tls: Option<ir::UpstreamTls>,
     bind: &str,
 ) -> SocketAddr {
-    let addr = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let addr = common::free_addr();
     let snap = ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {
@@ -267,11 +266,7 @@ fn grpcs_upstream() {
 fn bind_local_address() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (up, seen) = upstream(rt.handle(), 200);
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = common::free_addr().port();
     let local = format!("127.0.0.1:{port}");
     let addr = start_with(rt.handle(), &[up], &[], None, &local);
     for _ in 0..2 {

@@ -1,6 +1,8 @@
 //! End-to-end tests over real sockets: a client, the server, and a scripted
 //! upstream.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -64,7 +66,7 @@ fn snapshot(routes: Vec<Route>, upstreams: Vec<Upstream>) -> ir::Snapshot {
     ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {
-            address: free_addr().to_string(),
+            address: common::free_addr().to_string(),
             ..Default::default()
         }],
         sites: vec![Site {
@@ -84,14 +86,6 @@ fn snapshot(routes: Vec<Route>, upstreams: Vec<Upstream>) -> ir::Snapshot {
 fn runtime(snap: &ir::Snapshot) -> Runtime {
     proxelo_snapshot::validate(snap).unwrap();
     Runtime::build(snap).unwrap()
-}
-
-/// A loopback address with a port nothing listens on right now.
-fn free_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
 }
 
 /// Starts the server for `snap` on a background runtime and returns its
@@ -265,6 +259,10 @@ fn canned(resp: &'static [u8]) -> SocketAddr {
 }
 
 fn dead_addr() -> SocketAddr {
+    // An ephemeral port closed again: connects are refused. A socket bound
+    // without listening would not do, macOS drops the SYN and the connect
+    // times out. Tests listen on common::free_addr ports below the
+    // ephemeral range, so none of them is given this one.
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap()
 }
@@ -690,7 +688,7 @@ fn apply_opens_and_closes_listeners() {
     // Moving to a new address opens it and closes the old one.
     let mut moved = first.clone();
     moved.revision = 3;
-    let new_addr = free_addr();
+    let new_addr = common::free_addr();
     moved.listeners[0].address = new_addr.to_string();
     listeners.apply(&server, runtime(&moved)).unwrap();
     assert_eq!(listeners.addrs(), vec![new_addr]);
@@ -2681,9 +2679,11 @@ fn listen_proxy_protocol() {
     );
     assert!(String::from_utf8_lossy(&b).contains(" pp=: :"), "{b:?}");
 
-    // Without a header nginx closes the connection with no answer.
+    // Without a header nginx closes the connection with no answer. The
+    // close can come before the request is written, which then fails with
+    // a reset.
     let mut s = client(addr);
-    write!(s, "GET / HTTP/1.1\r\n{host}\r\n").unwrap();
+    let _ = write!(s, "GET / HTTP/1.1\r\n{host}\r\n");
     let mut buf = Vec::new();
     let _ = s.read_to_end(&mut buf);
     assert!(buf.is_empty(), "{:?}", String::from_utf8_lossy(&buf));
@@ -2710,7 +2710,7 @@ fn stream_proxy_protocol_and_realip() {
             let _ = s.write_all(&rest);
         }
     });
-    let stream_addr = free_addr();
+    let stream_addr = common::free_addr();
     let mut snap = snapshot(vec![], vec![upstream(&[up_addr], 0)]);
     snap.streams = vec![ir::Stream {
         address: stream_addr.to_string(),

@@ -1,5 +1,7 @@
 //! The response cache over real sockets: storing, hits, HEAD, purge and
 //! revalidation.
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -16,10 +18,7 @@ use proxelo_server::{Listeners, Server};
 use proxelo_snapshot::Runtime;
 
 fn snapshot(dir: &str, up: SocketAddr, cache: ir::Cache) -> ir::Snapshot {
-    let addr = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let addr = common::free_addr();
     ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {

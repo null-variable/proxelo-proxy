@@ -1,5 +1,7 @@
 //! nginx tunnel_pass: HTTP/1.1 CONNECT relayed to an upstream.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::thread;
@@ -238,9 +240,11 @@ fn connect_tunnels_to_the_target() {
     assert!(r.starts_with("HTTP/1.1 200 OK\r\n"), "{r}");
     assert!(r.contains("\r\nConnection: close\r\n"), "{r}");
     assert!(!r.contains("Content-Length"), "{r}");
+    // The echo reads in whatever pieces TCP delivers: early and later may
+    // come as one read. Both reach it, early first.
     let body = r.split_once("\r\n\r\n").unwrap().1;
     assert!(body.starts_with("app:early"), "{r}");
-    assert!(body.contains("app:later"), "{r}");
+    assert!(body.replace("app:", "") == "earlylater", "{r}");
 
     // An IP address is used as it is; Host does not pick the target.
     let r = talk(
@@ -266,10 +270,7 @@ fn connect_tunnels_to_the_target() {
         b"",
     );
     assert_eq!(status(&r), "502", "{r}");
-    let closed = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let closed = common::free_addr();
     let r = talk(
         a,
         &format!(
@@ -329,10 +330,7 @@ fn connect_is_refused_like_nginx() {
 fn a_failed_connect_moves_on_unless_off() {
     let ns = dns();
     let alive = echo("alive");
-    let dead = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let dead = common::free_addr();
     for off in [false, true] {
         let (mut snap, _, b) = snapshot(ns, alive);
         // Round robin starts at the first target: the dead one.

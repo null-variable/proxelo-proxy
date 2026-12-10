@@ -1,6 +1,8 @@
 //! HTTP/3 over QUIC: requests reach the same routes as HTTP/1.1 and
 //! HTTP/2, request bodies are relayed and TLS responses advertise h3.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
@@ -98,10 +100,7 @@ fn start(upstream: SocketAddr) -> SocketAddr {
 }
 
 fn start_quic(upstream: SocketAddr, quic: Option<ir::Quic>) -> SocketAddr {
-    let addr = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let addr = common::free_addr();
     let snap = ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {

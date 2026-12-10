@@ -1,6 +1,8 @@
 //! nginx mail over real sockets: a fake auth_http and backends stand in
 //! for the servers nginx would talk to.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -10,13 +12,6 @@ use std::time::Duration;
 use proxelo_api::snapshot::v1::{self as ir, mail};
 use proxelo_server::{Listeners, Server};
 use proxelo_snapshot::Runtime;
-
-fn free_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
 
 fn start(snap: &ir::Snapshot) {
     proxelo_snapshot::validate(snap).unwrap();
@@ -218,7 +213,7 @@ fn pop3_login_and_relay() {
     let (alog, blog) = (Log::default(), Log::default());
     let be = backend(mail::Protocol::Pop3, blog.clone());
     let auth = auth_server(be, alog.clone());
-    let addr = free_addr();
+    let addr = common::free_addr();
     start(&ir::Snapshot {
         revision: 1,
         mails: vec![server(addr, mail::Protocol::Pop3, auth)],
@@ -256,7 +251,7 @@ fn pop3_sasl_and_refusal() {
     let (alog, blog) = (Log::default(), Log::default());
     let be = backend(mail::Protocol::Pop3, blog.clone());
     let auth = auth_server(be, alog.clone());
-    let addr = free_addr();
+    let addr = common::free_addr();
     start(&ir::Snapshot {
         revision: 1,
         mails: vec![server(addr, mail::Protocol::Pop3, auth)],
@@ -295,7 +290,7 @@ fn imap_login() {
     let (alog, blog) = (Log::default(), Log::default());
     let be = backend(mail::Protocol::Imap, blog.clone());
     let auth = auth_server(be, alog.clone());
-    let addr = free_addr();
+    let addr = common::free_addr();
     start(&ir::Snapshot {
         revision: 1,
         mails: vec![server(addr, mail::Protocol::Imap, auth)],
@@ -332,7 +327,7 @@ fn smtp_auth_none_xclient() {
     let (alog, blog) = (Log::default(), Log::default());
     let be = backend(mail::Protocol::Smtp, blog.clone());
     let auth = auth_server(be, alog.clone());
-    let addr = free_addr();
+    let addr = common::free_addr();
     let mut m = server(addr, mail::Protocol::Smtp, auth);
     m.auth_methods = vec![
         mail::AuthMethod::Login as i32,
@@ -382,7 +377,7 @@ fn pop3_wait_and_max_errors() {
     let (alog, blog) = (Log::default(), Log::default());
     let be = backend(mail::Protocol::Pop3, blog);
     let auth = auth_server(be, alog.clone());
-    let addr = free_addr();
+    let addr = common::free_addr();
     let mut m = server(addr, mail::Protocol::Pop3, auth);
     m.max_errors = 2;
     start(&ir::Snapshot {
@@ -415,7 +410,7 @@ fn pop3_apop_salt() {
     let (alog, blog) = (Log::default(), Log::default());
     let be = backend(mail::Protocol::Pop3, blog.clone());
     let auth = auth_server(be, alog.clone());
-    let addr = free_addr();
+    let addr = common::free_addr();
     let mut m = server(addr, mail::Protocol::Pop3, auth);
     m.auth_methods = vec![
         mail::AuthMethod::Plain as i32,
@@ -461,7 +456,7 @@ fn smtp_auth_to_backend() {
     let (alog, blog) = (Log::default(), Log::default());
     let be = backend(mail::Protocol::Smtp, blog.clone());
     let auth = auth_server(be, alog);
-    let addr = free_addr();
+    let addr = common::free_addr();
     let mut m = server(addr, mail::Protocol::Smtp, auth);
     m.smtp_auth = true;
     start(&ir::Snapshot {
@@ -493,8 +488,8 @@ fn smtp_auth_to_backend() {
 /// smtp_greeting_delay refuses a client that talks before the greeting.
 #[test]
 fn smtp_greeting_delay() {
-    let auth = auth_server(free_addr(), Log::default());
-    let addr = free_addr();
+    let auth = auth_server(common::free_addr(), Log::default());
+    let addr = common::free_addr();
     let mut m = server(addr, mail::Protocol::Smtp, auth);
     m.greeting_delay_ms = 300;
     start(&ir::Snapshot {
@@ -531,7 +526,7 @@ fn pass_error_message() {
         }
     });
     let auth = auth_server(be, Log::default());
-    let (on, off) = (free_addr(), free_addr());
+    let (on, off) = (common::free_addr(), common::free_addr());
     let mut a = server(on, mail::Protocol::Pop3, auth);
     a.pass_error_message = true;
     start(&ir::Snapshot {
@@ -559,7 +554,7 @@ fn imap_starttls() {
     let (alog, blog) = (Log::default(), Log::default());
     let be = backend(mail::Protocol::Imap, blog);
     let auth = auth_server(be, alog.clone());
-    let addr = free_addr();
+    let addr = common::free_addr();
     let mut m = server(addr, mail::Protocol::Imap, auth);
     m.starttls = mail::StartTls::Only as i32;
     m.tls = Some(ir::ListenerTls {
@@ -621,7 +616,7 @@ fn cram_md5_and_helo() {
     let (alog, blog) = (Log::default(), Log::default());
     let be = backend(mail::Protocol::Smtp, blog.clone());
     let auth = auth_server(be, alog.clone());
-    let addr = free_addr();
+    let addr = common::free_addr();
     let mut m = server(addr, mail::Protocol::Smtp, auth);
     m.auth_methods = vec![mail::AuthMethod::CramMd5 as i32];
     m.no_xclient = true;
@@ -670,7 +665,7 @@ fn cram_md5_and_helo() {
         }
     });
     let auth = auth_server(bad, Log::default());
-    let addr = free_addr();
+    let addr = common::free_addr();
     let mut m = server(addr, mail::Protocol::Imap, auth);
     m.pass_error_message = true;
     start(&ir::Snapshot {

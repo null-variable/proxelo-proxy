@@ -2,6 +2,8 @@
 //! Kept as its own test binary with one test so the
 //! global allocation counters see only this traffic.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::thread;
@@ -112,11 +114,7 @@ fn warm_requests_do_not_allocate() {
     let snap = ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {
-            address: TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .to_string(),
+            address: common::free_addr().to_string(),
             ..Default::default()
         }],
         sites: vec![Site {

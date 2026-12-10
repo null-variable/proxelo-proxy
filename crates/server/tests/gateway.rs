@@ -1,5 +1,7 @@
 //! FastCGI over real sockets: hidden headers, caught stderr, a streamed
 //! request body and caching; uwsgi over TLS.
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -82,10 +84,7 @@ fn dechunk(mut b: &str) -> String {
 }
 
 fn snapshot(up: SocketAddr, dir: &str, routes: Vec<Route>) -> ir::Snapshot {
-    let addr = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let addr = common::free_addr();
     ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {

@@ -1,6 +1,8 @@
 //! JWT and OpenID Connect access policies end to end, against a scripted
 //! provider.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -60,10 +62,7 @@ fn answer(text: &str, access: Access) -> Route {
 }
 
 fn start(route: Route) -> SocketAddr {
-    let addr = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let addr = common::free_addr();
     let snap = ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {

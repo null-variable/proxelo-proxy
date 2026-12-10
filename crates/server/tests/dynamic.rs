@@ -1,6 +1,8 @@
 //! Proxy targets chosen per request and per session (nginx proxy_pass
 //! with variables), resolved with a fake DNS server.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -13,13 +15,6 @@ use proxelo_api::snapshot::v1::{
 };
 use proxelo_server::{Listeners, Server};
 use proxelo_snapshot::Runtime;
-
-fn free_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
 
 /// A DNS server answering A queries for names ending in `.test` with
 /// 127.0.0.1 (TTL 60), NXDOMAIN for others; the questions it got.
@@ -180,7 +175,7 @@ fn http_targets_resolve_per_request() {
     let (ns, seen) = dns();
     let app = backend("app");
     let fixed = backend("fixed");
-    let listen = free_addr();
+    let listen = common::free_addr();
     let mut snap = site(
         listen,
         "$http_x_target",
@@ -250,7 +245,7 @@ fn http_targets_resolve_per_request() {
     );
 
     // No resolver: a name is a 502, an address still works.
-    let listen = free_addr();
+    let listen = common::free_addr();
     snap.listeners[0].address = listen.to_string();
     snap.upstreams[0] = dynamic(None);
     start(&snap);
@@ -333,7 +328,7 @@ fn targets_need_a_dynamic_upstream() {
         ..Default::default()
     };
     let err = |s: &ir::Snapshot| proxelo_snapshot::validate(s).unwrap_err().to_string();
-    let listen = free_addr();
+    let listen = common::free_addr();
     assert!(err(&site(listen, "$host", vec![fixed.clone()])).contains("must be dynamic"));
     assert!(err(&site(listen, "", vec![dynamic(None)])).contains("needs a target"));
     let mut both = dynamic(None);

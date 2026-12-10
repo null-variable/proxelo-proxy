@@ -1,7 +1,9 @@
 //! Draining (graceful shutdown) and keepalive_min_timeout. Draining is
 //! process-wide, so this test has its own binary.
+mod common;
+
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,10 +34,7 @@ fn route(path: &str, min_ms: u32) -> Route {
 }
 
 fn start() -> SocketAddr {
-    let addr = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let addr = common::free_addr();
     let snap = ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {

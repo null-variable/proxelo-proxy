@@ -1,6 +1,8 @@
 //! OCSP: stapling fetched responses (ssl_stapling), checking client
 //! certificates (ssl_ocsp) and certificate compression.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,13 +29,6 @@ const UNKNOWN_OCSP: &[u8] = include_bytes!("data/ocsp-unknown.der");
 const FORGED_OCSP: &[u8] = include_bytes!("data/ocsp-forged.der");
 const SERVER_REVOKED_OCSP: &[u8] = include_bytes!("data/ocsp-server-revoked.der");
 const ROGUE: &str = include_str!("data/ocsp-rogue.crt");
-
-fn free_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
 
 /// A responder answering every request with the response for the client
 /// certificate whose name the path holds no clue to, so it answers by
@@ -112,7 +107,7 @@ fn start(tls: ListenerTls) -> SocketAddr {
 }
 
 fn start_with(tls: ListenerTls, cert: &str, key: &str) -> SocketAddr {
-    let addr = free_addr();
+    let addr = common::free_addr();
     let snap = ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {
@@ -373,7 +368,7 @@ fn client_ocsp_failure_reasons() {
     let revoked = request(addr, "revoked");
     assert!(revoked.starts_with("HTTP/1.1 400"), "{revoked}");
     // A responder that does not answer fails the check.
-    let down = free_addr();
+    let down = common::free_addr();
     let addr = start(client_ocsp(&format!("http://{down}"), false, ""));
     let failed = request(addr, "good");
     assert!(failed.starts_with("HTTP/1.1 400"), "{failed}");
@@ -401,7 +396,7 @@ fn client_ocsp_cache_is_shared() {
 fn ocsp_settings_validated() {
     let mut snap = ir::Snapshot {
         listeners: vec![Listener {
-            address: free_addr().to_string(),
+            address: common::free_addr().to_string(),
             tls: Some(client_ocsp("https://ocsp.test", false, "")),
             ..Default::default()
         }],

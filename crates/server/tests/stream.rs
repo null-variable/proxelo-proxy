@@ -2,6 +2,8 @@
 //! proxy_upload_rate and proxy_download_rate, proxy_requests and
 //! proxy_half_close.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::thread;
@@ -13,13 +15,6 @@ use proxelo_api::snapshot::v1::{
 };
 use proxelo_server::{Listeners, Server};
 use proxelo_snapshot::Runtime;
-
-fn free_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
 
 fn free_udp() -> SocketAddr {
     UdpSocket::bind("127.0.0.1:0")
@@ -101,8 +96,8 @@ fn backend(answer: fn(SocketAddr, &[u8]) -> Vec<u8>) -> SocketAddr {
 /// expansion closes at once.
 #[test]
 fn return_and_set() {
-    let addr = free_addr();
-    let empty = free_addr();
+    let addr = common::free_addr();
+    let empty = common::free_addr();
     let udp = free_udp();
     let mut snap = ir::Snapshot {
         revision: 1,
@@ -151,7 +146,7 @@ fn stream_validation() {
     };
     let mut snap = base();
     snap.streams = vec![ir::Stream {
-        address: free_addr().to_string(),
+        address: common::free_addr().to_string(),
         sets: vec![ir::RewriteSet {
             name: "nope".into(),
             value: "x".into(),
@@ -165,7 +160,7 @@ fn stream_validation() {
 
     let mut snap = base();
     snap.streams = vec![ir::Stream {
-        address: free_addr().to_string(),
+        address: common::free_addr().to_string(),
         return_text: Some(String::new()),
         pass: "127.0.0.1:1".into(),
         ..Default::default()
@@ -175,7 +170,7 @@ fn stream_validation() {
 
     let mut snap = base();
     snap.streams = vec![ir::Stream {
-        address: free_addr().to_string(),
+        address: common::free_addr().to_string(),
         udp: true,
         pass: "127.0.0.1:1".into(),
         ..Default::default()
@@ -185,7 +180,7 @@ fn stream_validation() {
 
     let mut snap = base();
     snap.streams = vec![ir::Stream {
-        address: free_addr().to_string(),
+        address: common::free_addr().to_string(),
         ..Default::default()
     }];
     let err = proxelo_snapshot::validate(&snap).unwrap_err().to_string();
@@ -197,14 +192,14 @@ fn stream_validation() {
 /// address as its local address.
 #[test]
 fn pass_to_stream_and_http() {
-    let front = free_addr();
-    let to_http = free_addr();
-    let to_wild = free_addr();
-    let to_none = free_addr();
-    let looped = free_addr();
-    let inner = free_addr();
-    let http = free_addr();
-    let wild_port = free_addr().port();
+    let front = common::free_addr();
+    let to_http = common::free_addr();
+    let to_wild = common::free_addr();
+    let to_none = common::free_addr();
+    let looped = common::free_addr();
+    let inner = common::free_addr();
+    let http = common::free_addr();
+    let wild_port = common::free_addr().port();
     let mut snap = ir::Snapshot {
         revision: 1,
         ..Default::default()
@@ -281,8 +276,8 @@ fn pass_to_stream_and_http() {
 #[test]
 fn bind_local_address() {
     let up = backend(|peer, _| peer.ip().to_string().into_bytes());
-    let addr = free_addr();
-    let bad = free_addr();
+    let addr = common::free_addr();
+    let bad = common::free_addr();
     let mut snap = ir::Snapshot {
         revision: 1,
         upstreams: vec![upstream(up)],
@@ -320,8 +315,8 @@ fn bind_local_address() {
 #[test]
 fn half_close() {
     let up = backend(|_, req| [b"got ", req].concat());
-    let half = free_addr();
-    let whole = free_addr();
+    let half = common::free_addr();
+    let whole = common::free_addr();
     let mut snap = ir::Snapshot {
         revision: 1,
         upstreams: vec![upstream(up)],
@@ -351,9 +346,9 @@ fn half_close() {
 fn rates() {
     // 8k answers, any request.
     let up = backend(|_, _| vec![b'd'; 8 * 1024]);
-    let down = free_addr();
-    let upl = free_addr();
-    let invalid = free_addr();
+    let down = common::free_addr();
+    let upl = common::free_addr();
+    let invalid = common::free_addr();
     let mut snap = ir::Snapshot {
         revision: 1,
         upstreams: vec![upstream(up)],
@@ -461,7 +456,7 @@ fn udp_requests() {
 #[test]
 fn bind_transparent() {
     let up = backend(|peer, _| peer.ip().to_string().into_bytes());
-    let addr = free_addr();
+    let addr = common::free_addr();
     let mut snap = ir::Snapshot {
         revision: 1,
         upstreams: vec![upstream(up)],

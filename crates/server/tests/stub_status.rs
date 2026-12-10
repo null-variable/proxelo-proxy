@@ -1,7 +1,9 @@
 //! stub_status. Its counters are process-wide, so this test has its own
 //! binary.
+mod common;
+
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::thread;
 use std::time::Duration;
 
@@ -25,12 +27,7 @@ fn route(path: &str, kind: action::Kind) -> Route {
 
 /// A plain listener and an HTTP/2 one.
 fn start() -> (std::sync::Arc<Server>, SocketAddr, SocketAddr) {
-    let free = || {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-    };
+    let free = || common::free_addr();
     let (addr, tls) = (free(), free());
     let text = |t: &str| {
         action::Kind::Return(ir::ReturnAction {

@@ -1,6 +1,8 @@
 //! TLS settings: OCSP stapling, ssl_reject_handshake, client certificate
 //! revocation, session timeout and ticket keys, and upstream session reuse.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -29,13 +31,6 @@ const STAPLED_KEY: &str = include_str!("data/stapled.key");
 const OCSP: &[u8] = include_bytes!("data/stapled.ocsp");
 const CLIENT_CA: &str = include_str!("data/client-ca.crt");
 const CLIENT_CRL: &str = include_str!("data/client-ca.crl");
-
-fn free_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
 
 fn hosts(names: &[&str]) -> Vec<HostMatch> {
     names
@@ -100,7 +95,7 @@ fn start(snap: &ir::Snapshot) {
 /// A listener with `tls`, a default site "example.com" and the sites in
 /// `more`, each answering with its name.
 fn tls_listener(tls: ListenerTls, more: Vec<Site>) -> SocketAddr {
-    let addr = free_addr();
+    let addr = common::free_addr();
     let mut sites = vec![Site {
         listeners: vec![0],
         hostnames: hosts(&["example.com"]),
@@ -217,7 +212,7 @@ fn stapling_and_reject_handshake() {
 
 #[test]
 fn reject_handshake_default_site_without_sni() {
-    let addr = free_addr();
+    let addr = common::free_addr();
     start(&ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {
@@ -302,7 +297,7 @@ fn bad_crl_fails_the_snapshot() {
     let snap = ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {
-            address: free_addr().to_string(),
+            address: common::free_addr().to_string(),
             tls: Some(ListenerTls {
                 default_certificate: Some(0),
                 client_auth: Some(ClientAuth {
@@ -472,7 +467,7 @@ fn tls_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 fn proxy_to(up: SocketAddr, reuse: bool) -> SocketAddr {
-    let addr = free_addr();
+    let addr = common::free_addr();
     start(&ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {
@@ -616,7 +611,7 @@ fn encrypted_key_passwords() {
 
     // The decrypted key serves.
     let mut s = snap(&["wrong", "secret"]);
-    let addr = free_addr();
+    let addr = common::free_addr();
     s.listeners = vec![Listener {
         address: addr.to_string(),
         tls: Some(ListenerTls {
@@ -666,7 +661,7 @@ fn listener_conf_commands() {
     let bad = ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {
-            address: free_addr().to_string(),
+            address: common::free_addr().to_string(),
             tls: Some(ListenerTls {
                 default_certificate: Some(0),
                 conf_commands: vec![conf("NoSuchCommand", "x")],
@@ -724,7 +719,7 @@ fn alpn_upstream() -> SocketAddr {
 }
 
 fn stream_to(up: SocketAddr, tls: UpstreamTls) -> SocketAddr {
-    let addr = free_addr();
+    let addr = common::free_addr();
     start(&ir::Snapshot {
         revision: 1,
         streams: vec![ir::Stream {
@@ -824,7 +819,7 @@ fn upstream_alpn_and_conf_commands() {
 
 /// A TLS stream that returns "hi" after the handshake.
 fn tls_stream(s: ir::Stream) -> SocketAddr {
-    let addr = free_addr();
+    let addr = common::free_addr();
     start(&ir::Snapshot {
         revision: 1,
         streams: vec![ir::Stream {
@@ -991,7 +986,7 @@ fn shared_session_cache_across_listeners() {
 fn shared_session_cache_needs_a_size() {
     let snap = ir::Snapshot {
         listeners: vec![Listener {
-            address: free_addr().to_string(),
+            address: common::free_addr().to_string(),
             tls: Some(ListenerTls {
                 session_cache_name: "x".into(),
                 ..Default::default()
@@ -1103,7 +1098,7 @@ fn early_data() {
 fn early_data_only_for_http() {
     let snap = ir::Snapshot {
         streams: vec![ir::Stream {
-            address: free_addr().to_string(),
+            address: common::free_addr().to_string(),
             tls: Some(ListenerTls {
                 early_data: true,
                 default_certificate: Some(0),
@@ -1194,7 +1189,7 @@ fn ech() {
 fn early_data_over_http2() {
     // The connection preface and a request sent as early data reach the
     // HTTP/2 connection ahead of what follows the handshake.
-    let addr = free_addr();
+    let addr = common::free_addr();
     let mut site = Site {
         listeners: vec![0],
         hostnames: hosts(&["example.com"]),
