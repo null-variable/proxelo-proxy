@@ -342,6 +342,15 @@ impl H2Io {
     /// belong to it (all of them while it is incomplete).
     fn write_head(&mut self, buf: &[u8]) -> io::Result<usize> {
         let before = self.head.len();
+        if before == 0
+            && let Some((status, body, len, map)) = quick_head(buf, self.is_head)
+        {
+            self.resp.status = status;
+            self.resp.body = body;
+            self.resp.head_len = len;
+            self.send_head(status, map)?;
+            return Ok(len);
+        }
         let parsed = if before == 0 {
             parse_response(buf, self.is_head, &mut self.resp)
         } else {
@@ -384,9 +393,16 @@ impl H2Io {
             }
             return Ok(());
         }
+        let mut map = http::HeaderMap::new();
+        fill_headers(&mut map, &self.resp, raw);
+        self.send_head(status, map)
+    }
+
+    /// Sends a final response head of `status` with the fields `map`.
+    fn send_head(&mut self, status: u16, map: http::HeaderMap) -> io::Result<()> {
         let mut r = Response::new(());
         *r.status_mut() = StatusCode::from_u16(status).map_err(|_| bad("bad status"))?;
-        fill_headers(r.headers_mut(), &self.resp, raw);
+        *r.headers_mut() = map;
         let end = matches!(self.resp.body, Body::None | Body::Length(0));
         let send = self
             .respond
@@ -465,6 +481,107 @@ impl H2Io {
         };
         Poll::Ready(Ok(taken))
     }
+}
+
+/// The common response head in one pass: the request code writes
+/// `HTTP/1.1 NNN reason` and `Name: value` lines, a final status, and a
+/// body that is empty, of a known length or chunked. Returns the status,
+/// body, head length and end-to-end fields, or `None` for anything else
+/// (an incomplete or unusual head), which goes through the full parser.
+fn quick_head(buf: &[u8], is_head: bool) -> Option<(u16, Body, usize, http::HeaderMap)> {
+    let end = memchr::memmem::find(buf, b"\r\n\r\n")? + 4;
+    let raw = &buf[..end];
+    let line_end = memchr::memchr(b'\n', raw)?;
+    let line = raw[..line_end].strip_suffix(b"\r")?;
+    let rest = line.strip_prefix(b"HTTP/1.1 ")?;
+    let code = rest.get(..3)?;
+    if !code.iter().all(u8::is_ascii_digit) || rest.get(3).is_some_and(|&c| c != b' ') {
+        return None;
+    }
+    let status = code.iter().fold(0u16, |n, &d| n * 10 + u16::from(d - b'0'));
+    if !(200..=999).contains(&status) {
+        return None;
+    }
+    let shared = Bytes::copy_from_slice(raw);
+    let mut map = http::HeaderMap::with_capacity(12);
+    let mut length = None;
+    let mut chunked = false;
+    let mut at = line_end + 1;
+    while at < end - 2 {
+        let lf = at + memchr::memchr(b'\n', &raw[at..])?;
+        let line = raw[at..lf].strip_suffix(b"\r")?;
+        let colon = memchr::memchr(b':', line)?;
+        let name = &line[..colon];
+        let value = line[colon + 1..].strip_prefix(b" ")?;
+        let (vs, ve) = (at + colon + 2, at + colon + 2 + value.len());
+        at = lf + 1;
+        // Exactly one space before the value and none after it, so the
+        // value needs no trimming; anything else takes the full parser.
+        if name.is_empty()
+            || value.first().is_some_and(|&c| c == b' ' || c == b'\t')
+            || value.last().is_some_and(|&c| c == b' ' || c == b'\t')
+        {
+            return None;
+        }
+        // Hop-by-hop fields stay with HTTP/1.1; the framing ones decide
+        // how the body is delimited.
+        match name.len() {
+            14 if name.eq_ignore_ascii_case(b"content-length") => {
+                if length.is_some() || value.is_empty() || value.len() > 18 {
+                    return None;
+                }
+                if !value.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                length = Some(
+                    value
+                        .iter()
+                        .fold(0u64, |n, &d| n * 10 + u64::from(d - b'0')),
+                );
+            }
+            17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {
+                if chunked || !value.eq_ignore_ascii_case(b"chunked") {
+                    return None;
+                }
+                chunked = true;
+                continue;
+            }
+            10 if name.eq_ignore_ascii_case(b"connection")
+                || name.eq_ignore_ascii_case(b"keep-alive") =>
+            {
+                continue;
+            }
+            2 if name.eq_ignore_ascii_case(b"te") => continue,
+            7 if name.eq_ignore_ascii_case(b"upgrade") || name.eq_ignore_ascii_case(b"trailer") => {
+                continue;
+            }
+            16 if name.eq_ignore_ascii_case(b"proxy-connection") => continue,
+            _ => {}
+        }
+        let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name),
+            HeaderValue::from_maybe_shared(shared.slice(vs..ve)),
+        ) else {
+            return None;
+        };
+        map.append(name, value);
+    }
+    if chunked && length.is_some() {
+        return None;
+    }
+    let body = if is_head || status == 204 || status == 304 {
+        Body::None
+    } else if chunked {
+        Body::Chunked
+    } else {
+        match length {
+            Some(0) => Body::None,
+            Some(n) => Body::Length(n),
+            // Ends with the connection: rare, left to the full parser.
+            None => return None,
+        }
+    };
+    Some((status, body, end, map))
 }
 
 fn bad(what: &'static str) -> io::Error {
@@ -625,4 +742,62 @@ pub(crate) async fn data(
             .map_err(|_| ())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The full parser's view of `raw`: status, body and the end-to-end
+    /// fields as the head would be sent.
+    fn full(raw: &[u8], is_head: bool) -> (u16, Body, usize, http::HeaderMap) {
+        let mut resp = Head::default();
+        assert!(parse_response(raw, is_head, &mut resp).unwrap());
+        let mut map = http::HeaderMap::new();
+        fill_headers(&mut map, &resp, &raw[..resp.head_len]);
+        (resp.status, resp.body, resp.head_len, map)
+    }
+
+    #[test]
+    fn quick_head_agrees_with_the_full_parser() {
+        let heads: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nServer: proxelo\r\nContent-Type: text/html\r\nContent-Length: 1024\r\nConnection: keep-alive\r\nETag: \"x\"\r\n\r\nbody",
+            b"HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\nKeep-Alive: timeout=5\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\n",
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 10\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nX-Empty: \r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTE: trailers\r\nUpgrade: h2c\r\nTrailer: x\r\nProxy-Connection: x\r\n\r\n",
+        ];
+        for raw in heads {
+            for is_head in [false, true] {
+                let (status, body, len, map) = quick_head(raw, is_head).expect("quick");
+                let want = full(raw, is_head);
+                assert_eq!((status, body, len), (want.0, want.1, want.2), "{raw:?}");
+                assert_eq!(map, want.3, "{raw:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn quick_head_leaves_unusual_heads_to_the_full_parser() {
+        let heads: &[&[u8]] = &[
+            // Incomplete.
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n",
+            // Interim.
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n",
+            // Body to the close.
+            b"HTTP/1.1 200 OK\r\nServer: x\r\n\r\n",
+            // HTTP/1.0, spacing, framing the full parser decides.
+            b"HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length:1\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nX-Empty:\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX-A: v \r\nContent-Length: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n",
+            b"HTTP/1.1 200 OK\nContent-Length: 1\r\n\r\n",
+        ];
+        for raw in heads {
+            assert!(quick_head(raw, false).is_none(), "{raw:?}");
+        }
+    }
 }

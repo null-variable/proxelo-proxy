@@ -24,6 +24,7 @@ wasmtime.workspace = true
 tokio-openssl.workspace = true
 proxelo-api.workspace = true
 proxelo-http1.workspace = true
+memchr.workspace = true
 proxelo-ossl.workspace = true
 proxelo-snapshot.workspace = true
 proxelo-gd.workspace = true

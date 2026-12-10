@@ -2062,6 +2062,7 @@ dependencies = [
  "hickory-resolver",
  "http",
  "jiff",
+ "memchr",
  "openssl",
  "proxelo-api",
  "proxelo-gd",
