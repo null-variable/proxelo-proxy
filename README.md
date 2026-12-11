@@ -199,7 +199,7 @@ the control socket in `/run/proxelo`. `--build-arg FEATURES=jemalloc` (or
 `mimalloc`) picks the allocator.
 
 ```sh
-docker pull ghcr.io/null-variable/proxelo-proxy:edge   # main; X.Y.Z for a release
+docker pull ghcr.io/null-variable/proxelo-proxy:0.1.0  # or 0.1, latest; edge follows main
 docker build -t proxelo-proxy .                         # or build it
 ```
 
