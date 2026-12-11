@@ -4,6 +4,8 @@ name: image
 # linux/arm64: "edge" from main, "X.Y.Z", "X.Y" and "latest" from v* tags.
 # Each architecture builds on a native runner (Rust under QEMU takes hours);
 # the merge job joins the two digests into one multi-arch tag.
+# Every job runs inside an alpine:3.24 container on the GitHub runner,
+# and the Dockerfile stages build on Alpine images as well.
 
 on:
   push:
@@ -29,7 +31,9 @@ jobs:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    container: alpine:3.24
     steps:
+      - run: apk add --no-cache bash git docker-cli docker-cli-buildx
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -65,7 +69,9 @@ jobs:
   merge:
     needs: build
     runs-on: ubuntu-latest
+    container: alpine:3.24
     steps:
+      - run: apk add --no-cache bash jq docker-cli docker-cli-buildx
       - uses: actions/download-artifact@v4
         with:
           path: /tmp/digests
@@ -87,6 +93,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
       - name: Create the multi-arch tags
         working-directory: /tmp/digests
+        shell: bash
         run: |
           tags=()
           while read -r t; do tags+=(-t "$t"); done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
