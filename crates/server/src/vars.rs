@@ -436,6 +436,16 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
             creds.clear();
             x.scratch = creds;
         }
+        Var::ProxyAddXForwardedFor => {
+            // nginx joins several X-Forwarded-For headers with ", ".
+            for h in x.req.headers.iter() {
+                if h.name.get(&x.head).eq_ignore_ascii_case(b"x-forwarded-for") {
+                    out.extend_from_slice(h.value.get(&x.head));
+                    out.extend_from_slice(b", ");
+                }
+            }
+            push_ip(out, x.peer.ip());
+        }
         Var::RealipRemoteAddr => push_ip(out, x.conn_peer.ip()),
         Var::RealipRemotePort => push_u64(out, u64::from(x.conn_peer.port())),
         Var::ProxyProtocolAddr => {

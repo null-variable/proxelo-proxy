@@ -82,6 +82,9 @@ pub enum Var {
     RemoteUser,
     /// The client address as 4 or 16 bytes.
     BinaryRemoteAddr,
+    /// `$proxy_add_x_forwarded_for`: the request's X-Forwarded-For headers
+    /// with `$remote_addr` appended, or `$remote_addr` alone without them.
+    ProxyAddXForwardedFor,
     /// The connection's address before real_ip.
     RealipRemoteAddr,
     RealipRemotePort,
@@ -333,6 +336,7 @@ fn var(name: &str) -> Option<Part> {
         "upstream_connect_time" => Var::UpstreamConnectTime,
         "upstream_header_time" => Var::UpstreamHeaderTime,
         "remote_user" => Var::RemoteUser,
+        "proxy_add_x_forwarded_for" => Var::ProxyAddXForwardedFor,
         "realip_remote_addr" => Var::RealipRemoteAddr,
         "realip_remote_port" => Var::RealipRemotePort,
         "proxy_protocol_addr" => Var::ProxyProtocolAddr,

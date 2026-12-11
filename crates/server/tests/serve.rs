@@ -1562,6 +1562,36 @@ fn browser_variables() {
     assert_eq!(ask("/plain", "User-Agent: MSIE 6.0\r\n"), "[] [1] [1]");
 }
 
+/// nginx $proxy_add_x_forwarded_for: the request's X-Forwarded-For
+/// headers, joined with ", ", then the client address.
+#[test]
+fn proxy_add_x_forwarded_for() {
+    use path_match::Kind::Prefix;
+    let snap = snapshot(
+        vec![route(
+            Prefix,
+            "/",
+            action::Kind::Return(ir::ReturnAction {
+                status: 200,
+                text: "[$proxy_add_x_forwarded_for]".into(),
+            }),
+        )],
+        vec![],
+    );
+    let (_, addr) = start(&snap);
+    let (_, body) = get(
+        addr,
+        "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(body, b"[127.0.0.1]");
+    let (_, body) = get(
+        addr,
+        "GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 1.1.1.1, 2.2.2.2\r\n\
+         x-forwarded-for: 3.3.3.3\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(body, b"[1.1.1.1, 2.2.2.2, 3.3.3.3, 127.0.0.1]");
+}
+
 /// nginx proxy_redirect, proxy_cookie_* and proxy_intercept_errors.
 #[test]
 fn proxy_header_edits() {
