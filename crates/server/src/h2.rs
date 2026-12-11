@@ -308,6 +308,9 @@ struct Buffers {
     scratch: Vec<u8>,
     doc_root: Vec<u8>,
     server_name: Vec<u8>,
+    host: Vec<u8>,
+    args: Vec<u8>,
+    fields: proxelo_http1::Headers,
 }
 
 /// Larger buffers are dropped rather than kept for the next stream.
@@ -328,6 +331,9 @@ impl Spare {
         c.x.scratch = b.scratch;
         c.x.doc_root = b.doc_root;
         c.x.server_name = b.server_name;
+        c.x.host = b.host;
+        c.x.args = b.args;
+        c.x.req.headers = b.fields;
     }
 
     fn keep(&mut self, c: &mut Conn) {
@@ -354,6 +360,13 @@ impl Spare {
             scratch: take(&mut c.x.scratch, false),
             doc_root: take(&mut c.x.doc_root, false),
             server_name: take(&mut c.x.server_name, false),
+            host: take(&mut c.x.host, false),
+            args: take(&mut c.x.args, false),
+            fields: {
+                let mut f = std::mem::take(&mut c.x.req.headers);
+                f.clear();
+                f
+            },
         });
     }
 }

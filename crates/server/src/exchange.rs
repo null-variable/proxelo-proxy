@@ -272,6 +272,13 @@ fn default_http() -> std::sync::Arc<Http> {
     std::sync::Arc::clone(&DEFAULT)
 }
 
+// Empty lists shared by new exchanges: `Arc::from([])` allocates each time,
+// and an HTTP/2 stream is a new exchange per request.
+static NO_LOOKUPS: std::sync::LazyLock<std::sync::Arc<[proxelo_snapshot::Lookup]>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::from([]));
+static NO_COMPRESSIONS: std::sync::LazyLock<std::sync::Arc<[proxelo_snapshot::Compression]>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::from([]));
+
 impl Exchange {
     pub fn new(local: SocketAddr, peer: SocketAddr) -> Self {
         let now = Instant::now();
@@ -319,11 +326,11 @@ impl Exchange {
             upstream_pace: proxelo_snapshot::Bandwidth { rate: 0, after: 0 },
             upstream_read: 0,
             upstream_since: now,
-            lookups: std::sync::Arc::from([]),
+            lookups: std::sync::Arc::clone(&NO_LOOKUPS),
             lookup_vals: Vec::new(),
             lookup_buf: Vec::new(),
             lookup_src: Vec::new(),
-            compressions: std::sync::Arc::from([]),
+            compressions: std::sync::Arc::clone(&NO_COMPRESSIONS),
             compression: None,
             vary: false,
             doc_root: Vec::new(),
