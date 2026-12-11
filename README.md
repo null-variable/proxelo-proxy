@@ -193,10 +193,11 @@ including listener and target addresses that do not resolve.
 
 ### Docker
 
-The `Dockerfile` builds a Debian image that runs as an unprivileged user and
+The `Dockerfile` builds an Alpine image that runs as an unprivileged user and
 starts `proxelo-proxy run`, with its data in the `/var/lib/proxelo` volume and
-the control socket in `/run/proxelo`. `--build-arg FEATURES=jemalloc` (or
-`mimalloc`) picks the allocator.
+the control socket in `/run/proxelo`. It links jemalloc, since musl's malloc
+serializes threads; `--build-arg FEATURES=mimalloc` (or `""` for musl's)
+picks another allocator.
 
 ```sh
 docker pull ghcr.io/null-variable/proxelo-proxy:0.1.0  # or 0.1, latest; edge follows main
