@@ -199,8 +199,12 @@ the control socket in `/run/proxelo`. `--build-arg FEATURES=jemalloc` (or
 `mimalloc`) picks the allocator.
 
 ```sh
-docker build -t proxelo-proxy .
+docker pull ghcr.io/null-variable/proxelo-proxy:edge   # main; X.Y.Z for a release
+docker build -t proxelo-proxy .                         # or build it
 ```
+
+`.github/workflows/image.yml` publishes the image for linux/amd64 and
+linux/arm64: `edge` from main, `X.Y.Z`, `X.Y` and `latest` from `v*` tags.
 
 `compose.yaml` serves a compiled snapshot file without a control plane,
 for trying a configuration:
