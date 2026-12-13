@@ -146,6 +146,7 @@ impl Conn {
         let mut queue_deadline = None;
         let mut tries = 0u32;
         let mut status = 502;
+        let upgrade = self.upgrade_request();
         loop {
             if p.tries != 0 && tries >= p.tries
                 || tries > 0 && crate::upstream::next_expired(p.next_timeout, started)
@@ -216,7 +217,7 @@ impl Conn {
                     .into(),
                 None => std::borrow::Cow::Borrowed(&*ups.host),
             };
-            let head = self.upstream_head(pool.addr, &host, ups.keepalive, route);
+            let head = self.upstream_head(pool.addr, &host, ups.keepalive, upgrade, route);
             let last =
                 !replayable || !ups.has_next(choice.tried) || (p.tries != 0 && tries >= p.tries);
             match self
@@ -251,6 +252,15 @@ impl Conn {
                         return Err(st);
                     }
                     self.sticky_cookie(active, upstream, i);
+                    if st == 101 {
+                        self.x.sent.upstream_response = Some(connect.elapsed().as_secs_f64());
+                        active
+                            .metrics
+                            .upstream_response(upstream, i, st, started.elapsed());
+                        self.sticky_learn(active, upstream, i, false);
+                        self.upgraded(&mut up.stream, p, route, &mut picked).await;
+                        return Ok(false);
+                    }
                     up.used += 1;
                     let keep_up = ups.keepalive
                         && up.used < ups.keepalive_requests
@@ -634,6 +644,116 @@ impl Conn {
         self.x.sticky_cookie.extend_from_slice(b"\r\n");
     }
 
+    /// The Upgrade value of a request asking to switch protocols
+    /// (`Connection: upgrade`, as WebSocket does) that can be passed on: a
+    /// main HTTP/1.1 request on its own connection, without a body, not
+    /// filling a cache.
+    fn upgrade_request(&self) -> Option<proxelo_http1::Span> {
+        let x = &self.x;
+        if x.req.version != Version::Http11
+            || x.h2
+            || x.h3
+            || x.is_sub()
+            || x.req.body != Body::None
+            || self.fill.is_some()
+        {
+            return None;
+        }
+        let head = &x.head;
+        let asked = x.req.headers.iter().any(|h| {
+            h.kind == HeaderKind::Connection
+                && h.value
+                    .get(head)
+                    .split(|&c| c == b',')
+                    .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+        });
+        let value = x
+            .req
+            .headers
+            .iter()
+            .find(|h| h.kind == HeaderKind::Upgrade)?
+            .value;
+        (asked && !value.get(head).is_empty()).then_some(value)
+    }
+
+    /// Passes on the upstream's 101 in `resp` and relays bytes both ways
+    /// until either side ends or `read_timeout` passes without data. The
+    /// client connection is not reused.
+    async fn upgraded(
+        &mut self,
+        up: &mut UpStream,
+        p: &Proxy,
+        route: &Route,
+        picked: &mut crate::upstream::Picked<'_>,
+    ) {
+        let ops = &route.response_headers;
+        let edits = route.edits.as_deref();
+        headers::response(&mut self.x, ops, 101, None);
+        let mut out = std::mem::take(&mut self.out);
+        out.clear();
+        reply::start(
+            &mut out,
+            self.x.http.server_tokens,
+            101,
+            self.resp.reason.get(&self.ubuf.data),
+        );
+        let mut upgrade = None;
+        for h in self.resp.headers.iter() {
+            let name = h.name.get(&self.ubuf.data);
+            if h.kind == HeaderKind::Upgrade {
+                upgrade = Some(h.value.get(&self.ubuf.data));
+            }
+            if h.kind.is_hop_by_hop()
+                || matches!(
+                    h.kind,
+                    HeaderKind::Date | HeaderKind::Server | HeaderKind::Internal
+                )
+                || edits.is_some_and(|e| e.hides(name) && !e.passes(name))
+                || (!ops.is_empty() && ops.drops(name))
+            {
+                continue;
+            }
+            out.extend_from_slice(name);
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(h.value.get(&self.ubuf.data));
+            out.extend_from_slice(b"\r\n");
+        }
+        if let Some(v) = upgrade {
+            out.extend_from_slice(b"Upgrade: ");
+            out.extend_from_slice(v);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(&self.x.sticky_cookie);
+        out.extend_from_slice(&self.x.resp_extra);
+        out.extend_from_slice(b"Connection: upgrade\r\n\r\n");
+        self.ubuf.consume(self.resp.head_len);
+        // What the upstream sent after its head follows it.
+        out.extend_from_slice(self.ubuf.filled());
+        let early_down = self.ubuf.filled().len();
+        self.ubuf.consume(early_down);
+        self.x.sent.status = 101;
+        self.x.sent.bytes = out.len() as u64;
+        let sent = self.client.send(&out, self.x.http.send_timeout).await;
+        self.out = out;
+        if sent.is_err() {
+            return;
+        }
+        // What the client sent after its head goes first.
+        let early_up = self.buf.filled().len();
+        if early_up > 0 {
+            if write_timeout(up, self.buf.filled(), p.send_timeout)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            self.buf.consume(early_up);
+        }
+        let (_, down) =
+            crate::stream::relay(&mut self.client, up, p.read_timeout, false, (0, 0), picked).await;
+        self.x.sent.bytes += down;
+    }
+
     /// Builds the upstream request head into `out`: the original target, or
     /// the changed URI after a rewrite or internal redirect, as `proxy_pass`
     /// without a URI part does. Host is the upstream's ($proxy_host) unless a
@@ -644,6 +764,7 @@ impl Conn {
         target: SocketAddr,
         host: &str,
         keepalive: bool,
+        upgrade: Option<proxelo_http1::Span>,
         route: &Route,
     ) -> bool {
         let edits = route.edits.as_deref();
@@ -750,7 +871,18 @@ impl Conn {
                 _ => {}
             }
         }
-        if !keepalive {
+        if let Some(v) = upgrade {
+            // The client's protocol switch goes on, unless the route sets
+            // the headers itself.
+            if !ops.drops(b"upgrade") {
+                out.extend_from_slice(b"Upgrade: ");
+                out.extend_from_slice(v.get(&self.x.head));
+                out.extend_from_slice(b"\r\n");
+            }
+            if !ops.drops(b"connection") {
+                out.extend_from_slice(b"Connection: upgrade\r\n");
+            }
+        } else if !keepalive {
             out.extend_from_slice(b"Connection: close\r\n");
         }
         // nginx proxy_set_body: the expansion with its length.
@@ -808,9 +940,14 @@ impl Conn {
                 && parse_response(self.ubuf.filled(), head, &mut self.resp)
                     .map_err(|_| Err(Fail::Upstream))?
             {
-                // Upgrade is never requested, so 101 is a protocol error.
+                // 101 answers a requested Upgrade; unasked it is a protocol
+                // error.
                 if self.resp.status == 101 {
-                    return Err(Err(Fail::Upstream));
+                    return if self.upgrade_request().is_some() {
+                        Ok(())
+                    } else {
+                        Err(Err(Fail::Upstream))
+                    };
                 }
                 if self.resp.status >= 200 {
                     // nginx proxy_next_upstream_timeout counts from the first

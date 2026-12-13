@@ -419,3 +419,120 @@ fn sticky_learn_header_learns_before_the_body() {
         }
     }
 }
+
+/// An upstream that answers an Upgrade request with 101 and the request
+/// head it got, then echoes bytes upper-cased; a plain request gets 200.
+fn upgrade_backend() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 4096];
+                let end = loop {
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                        _ => return,
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                if !head.contains("\r\nupgrade: websocket\r\n") {
+                    let body = head.replace("\r\n", "|");
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    return;
+                }
+                let body = head.replace("\r\n", "|");
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: abc\r\nX-Head: {body}\r\n\r\n"
+                );
+                let mut rest = buf[end..].to_vec();
+                loop {
+                    if !rest.is_empty() {
+                        if s.write_all(&rest.to_ascii_uppercase()).is_err() {
+                            return;
+                        }
+                        rest.clear();
+                    }
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => rest.extend_from_slice(&b[..n]),
+                        _ => return,
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn read_head(s: &mut TcpStream) -> (String, Vec<u8>) {
+    let mut buf = Vec::new();
+    let mut b = [0u8; 4096];
+    loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let rest = buf.split_off(i + 4);
+            return (String::from_utf8(buf).unwrap(), rest);
+        }
+        let n = s.read(&mut b).unwrap();
+        assert!(n > 0, "closed before the head");
+        buf.extend_from_slice(&b[..n]);
+    }
+}
+
+#[test]
+fn websocket_upgrade_is_relayed() {
+    let addr = start(&snapshot(upstream(&[upgrade_backend()])));
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // The first frame rides with the head.
+    s.write_all(
+        b"GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\n\r\nhello",
+    )
+    .unwrap();
+    let (head, mut rest) = read_head(&mut s);
+    let lower = head.to_lowercase();
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    assert!(lower.contains("\r\nupgrade: websocket\r\n"), "{head}");
+    assert!(lower.contains("\r\nconnection: upgrade\r\n"), "{head}");
+    assert!(
+        lower.contains("\r\nsec-websocket-accept: abc\r\n"),
+        "{head}"
+    );
+    // The upstream got the switch, the key and no keep-alive token.
+    assert!(lower.contains("|connection: upgrade|"), "{head}");
+    assert!(lower.contains("|sec-websocket-key: k|"), "{head}");
+    assert!(!lower.contains("keep-alive"), "{head}");
+    while rest.len() < 5 {
+        let mut b = [0u8; 64];
+        let n = s.read(&mut b).unwrap();
+        assert!(n > 0);
+        rest.extend_from_slice(&b[..n]);
+    }
+    assert_eq!(rest, b"HELLO");
+    // Later bytes go both ways on the same connection.
+    for msg in [&b"ping"[..], b"second frame"] {
+        s.write_all(msg).unwrap();
+        let mut got = vec![0u8; msg.len()];
+        s.read_exact(&mut got).unwrap();
+        assert_eq!(got, msg.to_ascii_uppercase());
+    }
+}
+
+#[test]
+fn upgrade_needs_connection_upgrade() {
+    let addr = start(&snapshot(upstream(&[upgrade_backend()])));
+    // Upgrade without the Connection token is not a switch: the header is
+    // hop-by-hop and dropped.
+    let (head, body) = get(addr, "Upgrade: websocket\r\n");
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(!body.contains("upgrade"), "{body}");
+}
