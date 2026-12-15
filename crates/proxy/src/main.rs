@@ -30,7 +30,18 @@ commands:
 run options:
   --data <dir>        data directory; the last-known-good snapshot is kept
                       in <dir>/proxy/lkg.snap (default /var/lib/proxelo)
-  --socket <path>     control plane socket (default /run/proxelo/control.sock)
+  --socket <path>     control plane socket on this host
+                      (default /run/proxelo/control.sock)
+  --control <host:port>
+                      control plane on another host: its node port, over
+                      TLS; replaces --socket and needs the two below
+  --control-fingerprint <sha256>
+                      SHA-256 of the control plane's node port certificate,
+                      as shown with the node token
+  --node-token-file <path>
+                      file holding the node token; or set
+                      PROXELO_NODE_TOKEN. With --control, --node-id is
+                      required and must be the name the token was made for
   --node-id <id>      name reported to the control plane (default: host name)
   --drain <seconds>   how long open connections may finish after a graceful
                       stop or binary upgrade (default 60)
@@ -65,6 +76,9 @@ struct Options {
     kind: RuntimeKind,
     data: PathBuf,
     socket: PathBuf,
+    control: Option<String>,
+    fingerprint: Option<[u8; 32]>,
+    token_file: Option<PathBuf>,
     node_id: Option<String>,
     drain: std::time::Duration,
     connections: u64,
@@ -130,6 +144,9 @@ fn parse_options(mut opts: &[&str], run: bool) -> Option<Options> {
         kind: RuntimeKind::Shared,
         data: PathBuf::from("/var/lib/proxelo"),
         socket: PathBuf::from("/run/proxelo/control.sock"),
+        control: None,
+        fingerprint: None,
+        token_file: None,
         node_id: None,
         drain: std::time::Duration::from_secs(60),
         connections: 0,
@@ -148,6 +165,11 @@ fn parse_options(mut opts: &[&str], run: bool) -> Option<Options> {
             }
             "--data" if run => o.data = PathBuf::from(value),
             "--socket" if run => o.socket = PathBuf::from(value),
+            "--control" if run => o.control = Some((*value).to_owned()),
+            "--control-fingerprint" if run => {
+                o.fingerprint = Some(proxelo_sync::parse_fingerprint(value)?)
+            }
+            "--node-token-file" if run => o.token_file = Some(PathBuf::from(value)),
             "--node-id" if run && !value.is_empty() => o.node_id = Some((*value).to_owned()),
             "--drain" if run => o.drain = std::time::Duration::from_secs(value.parse().ok()?),
             "--connections" => o.connections = value.parse().ok()?,
@@ -312,6 +334,41 @@ fn describe(o: &Options) -> String {
     )
 }
 
+/// Where the control plane is, and the node ID to report. A node token
+/// belongs to one node name, so a remote control plane needs --node-id; a
+/// local one defaults to the host name.
+fn control(o: &Options) -> Result<(proxelo_sync::Control, String), String> {
+    let Some(addr) = &o.control else {
+        if o.fingerprint.is_some() || o.token_file.is_some() {
+            return Err("--control-fingerprint and --node-token-file need --control".into());
+        }
+        let node_id = o.node_id.clone().unwrap_or_else(hostname);
+        return Ok((proxelo_sync::Control::Socket(o.socket.clone()), node_id));
+    };
+    let node_id = o
+        .node_id
+        .clone()
+        .ok_or("--control needs --node-id: the name the node token was made for")?;
+    let fingerprint = o
+        .fingerprint
+        .ok_or("--control needs --control-fingerprint")?;
+    let token = match &o.token_file {
+        Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
+        None => std::env::var("PROXELO_NODE_TOKEN")
+            .map_err(|_| "--control needs a node token: --node-token-file or PROXELO_NODE_TOKEN")?,
+    };
+    let token = token.trim().to_owned();
+    if !token.contains('.') {
+        return Err("the node token has the form <id>.<secret>".into());
+    }
+    let remote = proxelo_sync::Remote {
+        addr: addr.clone(),
+        fingerprint,
+        token,
+    };
+    Ok((proxelo_sync::Control::Remote(remote), node_id))
+}
+
 /// Serves one snapshot file until terminated.
 fn serve(path: &Path, o: &Options) -> Result<(), String> {
     proxelo_server::set_wasm_dir(o.data.join("proxy").join("wasm"));
@@ -335,6 +392,7 @@ fn serve(path: &Path, o: &Options) -> Result<(), String> {
 /// the last-known-good snapshot when there is one, so traffic is served even
 /// while the control plane is down.
 fn run(o: Options) -> Result<(), String> {
+    let (control, node_id) = control(&o)?;
     let lkg = o.data.join("proxy").join("lkg.snap");
     proxelo_server::set_cache_dir(o.data.join("proxy").join("cache"));
     proxelo_server::set_wasm_dir(o.data.join("proxy").join("wasm"));
@@ -393,8 +451,8 @@ fn run(o: Options) -> Result<(), String> {
     eprintln!("running with {}", describe(&o));
 
     let client = Client {
-        socket: o.socket,
-        node_id: o.node_id.unwrap_or_else(hostname),
+        control,
+        node_id,
         version: env!("CARGO_PKG_VERSION").to_owned(),
     };
     let metrics = o.metrics;

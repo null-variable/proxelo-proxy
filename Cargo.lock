@@ -2114,10 +2114,12 @@ name = "proxelo-sync"
 version = "0.1.3"
 dependencies = [
  "hyper-util",
+ "openssl",
  "prost",
  "proxelo-api",
  "proxelo-snapshot",
  "tokio",
+ "tokio-openssl",
  "tokio-stream",
  "tonic",
  "tower",

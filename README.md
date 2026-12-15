@@ -188,6 +188,20 @@ keeps serving. Listening sockets follow the snapshot: added addresses are
 bound before the swap, removed ones closed after it, unchanged ones stay open.
 Connections accepted on a removed address close at their next request.
 
+A control plane on another host is reached over its TLS node port with a
+node token instead of the socket:
+
+```sh
+./target/release/proxelo-proxy run --data /var/lib/proxelo --node-id edge-1 \
+  --control control.example:9444 \
+  --control-fingerprint <sha256 shown with the token> \
+  --node-token-file /etc/proxelo/node.token
+```
+
+The certificate is pinned by its SHA-256 fingerprint; `PROXELO_NODE_TOKEN`
+can carry the token instead of the file, and `--node-id` must be the name the
+token was made for.
+
 `check` builds the runtime form too, so it rejects anything `serve` would,
 including listener and target addresses that do not resolve.
 

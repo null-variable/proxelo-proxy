@@ -1,8 +1,8 @@
 //! The proxy side of the snapshot distribution stream.
 //!
-//! The proxy dials the control plane over a Unix socket, says Hello with the
-//! revision it serves, and then receives snapshots for as long as the stream
-//! lasts. Every snapshot is handed to an [`Apply`] and answered with an Ack.
+//! The proxy dials the control plane, over a Unix socket on the same host or
+//! over TLS to the node port with a node token, says Hello with the revision
+//! it serves, and then receives snapshots for as long as the stream lasts. Every snapshot is handed to an [`Apply`] and answered with an Ack.
 //! When the stream ends the proxy keeps serving what it has and dials again
 //! with exponential backoff.
 
@@ -10,6 +10,8 @@
 
 use std::path::PathBuf;
 use std::time::Duration;
+
+use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
 
 use hyper_util::rt::TokioIo;
 use proxelo_api::distrib::v1::{
@@ -21,7 +23,7 @@ pub use proxelo_api::distrib::v1::{
     TapFilter, TargetStats,
 };
 use proxelo_api::snapshot::v1::Snapshot;
-use tokio::net::UnixStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Endpoint, Uri};
@@ -88,8 +90,42 @@ pub const STATS_INTERVAL: Duration = Duration::from_secs(5);
 /// How often tapped requests are sent.
 pub const TAP_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Where the control plane is.
+pub enum Control {
+    /// A Unix socket on this host; file permissions control access.
+    Socket(PathBuf),
+    /// The node port of a control plane on another host.
+    Remote(Remote),
+}
+
+/// A control plane reached over TLS, whose certificate is pinned by its
+/// SHA-256 fingerprint rather than checked against a CA.
+pub struct Remote {
+    /// host:port of the node port.
+    pub addr: String,
+    /// Lowercase hex SHA-256 of the control plane's certificate.
+    pub fingerprint: [u8; 32],
+    /// Node token, "id.secret", sent as a bearer token.
+    pub token: String,
+}
+
+/// Parses a lowercase or uppercase hex SHA-256 fingerprint, with or without
+/// ':' separators.
+pub fn parse_fingerprint(s: &str) -> Option<[u8; 32]> {
+    let hex: Vec<u8> = s.bytes().filter(|&b| b != b':').collect();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in hex.chunks(2).enumerate() {
+        let pair = std::str::from_utf8(pair).ok()?;
+        out[i] = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
+}
+
 pub struct Client {
-    pub socket: PathBuf,
+    pub control: Control,
     pub node_id: String,
     pub version: String,
 }
@@ -130,17 +166,49 @@ impl Client {
         }
     }
 
-    async fn session<A: Apply>(&self, target: &mut A, log: &impl Fn(&str)) -> Result<(), Session> {
-        let path = self.socket.clone();
+    async fn channel(&self) -> Result<tonic::transport::Channel, String> {
         // The URI is required by the HTTP/2 layer but never resolved: the
-        // connector always dials the socket.
-        let channel = Endpoint::from_static("http://control.local")
-            .connect_with_connector(service_fn(move |_: Uri| {
+        // connector dials the control plane itself.
+        let endpoint = Endpoint::from_static("http://control.local");
+        let channel = match &self.control {
+            Control::Socket(path) => {
                 let path = path.clone();
-                async move { UnixStream::connect(path).await.map(TokioIo::new) }
-            }))
-            .await
-            .map_err(Session::before)?;
+                endpoint
+                    .connect_with_connector(service_fn(move |_: Uri| {
+                        let path = path.clone();
+                        async move { UnixStream::connect(path).await.map(TokioIo::new) }
+                    }))
+                    .await
+            }
+            Control::Remote(r) => {
+                let tls = pinned(r.fingerprint).map_err(|e| e.to_string())?;
+                let addr = r.addr.clone();
+                endpoint
+                    .connect_with_connector(service_fn(move |_: Uri| {
+                        let (tls, addr) = (tls.clone(), addr.clone());
+                        async move { dial_tls(&tls, &addr).await.map(TokioIo::new) }
+                    }))
+                    .await
+            }
+        };
+        channel.map_err(|e| {
+            // tonic's own message hides the cause, such as a fingerprint
+            // mismatch.
+            let mut msg = e.to_string();
+            let mut src = std::error::Error::source(&e);
+            while let Some(s) = src {
+                let s_msg = s.to_string();
+                if !msg.ends_with(&s_msg) {
+                    msg = format!("{msg}: {s_msg}");
+                }
+                src = s.source();
+            }
+            msg
+        })
+    }
+
+    async fn session<A: Apply>(&self, target: &mut A, log: &impl Fn(&str)) -> Result<(), Session> {
+        let channel = self.channel().await.map_err(Session::before)?;
         let mut client = DistributionServiceClient::new(channel);
 
         let (tx, rx) = mpsc::channel(4);
@@ -153,8 +221,15 @@ impl Client {
             })),
         };
         tx.send(hello).await.map_err(Session::before)?;
+        let mut request = tonic::Request::new(ReceiverStream::new(rx));
+        if let Control::Remote(r) = &self.control {
+            let bearer = format!("Bearer {}", r.token)
+                .parse()
+                .map_err(|_| Session::before("the node token is not a valid header value"))?;
+            request.metadata_mut().insert("authorization", bearer);
+        }
         let mut inbound = client
-            .sync(ReceiverStream::new(rx))
+            .sync(request)
             .await
             .map_err(Session::before)?
             .into_inner();
@@ -273,6 +348,53 @@ impl Client {
     }
 }
 
+/// A TLS 1.3 connector that accepts exactly the certificate whose SHA-256
+/// is `fingerprint`, and offers h2 as gRPC needs.
+fn pinned(fingerprint: [u8; 32]) -> Result<SslConnector, openssl::error::ErrorStack> {
+    let mut b = SslConnector::builder(SslMethod::tls_client())?;
+    b.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+    b.set_alpn_protos(b"\x02h2")?;
+    b.set_verify_callback(SslVerifyMode::PEER, move |_, ctx| {
+        // Only the leaf is pinned; the chain is not looked at.
+        if ctx.error_depth() != 0 {
+            return true;
+        }
+        ctx.current_cert()
+            .and_then(|c| c.digest(openssl::hash::MessageDigest::sha256()).ok())
+            .is_some_and(|d| *d == fingerprint)
+    });
+    Ok(b.build())
+}
+
+async fn dial_tls(
+    tls: &SslConnector,
+    addr: &str,
+) -> std::io::Result<tokio_openssl::SslStream<TcpStream>> {
+    let tcp = TcpStream::connect(addr).await?;
+    tcp.set_nodelay(true)?;
+    let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let mut cfg = tls.configure().map_err(std::io::Error::other)?;
+    // The certificate is pinned, so its names do not matter.
+    cfg.set_verify_hostname(false);
+    let ssl = cfg.into_ssl(host).map_err(std::io::Error::other)?;
+    let mut stream = tokio_openssl::SslStream::new(ssl, tcp).map_err(std::io::Error::other)?;
+    std::pin::Pin::new(&mut stream)
+        .connect()
+        .await
+        .map_err(|e| {
+            let verify = stream.ssl().verify_result();
+            if verify == openssl::x509::X509VerifyResult::OK {
+                std::io::Error::other(e)
+            } else {
+                std::io::Error::other(format!(
+                    "control plane certificate does not match --control-fingerprint ({verify})"
+                ))
+            }
+        })?;
+    Ok(stream)
+}
+
 /// Why a session ended, and whether the stream had been established.
 struct Session {
     established: bool,
@@ -292,5 +414,27 @@ impl Session {
             established: true,
             error: e.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_fingerprint;
+
+    #[test]
+    fn fingerprint_forms() {
+        let hex = "155e65693a25f79d2e4276ec96e9781531dc8275f9e201b0acf1fb6e4012a6c9";
+        let want = parse_fingerprint(hex).unwrap();
+        assert_eq!(want[0], 0x15);
+        assert_eq!(want[31], 0xc9);
+        // Upper case and colon-separated, as openssl x509 -fingerprint prints.
+        let colons: Vec<String> = hex
+            .as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap().to_uppercase())
+            .collect();
+        assert_eq!(parse_fingerprint(&colons.join(":")), Some(want));
+        assert_eq!(parse_fingerprint(&hex[..62]), None);
+        assert_eq!(parse_fingerprint(&format!("{}zz", &hex[..62])), None);
     }
 }

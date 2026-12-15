@@ -10,9 +10,11 @@ publish.workspace = true
 [dependencies]
 proxelo-snapshot.workspace = true
 hyper-util.workspace = true
+openssl.workspace = true
 prost.workspace = true
 proxelo-api.workspace = true
 tokio.workspace = true
+tokio-openssl.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
 tower.workspace = true
