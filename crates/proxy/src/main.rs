@@ -404,6 +404,7 @@ fn run(o: Options) -> Result<(), String> {
     let workers = start_workers(o.workers, o.kind).map_err(|e| e.to_string())?;
     let server = Server::new(Runtime::empty(), o.workers);
     let mut node = Node {
+        id: node_id.clone(),
         server,
         listeners: Listeners::new(workers.handles, o.kind == RuntimeKind::PerCore),
         lkg,
@@ -597,6 +598,9 @@ fn systemd_notify(state: &str) {
 
 /// The snapshot state of a running proxy.
 struct Node {
+    /// --node-id: listeners, streams and mail servers for other nodes are
+    /// not served here.
+    id: String,
     server: Arc<Server>,
     listeners: Listeners,
     lkg: PathBuf,
@@ -611,6 +615,17 @@ struct Node {
 }
 
 impl Node {
+    /// The runtime of `snap` as this node serves it.
+    fn build(
+        &self,
+        snap: &Snapshot,
+        resolved: &proxelo_snapshot::Resolved,
+    ) -> Result<Runtime, String> {
+        let mut rt = Runtime::build_with(snap, resolved).map_err(|e| e.to_string())?;
+        rt.for_node(snap, &self.id);
+        Ok(rt)
+    }
+
     /// Serves `snap`, resolving its `resolve` names now.
     fn install(&mut self, snap: Snapshot) -> Result<(), String> {
         let names = proxelo_server::resolve_names(&snap);
@@ -626,7 +641,7 @@ impl Node {
                 resolved.insert(k.clone(), v.clone());
             }
         }
-        let rt = Runtime::build_with(&snap, &resolved).map_err(|e| e.to_string())?;
+        let rt = self.build(&snap, &resolved)?;
         self.listeners
             .apply(&self.server, rt)
             .map_err(|e| e.to_string())?;
@@ -714,7 +729,7 @@ impl Apply for Node {
         let Some(snap) = &self.snap else {
             return;
         };
-        match Runtime::build_with(snap, &self.resolved) {
+        match self.build(snap, &self.resolved) {
             Ok(rt) => {
                 if let Err(e) = self.listeners.apply(&self.server, rt) {
                     eprintln!("discovered targets: {e}");
@@ -786,7 +801,7 @@ impl Apply for Node {
         if !changed {
             return;
         }
-        match Runtime::build_with(snap, &self.resolved) {
+        match self.build(snap, &self.resolved) {
             Ok(rt) => {
                 if let Err(e) = self.listeners.apply(&self.server, rt) {
                     eprintln!("re-resolved targets: {e}");

@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use h2::server::SendResponse;
 use h2::{RecvStream, SendStream};
@@ -69,7 +71,9 @@ pub(crate) async fn serve(
             Some((h, std::net::TcpStream::from(s)))
         });
     let mut builder = h2::server::Builder::new();
+    // RFC 8441: WebSocket over HTTP/2 opens with an extended CONNECT.
     builder
+        .enable_connect_protocol()
         .max_concurrent_streams(max_streams)
         .max_header_list_size(32 * 1024)
         .max_send_buffer_size(PIPE);
@@ -221,10 +225,26 @@ impl Drop for InFlight {
     }
 }
 
-/// Writes the request head an HTTP/1.1 client would send for `req`.
-fn head(req: &Request<RecvStream>, out: &mut Vec<u8>) -> bool {
+/// A WebSocket opened by extended CONNECT (RFC 8441).
+fn is_websocket(req: &Request<RecvStream>) -> bool {
+    req.method() == http::Method::CONNECT
+        && req
+            .extensions()
+            .get::<h2::ext::Protocol>()
+            .is_some_and(|p| p.as_str().eq_ignore_ascii_case("websocket"))
+}
+
+/// Writes the request head an HTTP/1.1 client would send for `req`. A
+/// WebSocket (`tunnel`) becomes the HTTP/1.1 opening handshake: GET with
+/// Upgrade and a fresh Sec-WebSocket-Key, so upstreams see what an
+/// HTTP/1.1 browser sends.
+fn head(req: &Request<RecvStream>, out: &mut Vec<u8>, tunnel: bool) -> bool {
     let target = req.uri().path_and_query().map_or("/", |p| p.as_str());
-    out.extend_from_slice(req.method().as_str().as_bytes());
+    out.extend_from_slice(if tunnel {
+        b"GET"
+    } else {
+        req.method().as_str().as_bytes()
+    });
     out.push(b' ');
     out.extend_from_slice(target.as_bytes());
     out.extend_from_slice(b" HTTP/1.1\r\n");
@@ -240,11 +260,24 @@ fn head(req: &Request<RecvStream>, out: &mut Vec<u8>) -> bool {
         // Connection-specific headers are not allowed in HTTP/2; h2 rejects
         // them already. Cookies split into several fields join again with
         // "; " (RFC 9113 §8.2.3) simply by being repeated.
+        if tunnel && name == http::header::SEC_WEBSOCKET_KEY {
+            continue;
+        }
         has_length |= name == http::header::CONTENT_LENGTH;
         out.extend_from_slice(name.as_str().as_bytes());
         out.extend_from_slice(b": ");
         out.extend_from_slice(value.as_bytes());
         out.extend_from_slice(b"\r\n");
+    }
+    if tunnel {
+        // The stream's DATA is the WebSocket itself, not a request body.
+        let mut key = [0u8; 16];
+        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key);
+        out.extend_from_slice(b"Upgrade: websocket\r\nSec-WebSocket-Key: ");
+        out.extend_from_slice(STANDARD.encode(key).as_bytes());
+        // One request per pipe here too, should it not switch.
+        out.extend_from_slice(b"\r\nConnection: Upgrade, close\r\n\r\n");
+        return false;
     }
     let chunked = !req.body().is_end_stream() && !has_length;
     if chunked {
@@ -271,9 +304,11 @@ async fn stream(
     respond: SendResponse<Bytes>,
 ) {
     let is_head = req.method() == http::Method::HEAD;
+    let tunnel = is_websocket(&req);
     let mut first = Vec::with_capacity(512);
-    let chunked = head(&req, &mut first);
-    let io = H2Io::new(first, req.into_body(), chunked, respond, is_head);
+    let chunked = head(&req, &mut first, tunnel);
+    let mut io = H2Io::new(first, req.into_body(), chunked, respond, is_head);
+    io.tunnel = tunnel;
     let mut c = Conn::new(Stream::h2(io), from.listener, from.local, from.peer);
     // A stream is a whole connection's worth of buffers for one request:
     // those of the worker's last stream are taken over instead of grown
@@ -396,6 +431,8 @@ pub(crate) struct H2Io {
     trailer: Vec<u8>,
     /// The response is complete; anything written after it is dropped.
     done: bool,
+    /// A WebSocket: a 101 opens the stream as a tunnel (RFC 8441).
+    tunnel: bool,
 }
 
 impl H2Io {
@@ -422,6 +459,7 @@ impl H2Io {
             dec: ChunkedDecoder::new(),
             trailer: Vec::new(),
             done: false,
+            tunnel: false,
         }
     }
 
@@ -469,6 +507,22 @@ impl H2Io {
     /// Sends the parsed response head `raw`.
     fn start(&mut self, raw: &[u8]) -> io::Result<()> {
         let status = self.resp.status;
+        if status == 101 && self.tunnel {
+            // Switched: a 200 opens the tunnel, whose bytes then go both
+            // ways as DATA until either side ends the stream. The accept
+            // value answered a key the client never sent.
+            let mut map = http::HeaderMap::new();
+            fill_headers(&mut map, &self.resp, raw);
+            map.remove(http::header::SEC_WEBSOCKET_ACCEPT);
+            self.resp.body = Body::Close;
+            return self.send_head(200, map);
+        }
+        if self.tunnel && (200..300).contains(&status) {
+            // Any other success would read as an open tunnel.
+            self.respond.send_reset(h2::Reason::CONNECT_ERROR);
+            self.done = true;
+            return Ok(());
+        }
         if status < 200 {
             // 103 Early Hints goes on (nginx early_hints, which the request
             // code decided); 100 Continue is not needed by HTTP/2 clients.

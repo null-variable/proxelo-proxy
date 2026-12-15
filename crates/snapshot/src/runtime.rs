@@ -2763,6 +2763,29 @@ impl Runtime {
         }
     }
 
+    /// Keeps only what `node` serves: listeners, streams and mail servers
+    /// that name other nodes lose their addresses, so they are neither
+    /// bound nor matched. `snap` is the snapshot this was built from; indexes
+    /// into it stay valid.
+    pub fn for_node(&mut self, snap: &ir::Snapshot, node: &str) {
+        let other = |nodes: &[String]| !nodes.is_empty() && !nodes.iter().any(|n| n == node);
+        for (l, ir) in self.listeners.iter_mut().zip(&snap.listeners) {
+            if other(&ir.nodes) {
+                l.addrs = Box::default();
+            }
+        }
+        for (s, ir) in self.streams.iter_mut().zip(&snap.streams) {
+            if other(&ir.nodes) {
+                s.addrs = Box::default();
+            }
+        }
+        for (m, ir) in self.mails.iter_mut().zip(&snap.mails) {
+            if other(&ir.nodes) {
+                m.addrs = Box::default();
+            }
+        }
+    }
+
     /// The listener bound to `addr`. Snapshots are small and a connection
     /// looks this up once per request, so a scan beats a map here.
     pub fn listener(&self, addr: SocketAddr) -> Option<&Listener> {
@@ -3541,6 +3564,40 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A node keeps the listeners for it and for every node; the others
+    /// lose their addresses, so the same address may serve two nodes.
+    #[test]
+    fn for_node_drops_other_nodes_addresses() {
+        let mut snap = snapshot(vec![site(vec![0, 1, 2], &["a"], vec![])], None);
+        let l = snap.listeners[0].clone();
+        snap.listeners = vec![
+            IrListener {
+                nodes: vec!["edge-1".into()],
+                ..l.clone()
+            },
+            IrListener {
+                nodes: vec!["edge-2".into(), "edge-3".into()],
+                backlog: 7,
+                ..l.clone()
+            },
+            IrListener {
+                address: "127.0.0.1:8081".into(),
+                ..l
+            },
+        ];
+        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        for (node, want) in [("edge-1", 0), ("edge-3", 7)] {
+            let mut rt = Runtime::build(&snap).unwrap();
+            rt.for_node(&snap, node);
+            assert_eq!(rt.listener(addr).unwrap().backlog, want, "{node}");
+            assert!(rt.listener("127.0.0.1:8081".parse().unwrap()).is_some());
+        }
+        let mut rt = Runtime::build(&snap).unwrap();
+        rt.for_node(&snap, "edge-9");
+        assert!(rt.listener(addr).is_none());
+        assert_eq!(rt.listeners.len(), 3, "indexes stay");
     }
 }
 

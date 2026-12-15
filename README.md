@@ -98,6 +98,9 @@ Both serve HTTP/1.1, and HTTP/2 and TLS on TLS listeners:
   same phases as HTTP/1.1 and HTTP/2.
 - HTTP/2 through ALPN (the `h2` crate) on TLS listeners. Each stream runs
   through the same phases, proxying, logs and metrics as HTTP/1.1.
+- WebSocket and other `Connection: upgrade` switches relayed after the
+  upstream's 101; over HTTP/2 a WebSocket opens with extended CONNECT
+  (RFC 8441) and reaches the upstream as an HTTP/1.1 Upgrade request.
 - Response and upstream request headers set, added or removed per route
   (nginx `add_header` with `always`, `proxy_set_header`,
   `proxy_hide_header`), with variables such as `$request_id` and `$scheme`.
@@ -200,7 +203,8 @@ node token instead of the socket:
 
 The certificate is pinned by its SHA-256 fingerprint; `PROXELO_NODE_TOKEN`
 can carry the token instead of the file, and `--node-id` must be the name the
-token was made for.
+token was made for. Listeners, streams and mail servers that name other
+nodes in the snapshot are not bound here.
 
 `check` builds the runtime form too, so it rejects anything `serve` would,
 including listener and target addresses that do not resolve.

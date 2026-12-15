@@ -647,11 +647,11 @@ impl Conn {
     /// The Upgrade value of a request asking to switch protocols
     /// (`Connection: upgrade`, as WebSocket does) that can be passed on: a
     /// main HTTP/1.1 request on its own connection, without a body, not
-    /// filling a cache.
+    /// filling a cache. Over HTTP/2 only a WebSocket's extended CONNECT
+    /// arrives with these fields; the stream layer wrote them.
     fn upgrade_request(&self) -> Option<proxelo_http1::Span> {
         let x = &self.x;
         if x.req.version != Version::Http11
-            || x.h2
             || x.h3
             || x.is_sub()
             || x.req.body != Body::None

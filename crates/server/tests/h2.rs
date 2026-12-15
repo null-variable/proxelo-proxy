@@ -519,3 +519,119 @@ async fn reset_mid_response() {
         assert_eq!(&d[..], b"ok");
     }
 }
+
+/// An HTTP/1.1 WebSocket upstream: answers the Upgrade with 101, then
+/// echoes what arrives in upper case. Sends the request head it saw first.
+fn websocket_upstream() -> (SocketAddr, std::sync::mpsc::Receiver<String>) {
+    use std::io::{Read, Write};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 4096];
+                let end = loop {
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                        _ => return,
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let _ = tx.send(head);
+                let _ = s.write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: abc\r\nX-Up: 1\r\n\r\n",
+                );
+                let mut rest = buf[end..].to_vec();
+                loop {
+                    if !rest.is_empty() {
+                        if s.write_all(&rest.to_ascii_uppercase()).is_err() {
+                            return;
+                        }
+                        rest.clear();
+                    }
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => rest.extend_from_slice(&b[..n]),
+                        _ => return,
+                    }
+                }
+            });
+        }
+    });
+    (addr, rx)
+}
+
+/// RFC 8441: a WebSocket opened by extended CONNECT reaches an HTTP/1.1
+/// upstream as an Upgrade request, and the stream carries its bytes.
+#[tokio::test]
+async fn websocket_over_extended_connect() {
+    let (up, heads) = websocket_upstream();
+    let (mut send, _conn) = connect(start(up, 0)).await;
+    // The server's SETTINGS, which allow extended CONNECT, have arrived once
+    // a stream was answered.
+    send = send.ready().await.unwrap();
+    let (resp, _) = send.send_request(get(), true).unwrap();
+    resp.await.unwrap();
+    let _ = heads.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut send = send.ready().await.unwrap();
+    assert!(send.is_extended_connect_protocol_enabled());
+    let req = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri("https://example.com/chat?room=1")
+        .extension(h2::ext::Protocol::from_static("websocket"))
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-protocol", "chat")
+        .body(())
+        .unwrap();
+    let (resp, mut body) = send.send_request(req, false).unwrap();
+    let resp = resp.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-up"], "1");
+    assert!(!resp.headers().contains_key("sec-websocket-accept"));
+    let head = heads.recv_timeout(Duration::from_secs(5)).unwrap();
+    let lower = head.to_lowercase();
+    assert!(head.starts_with("GET /chat?room=1 HTTP/1.1\r\n"), "{head}");
+    assert!(lower.contains("\r\nupgrade: websocket\r\n"), "{head}");
+    assert!(lower.contains("\r\nconnection: upgrade\r\n"), "{head}");
+    assert!(lower.contains("\r\nsec-websocket-key: "), "{head}");
+    assert!(
+        lower.contains("\r\nsec-websocket-version: 13\r\n"),
+        "{head}"
+    );
+    assert!(
+        lower.contains("\r\nsec-websocket-protocol: chat\r\n"),
+        "{head}"
+    );
+    let mut down = resp.into_body();
+    for msg in [&b"hello"[..], b"second frame"] {
+        body.send_data(Bytes::copy_from_slice(msg), false).unwrap();
+        let mut got = Vec::new();
+        while got.len() < msg.len() {
+            let d = tokio::time::timeout(Duration::from_secs(5), down.data())
+                .await
+                .expect("echo arrives")
+                .unwrap()
+                .unwrap();
+            let _ = down.flow_control().release_capacity(d.len());
+            got.extend_from_slice(&d);
+        }
+        assert_eq!(got, msg.to_ascii_uppercase());
+    }
+    // The client ending its side ends the tunnel.
+    body.send_data(Bytes::new(), true).unwrap();
+    loop {
+        let end = tokio::time::timeout(Duration::from_secs(5), down.data())
+            .await
+            .expect("the stream ends");
+        match end {
+            Some(Ok(d)) => assert!(d.is_empty(), "{d:?}"),
+            _ => break,
+        }
+    }
+}
