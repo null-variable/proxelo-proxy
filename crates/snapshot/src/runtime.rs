@@ -2765,10 +2765,14 @@ impl Runtime {
 
     /// Keeps only what `node` serves: listeners, streams and mail servers
     /// that name other nodes lose their addresses, so they are neither
-    /// bound nor matched. `snap` is the snapshot this was built from; indexes
-    /// into it stay valid.
+    /// bound nor matched. A node ID "<name>/<member>" is a member of pool
+    /// `name` and serves what names `name`, as replicas of one Deployment
+    /// do. `snap` is the snapshot this was built from; indexes into it stay
+    /// valid.
     pub fn for_node(&mut self, snap: &ir::Snapshot, node: &str) {
-        let other = |nodes: &[String]| !nodes.is_empty() && !nodes.iter().any(|n| n == node);
+        let pool = node.split_once('/').map_or(node, |(p, _)| p);
+        let other =
+            |nodes: &[String]| !nodes.is_empty() && !nodes.iter().any(|n| n == node || n == pool);
         for (l, ir) in self.listeners.iter_mut().zip(&snap.listeners) {
             if other(&ir.nodes) {
                 l.addrs = Box::default();
@@ -3594,6 +3598,10 @@ mod tests {
             assert_eq!(rt.listener(addr).unwrap().backlog, want, "{node}");
             assert!(rt.listener("127.0.0.1:8081".parse().unwrap()).is_some());
         }
+        // A member of pool edge-1 serves edge-1's listener.
+        let mut rt = Runtime::build(&snap).unwrap();
+        rt.for_node(&snap, "edge-1/7f9c");
+        assert_eq!(rt.listener(addr).unwrap().backlog, 0);
         let mut rt = Runtime::build(&snap).unwrap();
         rt.for_node(&snap, "edge-9");
         assert!(rt.listener(addr).is_none());

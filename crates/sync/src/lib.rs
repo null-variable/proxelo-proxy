@@ -106,7 +106,33 @@ pub struct Remote {
     /// Lowercase hex SHA-256 of the control plane's certificate.
     pub fingerprint: [u8; 32],
     /// Node token, "id.secret", sent as a bearer token.
-    pub token: String,
+    pub token: Token,
+}
+
+/// Where the node token comes from.
+#[derive(Clone, Debug)]
+pub enum Token {
+    Fixed(String),
+    /// Read on every connect, so a token replaced in the file (as a mounted
+    /// Kubernetes Secret is) takes effect on the next reconnect.
+    File(std::path::PathBuf),
+}
+
+impl Token {
+    /// The current token, checked for the "<id>.<secret>" form.
+    pub fn read(&self) -> Result<String, String> {
+        let t = match self {
+            Token::Fixed(t) => t.clone(),
+            Token::File(p) => {
+                std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?
+            }
+        };
+        let t = t.trim().to_owned();
+        if !t.contains('.') {
+            return Err("the node token has the form <id>.<secret>".into());
+        }
+        Ok(t)
+    }
 }
 
 /// Parses a lowercase or uppercase hex SHA-256 fingerprint, with or without
@@ -223,7 +249,8 @@ impl Client {
         tx.send(hello).await.map_err(Session::before)?;
         let mut request = tonic::Request::new(ReceiverStream::new(rx));
         if let Control::Remote(r) = &self.control {
-            let bearer = format!("Bearer {}", r.token)
+            let token = r.token.read().map_err(Session::before)?;
+            let bearer = format!("Bearer {token}")
                 .parse()
                 .map_err(|_| Session::before("the node token is not a valid header value"))?;
             request.metadata_mut().insert("authorization", bearer);
@@ -420,6 +447,21 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::parse_fingerprint;
+
+    #[test]
+    fn token_file_is_read_each_time() {
+        let path = std::env::temp_dir().join(format!("proxelo-token-{}", std::process::id()));
+        std::fs::write(&path, "node_a.one\n").unwrap();
+        let t = super::Token::File(path.clone());
+        assert_eq!(t.read().unwrap(), "node_a.one");
+        std::fs::write(&path, "node_b.two").unwrap();
+        assert_eq!(t.read().unwrap(), "node_b.two");
+        std::fs::write(&path, "nodot").unwrap();
+        assert!(t.read().is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(t.read().is_err());
+        assert_eq!(super::Token::Fixed(" x.y ".into()).read().unwrap(), "x.y");
+    }
 
     #[test]
     fn fingerprint_forms() {

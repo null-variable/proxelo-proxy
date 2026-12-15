@@ -353,14 +353,14 @@ fn control(o: &Options) -> Result<(proxelo_sync::Control, String), String> {
         .fingerprint
         .ok_or("--control needs --control-fingerprint")?;
     let token = match &o.token_file {
-        Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
-        None => std::env::var("PROXELO_NODE_TOKEN")
-            .map_err(|_| "--control needs a node token: --node-token-file or PROXELO_NODE_TOKEN")?,
+        Some(p) => proxelo_sync::Token::File(p.clone()),
+        None => proxelo_sync::Token::Fixed(std::env::var("PROXELO_NODE_TOKEN").map_err(
+            |_| "--control needs a node token: --node-token-file or PROXELO_NODE_TOKEN",
+        )?),
     };
-    let token = token.trim().to_owned();
-    if !token.contains('.') {
-        return Err("the node token has the form <id>.<secret>".into());
-    }
+    // Fail at start on a missing or malformed token; later reads happen on
+    // each reconnect.
+    token.read()?;
     let remote = proxelo_sync::Remote {
         addr: addr.clone(),
         fingerprint,
@@ -942,6 +942,14 @@ fn start_metrics(
                 let line = buf[..n].split(|&c| c == b'\r').next().unwrap_or_default();
                 let (status, body) = if line.starts_with(b"GET /metrics ") {
                     ("200 OK", proxelo_server::metrics::render(&server))
+                } else if line.starts_with(b"GET /ready ") {
+                    // Ready once a snapshot from the control plane, or the
+                    // last-known-good one, serves.
+                    if server.active().rt.revision > 0 {
+                        ("200 OK", "ready\n".to_owned())
+                    } else {
+                        ("503 Service Unavailable", "no snapshot yet\n".to_owned())
+                    }
                 } else {
                     ("404 Not Found", String::new())
                 };

@@ -119,7 +119,8 @@ Both serve HTTP/1.1, and HTTP/2 and TLS on TLS listeners:
 - Prometheus metrics on `--metrics` (default `127.0.0.1:9145/metrics`):
   requests and latency per site and route, upstream responses, failures,
   latency and health per target, connections, TLS handshake errors and
-  snapshot swaps. Counters survive swaps.
+  snapshot swaps. Counters survive swaps. `GET /ready` on the same port
+  answers 200 once a snapshot serves, 503 before, for readiness probes.
 - Binary upgrades without dropping connections, as nginx's USR2: on SIGUSR2
   (or when a new binary is started by hand on the same `--data`) the new
   process takes the listening sockets from the running one over
@@ -202,9 +203,12 @@ node token instead of the socket:
 ```
 
 The certificate is pinned by its SHA-256 fingerprint; `PROXELO_NODE_TOKEN`
-can carry the token instead of the file, and `--node-id` must be the name the
-token was made for. Listeners, streams and mail servers that name other
-nodes in the snapshot are not bound here.
+can carry the token instead of the file, which is read again on every
+reconnect, so a replaced token takes effect without a restart. `--node-id`
+must be the name the token was made for, or `<name>/<member>` for one of
+several proxies sharing it (replicas of a Deployment); these serve what
+names `<name>`. Listeners, streams and mail servers that name other nodes in
+the snapshot are not bound here.
 
 `check` builds the runtime form too, so it rejects anything `serve` would,
 including listener and target addresses that do not resolve.
