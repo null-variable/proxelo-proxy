@@ -104,7 +104,7 @@ pub struct Remote {
     /// host:port of the node port.
     pub addr: String,
     /// Lowercase hex SHA-256 of the control plane's certificate.
-    pub fingerprint: [u8; 32],
+    pub fingerprint: Fingerprint,
     /// Node token, "id.secret", sent as a bearer token.
     pub token: Token,
 }
@@ -132,6 +132,29 @@ impl Token {
             return Err("the node token has the form <id>.<secret>".into());
         }
         Ok(t)
+    }
+}
+
+/// The control plane certificate's SHA-256.
+#[derive(Clone, Debug)]
+pub enum Fingerprint {
+    Fixed([u8; 32]),
+    /// Read on every connect, like [`Token::File`], so a node port
+    /// certificate replaced together with its Secret is trusted on the next
+    /// reconnect without a restart.
+    File(std::path::PathBuf),
+}
+
+impl Fingerprint {
+    pub fn read(&self) -> Result<[u8; 32], String> {
+        match self {
+            Fingerprint::Fixed(f) => Ok(*f),
+            Fingerprint::File(p) => {
+                let s = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                parse_fingerprint(s.trim())
+                    .ok_or_else(|| format!("{}: not a SHA-256 fingerprint", p.display()))
+            }
+        }
     }
 }
 
@@ -207,7 +230,7 @@ impl Client {
                     .await
             }
             Control::Remote(r) => {
-                let tls = pinned(r.fingerprint).map_err(|e| e.to_string())?;
+                let tls = pinned(r.fingerprint.read()?).map_err(|e| e.to_string())?;
                 let addr = r.addr.clone();
                 endpoint
                     .connect_with_connector(service_fn(move |_: Uri| {
@@ -446,7 +469,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_fingerprint;
+    use super::{Fingerprint, parse_fingerprint};
 
     #[test]
     fn token_file_is_read_each_time() {
@@ -461,6 +484,22 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(t.read().is_err());
         assert_eq!(super::Token::Fixed(" x.y ".into()).read().unwrap(), "x.y");
+    }
+
+    #[test]
+    fn fingerprint_file_is_read_each_time() {
+        let path = std::env::temp_dir().join(format!("proxelo-fp-{}", std::process::id()));
+        let a = "155e65693a25f79d2e4276ec96e9781531dc8275f9e201b0acf1fb6e4012a6c9";
+        let b = "255e65693a25f79d2e4276ec96e9781531dc8275f9e201b0acf1fb6e4012a6c9";
+        let f = Fingerprint::File(path.clone());
+        std::fs::write(&path, format!("{a}\n")).unwrap();
+        assert_eq!(f.read().unwrap(), parse_fingerprint(a).unwrap());
+        std::fs::write(&path, b).unwrap();
+        assert_eq!(f.read().unwrap(), parse_fingerprint(b).unwrap());
+        std::fs::write(&path, "zz").unwrap();
+        assert!(f.read().is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(f.read().is_err());
     }
 
     #[test]

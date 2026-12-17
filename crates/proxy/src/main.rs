@@ -38,6 +38,9 @@ run options:
   --control-fingerprint <sha256>
                       SHA-256 of the control plane's node port certificate,
                       as shown with the node token
+  --control-fingerprint-file <path>
+                      file holding that SHA-256, read again on each
+                      reconnect; replaces --control-fingerprint
   --node-token-file <path>
                       file holding the node token; or set
                       PROXELO_NODE_TOKEN. With --control, --node-id is
@@ -77,7 +80,7 @@ struct Options {
     data: PathBuf,
     socket: PathBuf,
     control: Option<String>,
-    fingerprint: Option<[u8; 32]>,
+    fingerprint: Option<proxelo_sync::Fingerprint>,
     token_file: Option<PathBuf>,
     node_id: Option<String>,
     drain: std::time::Duration,
@@ -167,7 +170,12 @@ fn parse_options(mut opts: &[&str], run: bool) -> Option<Options> {
             "--socket" if run => o.socket = PathBuf::from(value),
             "--control" if run => o.control = Some((*value).to_owned()),
             "--control-fingerprint" if run => {
-                o.fingerprint = Some(proxelo_sync::parse_fingerprint(value)?)
+                o.fingerprint = Some(proxelo_sync::Fingerprint::Fixed(
+                    proxelo_sync::parse_fingerprint(value)?,
+                ))
+            }
+            "--control-fingerprint-file" if run => {
+                o.fingerprint = Some(proxelo_sync::Fingerprint::File(PathBuf::from(value)))
             }
             "--node-token-file" if run => o.token_file = Some(PathBuf::from(value)),
             "--node-id" if run && !value.is_empty() => o.node_id = Some((*value).to_owned()),
@@ -340,7 +348,7 @@ fn describe(o: &Options) -> String {
 fn control(o: &Options) -> Result<(proxelo_sync::Control, String), String> {
     let Some(addr) = &o.control else {
         if o.fingerprint.is_some() || o.token_file.is_some() {
-            return Err("--control-fingerprint and --node-token-file need --control".into());
+            return Err("--control-fingerprint(-file) and --node-token-file need --control".into());
         }
         let node_id = o.node_id.clone().unwrap_or_else(hostname);
         return Ok((proxelo_sync::Control::Socket(o.socket.clone()), node_id));
@@ -351,7 +359,8 @@ fn control(o: &Options) -> Result<(proxelo_sync::Control, String), String> {
         .ok_or("--control needs --node-id: the name the node token was made for")?;
     let fingerprint = o
         .fingerprint
-        .ok_or("--control needs --control-fingerprint")?;
+        .clone()
+        .ok_or("--control needs --control-fingerprint or --control-fingerprint-file")?;
     let token = match &o.token_file {
         Some(p) => proxelo_sync::Token::File(p.clone()),
         None => proxelo_sync::Token::Fixed(std::env::var("PROXELO_NODE_TOKEN").map_err(
@@ -361,6 +370,7 @@ fn control(o: &Options) -> Result<(proxelo_sync::Control, String), String> {
     // Fail at start on a missing or malformed token; later reads happen on
     // each reconnect.
     token.read()?;
+    fingerprint.read()?;
     let remote = proxelo_sync::Remote {
         addr: addr.clone(),
         fingerprint,
