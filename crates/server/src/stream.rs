@@ -766,12 +766,41 @@ impl Server {
                     return;
                 }
             }
-            // nginx stream realip.
-            if let Some(h) = x.proxy
-                && s.real_ip_from.iter().any(|c| c.contains(peer.ip()))
-            {
-                x.peer = h.src;
-            }
+        }
+        self.serve_stream(active, si, stream, x, passes).await;
+    }
+
+    /// Serves a TLS connection an HTTP listener left to its passthrough
+    /// stream `si`, with the PROXY protocol header the listener read.
+    pub(crate) async fn passthrough(
+        self: Arc<Self>,
+        active: Arc<Active>,
+        si: usize,
+        stream: TcpStream,
+        local: SocketAddr,
+        peer: SocketAddr,
+        proxy: Option<crate::pp::Header>,
+    ) {
+        let mut x = exchange(&active, local, peer, false);
+        x.proxy = proxy;
+        self.serve_stream(active, si, stream, x, 0).await;
+    }
+
+    async fn serve_stream(
+        self: Arc<Self>,
+        active: Arc<Active>,
+        si: usize,
+        stream: TcpStream,
+        mut x: Exchange,
+        passes: u8,
+    ) {
+        let s = &active.rt.streams[si];
+        let peer = x.peer;
+        // nginx stream realip.
+        if let Some(h) = x.proxy
+            && s.real_ip_from.iter().any(|c| c.contains(peer.ip()))
+        {
+            x.peer = h.src;
         }
         match tcp_session(&active, si, stream, &mut x).await {
             Ended::Status(status) => finish(&active, s, &mut x, status),
@@ -1067,6 +1096,30 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
     ss.upstream_received += down_n;
     x.sent.bytes += down_n;
     Ended::Status(200)
+}
+
+/// The SNI name of the ClientHello `stream` starts with, peeked so the
+/// bytes stay for whoever serves it. None: not TLS, no name, or nothing
+/// complete within `limit`.
+pub(crate) async fn peek_server_name(stream: &TcpStream, limit: Duration) -> Option<Vec<u8>> {
+    let check = async {
+        let mut buf = vec![0u8; PREREAD_MAX];
+        loop {
+            let n = stream.peek(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            match client_hello(&buf[..n]) {
+                Hello::Partial if n < PREREAD_MAX => {}
+                Hello::Done { name, .. } if !name.is_empty() => return Some(name),
+                _ => return None,
+            }
+            // peek leaves the socket readable: wait a moment for more.
+            stream.readable().await.ok()?;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(limit, check).await.ok().flatten()
 }
 
 /// A pass address: an IP address and port, IPv6 in brackets.

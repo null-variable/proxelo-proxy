@@ -383,6 +383,9 @@ pub struct Listener {
     pub quic: Quic,
     /// How request heads are read on this listener.
     pub head: RequestHead,
+    /// Index into `streams` of the TLS passthrough stream: a connection
+    /// whose SNI name one of its routes matches goes to it untouched.
+    pub passthrough: Option<u32>,
     hosts: Hosts,
     /// The site answering requests whose host matches no site. nginx uses the
     /// first server of a listen socket when none is marked default.
@@ -1680,7 +1683,12 @@ fn stream(
     } else {
         StreamContent::Proxy
     };
-    let addrs = resolve(&s.address).map_err(|e| err(format!("{at}.address"), e))?;
+    // Without an address only a listener's passthrough reaches it.
+    let addrs = if s.address.is_empty() {
+        Box::default()
+    } else {
+        resolve(&s.address).map_err(|e| err(format!("{at}.address"), e))?
+    };
     let routes = s
         .routes
         .iter()
@@ -1812,6 +1820,7 @@ impl Runtime {
                 http3: l.http3,
                 quic: Quic::build(l.quic.as_ref()),
                 head: RequestHead::build(l.head.as_ref()),
+                passthrough: l.passthrough,
                 hosts: Hosts::default(),
                 default_site: l.default_site,
             });

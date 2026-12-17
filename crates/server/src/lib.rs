@@ -312,6 +312,23 @@ impl Server {
                 active = self.active();
             }
         }
+        // TLS passthrough: a ClientHello whose SNI name a route of the
+        // listener's passthrough stream matches is that stream's to serve.
+        if let Some(si) = index.and_then(|i| active.rt.listeners[i].passthrough) {
+            let si = si as usize;
+            drop(active);
+            let name = stream::peek_server_name(&stream, HANDSHAKE_TIMEOUT).await;
+            active = self.active();
+            let still = active.rt.listener(addr).and_then(|l| l.passthrough);
+            if let Some(name) = name
+                && still == Some(si as u32)
+                && matches!(active.rt.streams[si].route(Some(&name)), Ok(Some(_)))
+            {
+                self.passthrough(active, si, stream, local, peer, proxy)
+                    .await;
+                return;
+            }
+        }
         let acceptor = index.and_then(|i| active.tls[i].as_ref());
         let listener_tls = index.and_then(|i| active.rt.listeners[i].tls.as_ref());
         let client_auth = listener_tls

@@ -751,6 +751,86 @@ fn stream_read(addr: SocketAddr) -> String {
     out
 }
 
+/// A TLS listener's passthrough: a ClientHello whose SNI name a route of
+/// the stream matches reaches the backend untouched, which then does the
+/// handshake; other names and none terminate TLS here. A stream route
+/// without names would take every connection.
+#[test]
+fn listener_passthrough() {
+    let up = alpn_upstream();
+    let addr = common::free_addr();
+    let snap = ir::Snapshot {
+        revision: 1,
+        listeners: vec![Listener {
+            address: addr.to_string(),
+            tls: Some(ListenerTls {
+                default_certificate: Some(0),
+                ..Default::default()
+            }),
+            passthrough: Some(0),
+            ..Default::default()
+        }],
+        sites: vec![Site {
+            listeners: vec![0],
+            hostnames: hosts(&["example.com"]),
+            certificates: vec![0],
+            routes: vec![ret("terminated")],
+            ..Default::default()
+        }],
+        streams: vec![ir::Stream {
+            ssl_preread: true,
+            routes: vec![ir::StreamRoute {
+                server_names: vec![HostMatch {
+                    kind: host_match::Kind::Wildcard as i32,
+                    value: "*.pass.test".into(),
+                }],
+                upstream: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        upstreams: vec![Upstream {
+            targets: vec![Target {
+                address: up.to_string(),
+                weight: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        certificates: vec![certificate()],
+        ..Default::default()
+    };
+    start(&snap);
+    let c = connector().build();
+    let handshake = |sni: Option<&str>| {
+        let mut c = connector();
+        c.set_alpn_protos(b"\x02p1").unwrap();
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut s = ssl_for(&c.build(), sni).connect(tcp).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    };
+    // The backend answered the handshake: it names the ALPN it took.
+    assert_eq!(handshake(Some("a.pass.test")), "TLSv1.3 p1");
+    let got = get(addr, ssl_for(&c, Some("example.com")), "example.com").unwrap();
+    assert!(got.ends_with("terminated"), "{got}");
+    let got = get(addr, ssl_for(&c, None), "example.com").unwrap();
+    assert!(got.ends_with("terminated"), "{got}");
+
+    let mut bad = snap.clone();
+    bad.listeners[0].tls = None;
+    let e = proxelo_snapshot::validate(&bad).unwrap_err().to_string();
+    assert!(e.contains("listeners[0].passthrough: requires tls"), "{e}");
+    let mut bad = snap.clone();
+    bad.streams[0].ssl_preread = false;
+    let e = proxelo_snapshot::validate(&bad).unwrap_err().to_string();
+    assert!(e.contains("needs a TCP stream with ssl_preread"), "{e}");
+    bad.listeners[0].passthrough = Some(1);
+    let e = proxelo_snapshot::validate(&bad).unwrap_err().to_string();
+    assert!(e.contains("no such stream"), "{e}");
+}
+
 /// Stream proxy_ssl_alpn offers its list; proxy_ssl_conf_command applies
 /// after the other upstream TLS settings.
 #[test]
