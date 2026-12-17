@@ -319,7 +319,22 @@ impl Server {
             .map(|c| c.mode);
         let early_data = listener_tls.is_some_and(|t| t.early_data);
         let Some(acceptor) = acceptor else {
+            let head_timeout = index.map(|i| active.rt.listeners[i].head.timeout);
             drop(active);
+            // A client that opens with the HTTP/2 preface speaks HTTP/2
+            // without TLS (h2c prior knowledge, as gRPC clients do).
+            if let Some(limit) = head_timeout {
+                match h2c_preface(&stream, limit).await {
+                    Some(true) => {
+                        h2::serve(self, addr, stream, local, peer, None, proxy).await;
+                        return;
+                    }
+                    Some(false) => {}
+                    // Nothing within client_header_timeout: closed, as
+                    // the HTTP/1.1 head read would have.
+                    None => return,
+                }
+            }
             let me = self.clone();
             let mut c = conn::Conn::new(io::Stream::tcp(stream), addr, local, peer);
             c.x.proxy = proxy;
@@ -351,7 +366,7 @@ impl Server {
         match tls.ssl().selected_alpn_protocol() {
             Some(b"h2") => {
                 let tls = io::Prefixed::new(early, tls);
-                h2::serve(self, addr, tls, local, peer, info, proxy).await;
+                h2::serve(self, addr, tls, local, peer, Some(info), proxy).await;
             }
             // A TLS-ALPN-01 validation only needs the handshake.
             Some(b"acme-tls/1") => {}
@@ -365,6 +380,32 @@ impl Server {
             }
         }
     }
+}
+
+/// The client preface of HTTP/2 (RFC 9113 3.4).
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Peeks whether the client opens with the HTTP/2 preface, waiting up to
+/// `limit` for as many bytes as it needs to tell. An HTTP/1.x request
+/// differs within its first bytes, so this costs it nothing. None: the
+/// client sent nothing to tell by in time, or the socket failed.
+async fn h2c_preface(stream: &tokio::net::TcpStream, limit: Duration) -> Option<bool> {
+    let check = async {
+        let mut buf = [0u8; H2_PREFACE.len()];
+        loop {
+            let n = stream.peek(&mut buf).await.ok()?;
+            if n == 0 || buf[..n] != H2_PREFACE[..n] {
+                return Some(false);
+            }
+            if n == H2_PREFACE.len() {
+                return Some(true);
+            }
+            // A partial match: wait for more of it.
+            stream.readable().await.ok()?;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(limit, check).await.ok().flatten()
 }
 
 /// nginx listen so_keepalive on an accepted connection.

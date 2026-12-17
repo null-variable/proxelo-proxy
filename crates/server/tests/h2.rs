@@ -635,3 +635,83 @@ async fn websocket_over_extended_connect() {
         }
     }
 }
+
+/// A plain listener serves HTTP/2 to a client that opens with the preface
+/// (h2c prior knowledge, as gRPC clients do) and HTTP/1.1 to the rest.
+#[tokio::test]
+async fn cleartext_prior_knowledge() {
+    let (up, _) = slow_upstream(Duration::ZERO);
+    let addr = common::free_addr();
+    let snap = ir::Snapshot {
+        revision: 1,
+        listeners: vec![Listener {
+            address: addr.to_string(),
+            ..Default::default()
+        }],
+        sites: vec![Site {
+            listeners: vec![0],
+            routes: vec![Route {
+                path: Some(PathMatch {
+                    kind: path_match::Kind::Prefix as i32,
+                    value: "/".into(),
+                }),
+                action: Some(Action {
+                    kind: Some(action::Kind::Proxy(ProxyAction {
+                        upstream: 0,
+                        ..Default::default()
+                    })),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        upstreams: vec![Upstream {
+            targets: vec![Target {
+                address: up.to_string(),
+                weight: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    proxelo_snapshot::validate(&snap).unwrap();
+    let server = Server::new(Runtime::empty(), 2);
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut listeners = Listeners::new(vec![workers.handle().clone()], false);
+    listeners
+        .apply(&server, Runtime::build(&snap).unwrap())
+        .unwrap();
+    std::mem::forget(listeners);
+    std::mem::forget(workers);
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (mut send, conn) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(conn);
+    for _ in 0..2 {
+        send = send.ready().await.unwrap();
+        let req = http::Request::get("http://example.com/").body(()).unwrap();
+        let (resp, _) = send.send_request(req, true).unwrap();
+        let resp = resp.await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let data = resp.into_body().data().await.unwrap().unwrap();
+        assert_eq!(&data[..], b"ok");
+    }
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    tcp.read_to_end(&mut out).await.unwrap();
+    assert!(
+        out.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+}

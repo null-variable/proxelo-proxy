@@ -1,4 +1,6 @@
-//! HTTP/2 on TLS listeners, with the `h2` crate.
+//! HTTP/2 with the `h2` crate: on TLS listeners by ALPN, and on plain ones
+//! for clients that open with the HTTP/2 preface (h2c prior knowledge, as
+//! gRPC clients do).
 //!
 //! Each stream is served by the same request code as HTTP/1.1: a [`Conn`]
 //! reads the stream as an HTTP/1.1 request and writes an HTTP/1.1 response,
@@ -37,14 +39,32 @@ const TLS_RECORD: usize = 16 * 1024;
 /// The response head of a stream must fit, as for upstream heads.
 const MAX_HEAD: usize = 64 * 1024;
 
+/// The connection HTTP/2 runs on: TLS, or plain TCP.
+pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    fn tcp(&self) -> &TcpStream;
+}
+
+impl Transport for crate::io::Prefixed<SslStream<TcpStream>> {
+    fn tcp(&self) -> &TcpStream {
+        self.inner_ref().get_ref()
+    }
+}
+
+impl Transport for TcpStream {
+    fn tcp(&self) -> &TcpStream {
+        self
+    }
+}
+
 /// Serves an HTTP/2 connection until the client or the server ends it.
-pub(crate) async fn serve(
+/// `info` is None on a plain connection.
+pub(crate) async fn serve<T: Transport>(
     server: Arc<Server>,
     listener: SocketAddr,
-    tls: crate::io::Prefixed<SslStream<TcpStream>>,
+    tls: T,
     local: SocketAddr,
     peer: SocketAddr,
-    info: TlsInfo,
+    info: Option<TlsInfo>,
     proxy: Option<crate::pp::Header>,
 ) {
     // nginx http2_max_concurrent_streams, and keepalive_requests, which
@@ -54,7 +74,9 @@ pub(crate) async fn serve(
         let active = server.active();
         let rt = &active.rt;
         let l = rt.listener(listener);
-        let name = (!info.server_name.is_empty()).then_some(&*info.server_name);
+        let name = info
+            .as_ref()
+            .and_then(|i| (!i.server_name.is_empty()).then_some(&*i.server_name));
         let http = l
             .and_then(|l| l.site(name).ok().flatten())
             .map(|s| Arc::clone(&rt.sites[s as usize].http));
@@ -65,9 +87,7 @@ pub(crate) async fn serve(
     let linger = http
         .filter(|h| h.lingering_close != LingeringClose::Off)
         .and_then(|h| {
-            let s = socket2::SockRef::from(tls.inner_ref().get_ref())
-                .try_clone()
-                .ok()?;
+            let s = socket2::SockRef::from(tls.tcp()).try_clone().ok()?;
             Some((h, std::net::TcpStream::from(s)))
         });
     let mut builder = h2::server::Builder::new();
@@ -107,15 +127,14 @@ pub(crate) async fn serve(
     }
 }
 
-type H2Conn =
-    h2::server::Connection<tokio::io::BufWriter<crate::io::Prefixed<SslStream<TcpStream>>>, Bytes>;
+type H2Conn<T> = h2::server::Connection<tokio::io::BufWriter<T>, Bytes>;
 
 /// Takes the streams of `conn` until it ends; `addrs` is the listener,
 /// local and peer address.
-async fn accept(
-    conn: &mut H2Conn,
+async fn accept<T: Transport>(
+    conn: &mut H2Conn<T>,
     server: &Arc<Server>,
-    info: &TlsInfo,
+    info: &Option<TlsInfo>,
     addrs: (SocketAddr, SocketAddr, SocketAddr),
     proxy: Option<crate::pp::Header>,
     max_streams: u32,
@@ -293,7 +312,7 @@ struct From {
     listener: SocketAddr,
     local: SocketAddr,
     peer: SocketAddr,
-    info: TlsInfo,
+    info: Option<TlsInfo>,
     proxy: Option<crate::pp::Header>,
 }
 
@@ -314,7 +333,7 @@ async fn stream(
     // those of the worker's last stream are taken over instead of grown
     // anew, and given back when this one ends.
     SPARE.with_borrow_mut(|s| s.lend(&mut c));
-    c.x.tls = Some(from.info);
+    c.x.tls = from.info;
     c.x.proxy = from.proxy;
     c.x.h2 = true;
     // Each stream is a new connection: room for a typical head and small
