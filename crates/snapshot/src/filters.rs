@@ -207,17 +207,34 @@ pub struct Userid {
 #[derive(Debug)]
 pub struct Mirror {
     pub uris: Box<[Box<[u8]>]>,
+    /// Routes the copy starts in, with the share of requests copied in
+    /// hundredths of a percent (`None`: every one).
+    pub routes: Box<[(u32, Option<u32>)]>,
     pub request_body: bool,
 }
 
-pub(crate) fn mirror(m: &ir::Mirror) -> Result<Mirror, Invalid> {
+/// `named_base` is where the site's named routes start among its routes.
+pub(crate) fn mirror(m: &ir::Mirror, named_base: u32) -> Result<Mirror, Invalid> {
     for (i, u) in m.uris.iter().enumerate() {
         if !u.starts_with('/') || u.bytes().any(|c| c <= b' ' || c == 0x7f) {
             return Err((format!("uris[{i}]"), "must be a path".into()));
         }
     }
+    for (i, r) in m.routes.iter().enumerate() {
+        if r.basis_points.is_some_and(|b| b > 10_000) {
+            return Err((
+                format!("routes[{i}].basis_points"),
+                "must be at most 10000".into(),
+            ));
+        }
+    }
     Ok(Mirror {
         uris: m.uris.iter().map(|u| u.as_bytes().into()).collect(),
+        routes: m
+            .routes
+            .iter()
+            .map(|r| (named_base + r.named, r.basis_points))
+            .collect(),
         request_body: m.request_body,
     })
 }

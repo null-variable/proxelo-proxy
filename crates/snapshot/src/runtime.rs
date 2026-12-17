@@ -804,6 +804,10 @@ pub struct Proxy {
     /// No other target after this long since the first (nginx
     /// proxy_next_upstream_timeout).
     pub next_timeout: Option<Duration>,
+    /// Each try's whole response, from sending the request.
+    pub response_timeout: Option<Duration>,
+    /// The whole request across tries, from its arrival.
+    pub request_timeout: Option<Duration>,
     pub socket_keepalive: bool,
     /// proxy_socket_rcvbuf and proxy_socket_sndbuf.
     pub socket: Buffers,
@@ -1402,6 +1406,8 @@ fn proxy(p: &ir::ProxyAction, target: Option<Arc<Template>>) -> Proxy {
         intercept: p.intercept_errors,
         limit_rate: p.limit_rate,
         next_timeout: opt_ms(p.next_upstream_timeout_ms),
+        response_timeout: opt_ms(p.response_timeout_ms),
+        request_timeout: opt_ms(p.request_timeout_ms),
         socket_keepalive: p.socket_keepalive,
         socket: Buffers::build(p.socket.as_ref()),
         force_ranges: p.force_ranges,
@@ -2498,7 +2504,7 @@ impl SiteBuilder<'_> {
             mirror: route
                 .mirror
                 .as_ref()
-                .map(|m| filters::mirror(m).map(Box::new))
+                .map(|m| filters::mirror(m, self.named_base).map(Box::new))
                 .transpose()
                 .map_err(|(f, e)| self.err(format!("{at}.mirror.{f}"), e))?,
             edits: match route.action.as_ref().and_then(|a| a.kind.as_ref()) {

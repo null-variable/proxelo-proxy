@@ -984,11 +984,13 @@ fn mirror() {
     main.mirror = Some(ir::Mirror {
         uris: vec!["/copy/a".into(), "/copy/b".into()],
         request_body: true,
+        ..Default::default()
     });
     let mut bodiless = route(Prefix, "/nobody/", proxy(0));
     bodiless.mirror = Some(ir::Mirror {
         uris: vec!["/copy/c".into()],
         request_body: false,
+        ..Default::default()
     });
     let (_, addr) = start(&snapshot(
         vec![internal, main, bodiless],
@@ -4696,4 +4698,139 @@ fn transparent_allowed() -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     false
+}
+
+/// Response and request timeouts: past the deadline before the head is a
+/// 504; after it the response is cut off.
+#[test]
+fn proxy_deadlines() {
+    use path_match::Kind::Prefix;
+    // The head and the body after `delay`, both late when they wait.
+    let (head_late, _) = scripted(|_, s| {
+        thread::sleep(Duration::from_millis(400));
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    });
+    let (head_late2, _) = scripted(|_, s| {
+        thread::sleep(Duration::from_millis(400));
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    });
+    let (body_late, _) = scripted(|_, s| {
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nab");
+        thread::sleep(Duration::from_millis(400));
+        let _ = s.write_all(b"cd");
+    });
+    let timed = |path: &str, up: u32, response: u32, request: u32| {
+        let mut r = route(Prefix, path, proxy(up));
+        if let Some(Action {
+            kind: Some(action::Kind::Proxy(p)),
+        }) = &mut r.action
+        {
+            p.response_timeout_ms = response;
+            p.request_timeout_ms = request;
+        }
+        r
+    };
+    let (_, addr) = start(&snapshot(
+        vec![
+            timed("/head/", 0, 150, 0),
+            timed("/request/", 0, 0, 150),
+            timed("/body/", 1, 150, 0),
+            {
+                let mut r = timed("/streamed/", 1, 150, 0);
+                if let Some(Action {
+                    kind: Some(action::Kind::Proxy(p)),
+                }) = &mut r.action
+                {
+                    p.no_buffering = true;
+                }
+                r
+            },
+            timed("/roomy/", 0, 2000, 2000),
+        ],
+        // Two targets that one failure takes down, were it counted.
+        vec![
+            Upstream {
+                max_fails: 1,
+                fail_timeout_ms: 10_000,
+                ..upstream(&[head_late, head_late2], 0)
+            },
+            upstream(&[body_late], 0),
+        ],
+    ));
+    let host = "Host: example.com\r\n";
+    // A deadline is no failure of the targets, which stay up, and no
+    // other target is tried.
+    for path in ["/head/", "/request/", "/head/", "/request/", "/head/"] {
+        let t = std::time::Instant::now();
+        let (h, _) = get(addr, &format!("GET {path} HTTP/1.1\r\n{host}\r\n"));
+        assert_eq!(status(&h), 504, "{path}: {h}");
+        assert!(
+            t.elapsed() < Duration::from_millis(350),
+            "{path}: {:?}",
+            t.elapsed()
+        );
+    }
+    // The head came in time but the response is buffered, so nothing went
+    // out yet: still a 504.
+    let (h, _) = get(addr, &format!("GET /body/ HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 504, "{h}");
+    // Unbuffered, the head went out: the connection closes after "ab".
+    let mut c = client(addr);
+    c.write_all(format!("GET /streamed/ HTTP/1.1\r\n{host}\r\n").as_bytes())
+        .unwrap();
+    let mut raw = Vec::new();
+    c.read_to_end(&mut raw).unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200 "), "{raw}");
+    assert!(raw.ends_with("\r\n\r\nab"), "{raw}");
+    let (h, b) = get(addr, &format!("GET /roomy/ HTTP/1.1\r\n{host}\r\n"));
+    assert_eq!(status(&h), 200, "{h}");
+    assert_eq!(b, b"ok");
+}
+
+/// Mirror copies that start in a route keep the original's URI; a share
+/// of zero copies nothing.
+#[test]
+fn mirror_routes() {
+    use path_match::Kind::Prefix;
+    let (up, seen) = recorder();
+    let app = echo("app");
+    let mut main = route(Prefix, "/api/", proxy(0));
+    main.mirror = Some(ir::Mirror {
+        uris: vec![],
+        request_body: true,
+        routes: vec![
+            ir::MirrorRoute {
+                named: 0,
+                basis_points: None,
+            },
+            ir::MirrorRoute {
+                named: 0,
+                basis_points: Some(0),
+            },
+        ],
+    });
+    let mut snap = snapshot(
+        vec![main],
+        vec![upstream(&[app.addr], 0), upstream(&[up], 0)],
+    );
+    snap.sites[0].named_routes = vec![route(Prefix, "/", proxy(1))];
+    let (_, addr) = start(&snap);
+    let host = "Host: example.com\r\n";
+    for _ in 0..3 {
+        let (h, _) = get(
+            addr,
+            &format!("POST /api/x?q=1 HTTP/1.1\r\n{host}Content-Length: 4\r\n\r\nping"),
+        );
+        assert_eq!(status(&h), 200, "{h}");
+        let m = seen.recv_timeout(Duration::from_secs(5)).expect("mirrored");
+        assert!(m.starts_with("POST /api/x?q=1 HTTP/1.1\r\n"), "{m}");
+        assert!(m.ends_with("\r\n\r\nping"), "{m}");
+    }
+    assert!(seen.recv_timeout(Duration::from_millis(300)).is_err());
+
+    // A named route the site lacks is refused at load.
+    let mut bad = snap.clone();
+    bad.sites[0].routes[0].mirror.as_mut().unwrap().routes[0].named = 5;
+    assert!(proxelo_snapshot::validate(&bad).is_err());
 }

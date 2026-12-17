@@ -115,6 +115,18 @@ pub(crate) fn run(
     args: &[u8],
     body: Option<Vec<u8>>,
 ) -> impl Future<Output = Option<Reply>> + Send + 'static {
+    run_from(x, method, path, args, None, body)
+}
+
+/// [`run`] starting in route `start` when given, whatever the path.
+pub(crate) fn run_from(
+    x: &Exchange,
+    method: &[u8],
+    path: &[u8],
+    args: &[u8],
+    start: Option<u32>,
+    body: Option<Vec<u8>>,
+) -> impl Future<Output = Option<Reply>> + Send + 'static {
     let head_only = method == b"HEAD";
     let start = match &x.active {
         Some(_) if x.depth >= MAX_DEPTH => {
@@ -125,7 +137,8 @@ pub(crate) fn run(
             None
         }
         Some(active) => {
-            let (ours, c) = conn(x);
+            let (ours, mut c) = conn(x);
+            c.x.start = start;
             let req = head(x, method, path, args, body.as_ref().map(Vec::len));
             Some((ours, c.serve_sub(Arc::clone(active)), req))
         }
@@ -182,7 +195,8 @@ pub(crate) fn post_action(
 ) -> impl Future<Output = ()> + Send + 'static {
     let start = x.active.as_ref().map(|active| {
         let (ours, mut c) = conn(x);
-        c.x.post = Some(route);
+        c.x.post = true;
+        c.x.start = route;
         let req = head(x, method, path, args, body.as_ref().map(Vec::len));
         (ours, c.serve_sub(Arc::clone(active)), req)
     });

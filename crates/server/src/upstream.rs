@@ -1293,6 +1293,30 @@ pub(crate) fn set_transparent(s: &impl std::os::fd::AsFd, v4: bool) -> std::io::
     }
 }
 
+/// When a try that starts now must have its whole response: the earlier of
+/// the response timeout from now and the request timeout from `arrived`.
+pub(crate) fn deadline(p: &proxelo_snapshot::Proxy, arrived: Instant) -> Option<Instant> {
+    let now = Instant::now();
+    match (
+        p.response_timeout.map(|t| now + t),
+        p.request_timeout.map(|t| arrived + t),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Runs `f` until `deadline`; `None` when it passed first.
+pub(crate) async fn until<F: std::future::Future>(
+    deadline: Option<Instant>,
+    f: F,
+) -> Option<F::Output> {
+    match deadline {
+        Some(d) => tokio::time::timeout_at(d.into(), f).await.ok(),
+        None => Some(f.await),
+    }
+}
+
 /// Whether nginx's next_upstream_timeout forbids another target after
 /// trying began at `started`.
 pub(crate) fn next_expired(limit: Option<Duration>, started: std::time::Instant) -> bool {

@@ -164,6 +164,11 @@ impl Conn {
                 }
                 break;
             };
+            let deadline = crate::upstream::deadline(p, self.x.started);
+            if deadline.is_some_and(|d| d <= Instant::now()) {
+                status = 504;
+                break;
+            }
             tries += 1;
             let i = picked.index;
             let pool = &ups.pools()[i];
@@ -220,17 +225,25 @@ impl Conn {
             let head = self.upstream_head(pool.addr, &host, ups.keepalive, upgrade, route);
             let last =
                 !replayable || !ups.has_next(choice.tried) || (p.tries != 0 && tries >= p.tries);
-            match self
-                .exchange(
+            let exchanged = crate::upstream::until(
+                deadline,
+                self.exchange(
                     &mut up.stream,
                     p,
                     route.edits.as_deref(),
                     head,
                     last,
                     started,
-                )
-                .await
-            {
+                ),
+            )
+            .await;
+            // The deadline is the request's, not the target's fault: no
+            // failure counts against it, and no other target is tried.
+            let Some(exchanged) = exchanged else {
+                self.x.req.keep_alive = false;
+                return Err(504);
+            };
+            match exchanged {
                 Ok(()) => {
                     let st = self.resp.status;
                     self.x.sent.upstream_status = st;
@@ -281,14 +294,31 @@ impl Conn {
                             .upstream_response(upstream, i, st, started.elapsed());
                         return Ok(self.x.keeps_alive());
                     }
-                    let (keep, complete) = if quiet {
-                        let r = self.body_store(&mut up.stream, p.read_timeout).await;
-                        (self.x.keeps_alive(), r)
+                    let relayed = if quiet {
+                        crate::upstream::until(
+                            deadline,
+                            self.body_store(&mut up.stream, p.read_timeout),
+                        )
+                        .await
+                        .map(|r| (self.x.keeps_alive(), r))
                     } else {
                         self.pace_upstream(p.limit_rate);
-                        let r = self.relay(&mut up.stream, route, p.read_timeout).await;
+                        let r = crate::upstream::until(
+                            deadline,
+                            self.relay(&mut up.stream, route, p.read_timeout),
+                        )
+                        .await;
                         self.pace_upstream(0);
                         r
+                    };
+                    // Past the deadline: a 504 while nothing went to the
+                    // client, else the response is cut off.
+                    let Some((keep, complete)) = relayed else {
+                        if self.x.sent.bytes == 0 {
+                            self.x.req.keep_alive = false;
+                            return Err(504);
+                        }
+                        return Ok(false);
                     };
                     if complete && self.resp.keep_alive && keep_up && self.ubuf.end == 0 {
                         pool.put(up);

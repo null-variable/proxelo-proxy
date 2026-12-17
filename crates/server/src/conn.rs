@@ -226,6 +226,15 @@ pub(crate) struct Conn {
 }
 
 /// Bytes after the head in a response built in one buffer.
+/// True for `bp` hundredths of a percent of calls.
+fn chance(bp: u32) -> bool {
+    let mut r = [0u8; 4];
+    if openssl::rand::rand_bytes(&mut r).is_err() {
+        return true;
+    }
+    u32::from_le_bytes(r) % 10_000 < bp
+}
+
 pub(crate) fn body_len(out: &[u8]) -> usize {
     out.windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -474,18 +483,33 @@ impl Conn {
                 body = Some(self.peek_body(self.x.http.max_body).await?);
             }
             let method = self.x.req.method_span.get(&self.x.head).to_vec();
-            for uri in &m.uris {
-                let b = if m.request_body {
+            let b = || {
+                if m.request_body {
                     body.clone().flatten()
                 } else {
                     None
-                };
+                }
+            };
+            for uri in &m.uris {
                 tokio::spawn(crate::subrequest::run(
                     &self.x,
                     &method,
                     uri,
                     &self.x.args,
-                    b,
+                    b(),
+                ));
+            }
+            for &(start, share) in &m.routes {
+                if share.is_some_and(|bp| !chance(bp)) {
+                    continue;
+                }
+                tokio::spawn(crate::subrequest::run_from(
+                    &self.x,
+                    &method,
+                    &self.x.path,
+                    &self.x.args,
+                    Some(start),
+                    b(),
                 ));
             }
         }
@@ -788,7 +812,7 @@ impl Conn {
             }
         }
         let mut phases = Phases::new(site, false);
-        if let Some(Some(r)) = self.x.post {
+        if let Some(r) = self.x.start {
             phases.named(r);
         }
         // client_max_body_size is checked once, against the first location
@@ -952,7 +976,7 @@ impl Conn {
                     false
                 }
                 // nginx skips the access phase for subrequests.
-                Outcome::Access(r) if self.x.is_sub() && self.x.post.is_none() => {
+                Outcome::Access(r) if self.x.is_sub() && !self.x.post => {
                     phases.accessed(r, Ok(()));
                     continue;
                 }

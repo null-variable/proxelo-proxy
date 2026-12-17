@@ -160,6 +160,10 @@ impl Conn {
             let Some(mut picked) = ups.pick(&mut choice, &self.x.tmpl) else {
                 return Err(status);
             };
+            let deadline = crate::upstream::deadline(p, self.x.started);
+            if deadline.is_some_and(|d| d <= Instant::now()) {
+                return Err(504);
+            }
             tries += 1;
             let i = picked.index;
             let pool = &ups.pools()[i];
@@ -195,7 +199,13 @@ impl Conn {
                 || !ups.has_next(choice.tried)
                 || (p.tries != 0 && tries >= p.tries)
                 || crate::upstream::next_expired(p.next_timeout, first);
-            let resp = match self.grpc_exchange(send, req, p).await {
+            let exchanged =
+                crate::upstream::until(deadline, self.grpc_exchange(send, req, p)).await;
+            // The deadline is the request's, not the target's fault.
+            let Some(exchanged) = exchanged else {
+                return Err(504);
+            };
+            let resp = match exchanged {
                 Ok(r) => r,
                 Err(st) => {
                     ups.failed(i);
@@ -281,7 +291,17 @@ impl Conn {
                 trailers: false,
                 done: end,
             };
-            let (keep, complete) = self.relay(&mut rd, route, p.read_timeout).await;
+            let relayed =
+                crate::upstream::until(deadline, self.relay(&mut rd, route, p.read_timeout)).await;
+            // Past the deadline: a 504 while nothing went to the client,
+            // else the response is cut off.
+            let Some((keep, complete)) = relayed else {
+                if self.x.sent.bytes == 0 {
+                    self.x.req.keep_alive = false;
+                    return Err(504);
+                }
+                return Ok(false);
+            };
             if complete && !p.next.on_status(st) {
                 picked.reached(TimeMetric::LastByte);
             }

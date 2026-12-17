@@ -184,6 +184,14 @@ impl SiteCheck<'_> {
 
     fn route(&self, route: &IrRoute, at: &str, matched: bool) -> Result<(), Invalid> {
         self.post_action(route.post_action.as_ref(), &format!("{at}.post_action"))?;
+        if let Some(m) = &route.mirror
+            && let Some(i) = m.routes.iter().position(|r| r.named as usize >= self.named)
+        {
+            return Err((
+                format!("{at}.mirror.routes[{i}].named"),
+                "no such named route",
+            ));
+        }
         let kind = route.path.as_ref().map(|p| p.kind());
         if matched {
             match kind {
