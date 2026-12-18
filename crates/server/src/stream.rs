@@ -476,11 +476,12 @@ async fn connect<'a>(
             Ok(up) => {
                 x.sent.upstream_connect = Some(started.elapsed().as_secs_f64());
                 ups.succeeded(i);
+                ups.outcome(i, crate::upstream::Outcome::Connected);
                 picked.reached(TimeMetric::Connect);
                 return Ok((up, picked));
             }
             Err(_) => {
-                ups.failed(i);
+                ups.errored(i);
                 active.metrics.upstream_failure(upstream, i);
                 if !s.next_upstream {
                     return Err(502);
@@ -1268,7 +1269,7 @@ async fn udp_session(
             }
             // ICMP unreachable and the like.
             Ok(Err(Err(_))) => {
-                ups.failed(picked.index);
+                ups.errored(picked.index);
                 active.metrics.upstream_failure(upstream, picked.index);
                 return 502;
             }

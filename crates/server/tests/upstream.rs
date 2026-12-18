@@ -590,3 +590,150 @@ fn unix_socket_target() {
     assert_eq!(body, "localhost");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An upstream answering 503 for its first `fails` requests, then 200;
+/// counts the requests in `seen`.
+fn flaky_backend(fails: usize, seen: Arc<std::sync::atomic::AtomicUsize>) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            let mut buf = Vec::new();
+            let mut b = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                    _ => break,
+                }
+            }
+            let status = if n < fails {
+                "503 Service Unavailable"
+            } else {
+                "200 OK"
+            };
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            );
+        }
+    });
+    addr
+}
+
+fn proxy_of(snap: &mut ir::Snapshot) -> &mut ProxyAction {
+    match &mut snap.sites[0].routes[0].action {
+        Some(Action {
+            kind: Some(action::Kind::Proxy(p)),
+        }) => p,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn outlier_detection_ejects_a_failing_target() {
+    let bad_on = Arc::new(AtomicBool::new(false));
+    let bad = backend("bad", bad_on.clone(), Duration::ZERO);
+    let good = backend("good", Arc::new(AtomicBool::new(true)), Duration::ZERO);
+    let mut up = upstream(&[bad, good]);
+    up.outlier_detection = Some(ir::OutlierDetection {
+        consecutive_gateway_errors: 2,
+        base_ejection_ms: 60_000,
+        max_ejection_percent: 50,
+        ..Default::default()
+    });
+    let addr = start(&snapshot(up));
+    // Round robin: the bad target answers 503 twice in four requests and
+    // is then out; the good one takes every request after.
+    let first: Vec<String> = (0..4).map(|_| get(addr, "").0).collect();
+    assert_eq!(first.iter().filter(|h| h.contains(" 503 ")).count(), 2);
+    for _ in 0..6 {
+        let (head, body) = get(addr, "");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, "good");
+    }
+}
+
+#[test]
+fn circuit_breaker_answers_503_over_max_requests() {
+    let slow = backend(
+        "a",
+        Arc::new(AtomicBool::new(true)),
+        Duration::from_millis(400),
+    );
+    let mut up = upstream(&[slow]);
+    up.circuit_breaker = Some(ir::CircuitBreaker {
+        max_requests: 1,
+        ..Default::default()
+    });
+    let addr = start(&snapshot(up));
+    let held = thread::spawn(move || get(addr, ""));
+    thread::sleep(Duration::from_millis(150));
+    let (head, _) = get(addr, "");
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    assert!(held.join().unwrap().0.starts_with("HTTP/1.1 200"));
+    // Once the request in progress is done, the next one passes.
+    assert!(get(addr, "").0.starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn retry_backoff_tries_one_target_again() {
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let a = flaky_backend(2, seen.clone());
+    let mut snap = snapshot(upstream(&[a]));
+    let p = proxy_of(&mut snap);
+    p.next_upstream = vec![
+        ir::NextUpstream::Error.into(),
+        ir::NextUpstream::Http503.into(),
+    ];
+    p.next_upstream_tries = 3;
+    p.retry_backoff_ms = 100;
+    let addr = start(&snap);
+    let t = std::time::Instant::now();
+    let (head, body) = get(addr, "");
+    let took = t.elapsed();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, "ok");
+    assert_eq!(seen.load(Ordering::SeqCst), 3);
+    // 100 ms, then 200 ms, each plus up to half again.
+    assert!(took >= Duration::from_millis(300), "{took:?}");
+    // Without a backoff one target is tried once.
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let a = flaky_backend(1, seen.clone());
+    let mut snap = snapshot(upstream(&[a]));
+    let p = proxy_of(&mut snap);
+    p.next_upstream = vec![ir::NextUpstream::Http503.into()];
+    p.next_upstream_tries = 3;
+    let addr = start(&snap);
+    assert!(get(addr, "").0.starts_with("HTTP/1.1 503"));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn fault_injection_aborts_and_delays() {
+    let a = backend("a", Arc::new(AtomicBool::new(true)), Duration::ZERO);
+    let mut snap = snapshot(upstream(&[a]));
+    snap.sites[0].routes[0].fault = Some(ir::Fault {
+        abort_status: 418,
+        abort_basis_points: 10_000,
+        ..Default::default()
+    });
+    let addr = start(&snap);
+    assert!(get(addr, "").0.starts_with("HTTP/1.1 418"));
+
+    let a = backend("a", Arc::new(AtomicBool::new(true)), Duration::ZERO);
+    let mut snap = snapshot(upstream(&[a]));
+    snap.sites[0].routes[0].fault = Some(ir::Fault {
+        delay_ms: 300,
+        delay_basis_points: 10_000,
+        abort_status: 503,
+        abort_basis_points: 0,
+    });
+    let addr = start(&snap);
+    let t = std::time::Instant::now();
+    let (head, body) = get(addr, "");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, "a");
+    assert!(t.elapsed() >= Duration::from_millis(300));
+}

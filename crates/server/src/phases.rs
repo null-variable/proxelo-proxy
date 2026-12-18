@@ -110,6 +110,10 @@ pub(crate) struct Phases<'s> {
     /// Routes whose mirrors are due (nginx mirrors in the precontent phase,
     /// after try_files).
     pub mirrors: Vec<u32>,
+    /// A fault's delay, due before the content.
+    pub delay: Option<std::time::Duration>,
+    /// Fault injection was decided; error pages do not decide again.
+    faulted: bool,
 }
 
 impl<'s> Phases<'s> {
@@ -122,6 +126,8 @@ impl<'s> Phases<'s> {
             route: None,
             trace: trace.then(Vec::new),
             mirrors: Vec::new(),
+            delay: None,
+            faulted: false,
         }
     }
 
@@ -305,6 +311,28 @@ impl<'s> Phases<'s> {
     }
 
     fn content(&mut self, x: &mut Exchange, r: u32, action: &Action) -> Step {
+        if let Some(f) = self.site.routes[r as usize].fault
+            && !self.faulted
+            && !x.is_sub()
+        {
+            self.faulted = true;
+            // The simulator reports the fault without rolling for it.
+            if self.trace.is_some() {
+                self.note(|| {
+                    format!(
+                        "fault: {} bp delayed {:?}, {} bp aborted with {}",
+                        f.delay_bp, f.delay, f.abort_bp, f.abort_status
+                    )
+                });
+            } else {
+                if f.abort_bp != 0 && crate::upstream::rand() % 10_000 < u64::from(f.abort_bp) {
+                    return Err(Next::Error(f.abort_status));
+                }
+                if f.delay_bp != 0 && crate::upstream::rand() % 10_000 < u64::from(f.delay_bp) {
+                    self.delay = Some(f.delay);
+                }
+            }
+        }
         // `return` answers in the rewrite phase, before any mirror.
         if !matches!(
             action,

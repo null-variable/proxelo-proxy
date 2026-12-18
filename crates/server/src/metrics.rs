@@ -590,5 +590,28 @@ pub fn render(server: &Server) -> String {
                 .write(&mut out, "proxelo_upstream_response_seconds", &labels);
         }
     }
+    let _ = writeln!(out, "# TYPE proxelo_upstream_ejections_total counter");
+    let _ = writeln!(out, "# TYPE proxelo_upstream_circuit_open_total counter");
+    for (u, up) in rt.upstreams.iter().enumerate() {
+        let state = &active.upstreams[u];
+        let id = label(&up.id);
+        if up.outlier.is_some() {
+            for (i, target) in up.targets.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "proxelo_upstream_ejections_total{{upstream=\"{id}\",target=\"{}\"}} {}",
+                    target.addr,
+                    state.ejections(i)
+                );
+            }
+        }
+        if up.circuit.is_some() {
+            let _ = writeln!(
+                out,
+                "proxelo_upstream_circuit_open_total{{upstream=\"{id}\"}} {}",
+                state.load().open.load(Ordering::Relaxed)
+            );
+        }
+    }
     out
 }

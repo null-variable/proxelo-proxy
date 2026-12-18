@@ -143,6 +143,9 @@ impl Conn {
         // nginx grpc_pass passes the upstream's trailers (grpc-status).
         self.x.pass_trailers = true;
         let ups = &active.upstreams[p.upstream as usize];
+        let Some(_admitted) = ups.admit() else {
+            return Err(503);
+        };
         let mut choice = Choice {
             prefer: self.sticky(active, p.upstream),
             ..Default::default()
@@ -156,6 +159,11 @@ impl Conn {
                 || tries > 0 && crate::upstream::next_expired(p.next_timeout, first)
             {
                 return Err(status);
+            }
+            if tries > 0 {
+                crate::upstream::retry(p, ups, &mut choice, tries, self.x.started)
+                    .await
+                    .map_err(|e| e.unwrap_or(status))?;
             }
             let Some(mut picked) = ups.pick(&mut choice, &self.x.tmpl) else {
                 return Err(status);
@@ -173,7 +181,7 @@ impl Conn {
             let send = match sender(ups, i, p, local).await {
                 Ok(s) => s,
                 Err(st) => {
-                    ups.failed(i);
+                    ups.errored(i);
                     active.metrics.upstream_failure(p.upstream, i);
                     status = st;
                     let allowed = if st == 504 {
@@ -196,7 +204,7 @@ impl Conn {
             // non_idempotent).
             let replayable = p.next.non_idempotent || crate::proxy::idempotent(self.x.req.method);
             let last = !replayable
-                || !ups.has_next(choice.tried)
+                || !ups.can_retry(p, choice.tried)
                 || (p.tries != 0 && tries >= p.tries)
                 || crate::upstream::next_expired(p.next_timeout, first);
             let exchanged =
@@ -208,7 +216,7 @@ impl Conn {
             let resp = match exchanged {
                 Ok(r) => r,
                 Err(st) => {
-                    ups.failed(i);
+                    ups.errored(i);
                     active.metrics.upstream_failure(p.upstream, i);
                     status = st;
                     let allowed = if st == 504 {
@@ -223,6 +231,7 @@ impl Conn {
                 }
             };
             let st = resp.status().as_u16();
+            ups.outcome(i, crate::upstream::Outcome::Status(st));
             if p.next.on_status(st) {
                 if !matches!(st, 403 | 404) {
                     ups.failed(i);

@@ -28,6 +28,9 @@ impl Conn {
                 .await?;
         crate::proxy::balancing_key(&mut self.x, &active.rt.upstreams[upstream as usize]);
         let local = crate::edits::bind(&mut self.x, route.edits.as_deref());
+        let Some(_admitted) = ups.admit() else {
+            return Err(503);
+        };
         let mut choice = Choice::default();
         let (mut tries, first, mut status) = (0u32, Instant::now(), 502);
         let (mut up, mut picked) = loop {
@@ -35,6 +38,11 @@ impl Conn {
                 || tries > 0 && crate::upstream::next_expired(p.next_timeout, first)
             {
                 return Err(status);
+            }
+            if tries > 0 {
+                crate::upstream::retry(p, &ups, &mut choice, tries, self.x.started)
+                    .await
+                    .map_err(|e| e.unwrap_or(status))?;
             }
             let Some(mut picked) = ups.pick(&mut choice, &self.x.tmpl) else {
                 return Err(status);
@@ -50,11 +58,12 @@ impl Conn {
                 Ok(up) => {
                     self.x.sent.upstream_connect = Some(started.elapsed().as_secs_f64());
                     ups.succeeded(i);
+                    ups.outcome(i, crate::upstream::Outcome::Connected);
                     picked.reached(TimeMetric::Connect);
                     break (up, picked);
                 }
                 Err(e) => {
-                    ups.failed(i);
+                    ups.errored(i);
                     active.metrics.upstream_failure(upstream, i);
                     let next = match e {
                         ConnectError::TimedOut => {

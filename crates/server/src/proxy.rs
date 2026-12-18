@@ -136,6 +136,9 @@ impl Conn {
         let (upstream, ups) =
             crate::dynamic::upstream(active, &mut self.x, p.upstream, p.target.as_deref(), true)
                 .await?;
+        let Some(_admitted) = ups.admit() else {
+            return Err(503);
+        };
         let started = Instant::now();
         let mut choice = Choice {
             prefer: self.sticky(active, upstream),
@@ -152,6 +155,16 @@ impl Conn {
                 || tries > 0 && crate::upstream::next_expired(p.next_timeout, started)
             {
                 break;
+            }
+            if tries > 0 {
+                match crate::upstream::retry(p, &ups, &mut choice, tries, self.x.started).await {
+                    Ok(()) => {}
+                    Err(None) => break,
+                    Err(Some(st)) => {
+                        status = st;
+                        break;
+                    }
+                }
             }
             let Some(mut picked) = ups.pick(&mut choice, &self.x.tmpl) else {
                 // Every target that could take it is at max_conns: wait in
@@ -193,7 +206,7 @@ impl Conn {
                     },
                     // Nothing was sent, so any request may move on.
                     Err(ConnectError::Failed) => {
-                        ups.failed(i);
+                        ups.errored(i);
                         active.metrics.upstream_failure(upstream, i);
                         status = 502;
                         if !p.next.error {
@@ -202,7 +215,7 @@ impl Conn {
                         continue;
                     }
                     Err(ConnectError::TimedOut) => {
-                        ups.failed(i);
+                        ups.errored(i);
                         active.metrics.upstream_failure(upstream, i);
                         status = 504;
                         if !p.next.timeout {
@@ -223,8 +236,9 @@ impl Conn {
                 None => std::borrow::Cow::Borrowed(&*ups.host),
             };
             let head = self.upstream_head(&pool.addr, &host, ups.keepalive, upgrade, route);
-            let last =
-                !replayable || !ups.has_next(choice.tried) || (p.tries != 0 && tries >= p.tries);
+            let last = !replayable
+                || !ups.can_retry(p, choice.tried)
+                || (p.tries != 0 && tries >= p.tries);
             let exchanged = crate::upstream::until(
                 deadline,
                 self.exchange(
@@ -249,6 +263,7 @@ impl Conn {
                     self.x.sent.upstream_status = st;
                     self.x.sent.upstream_header = Some(connect.elapsed().as_secs_f64());
                     let failure = p.next.on_status(st) && !matches!(st, 403 | 404);
+                    ups.outcome(i, crate::upstream::Outcome::Status(st));
                     if failure {
                         ups.failed(i);
                     } else {
@@ -335,6 +350,7 @@ impl Conn {
                 Err(Ok(Retry)) => {
                     // A status listed in next_upstream: try the next target.
                     let st = self.resp.status;
+                    ups.outcome(i, crate::upstream::Outcome::Status(st));
                     if !matches!(st, 403 | 404) {
                         ups.failed(i);
                     }
@@ -365,7 +381,7 @@ impl Conn {
                         tries -= 1;
                         continue;
                     }
-                    ups.failed(i);
+                    ups.errored(i);
                     active.metrics.upstream_failure(upstream, i);
                     let allowed = if timed_out {
                         p.next.timeout

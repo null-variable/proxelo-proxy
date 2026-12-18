@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use proxelo_snapshot::{Balancing, Target, TargetAddr, TimeMetric, Upstream};
+use proxelo_snapshot::{Balancing, Circuit, Outlier, Target, TargetAddr, TimeMetric, Upstream};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
@@ -37,6 +37,16 @@ pub(crate) struct Peer {
     up_since: AtomicU64,
     /// least_time's averages.
     timing: Mutex<Timing>,
+    /// Outlier detection: errors and gateway errors in a row.
+    errors: AtomicU32,
+    gateway_errors: AtomicU32,
+    /// Milliseconds since [`EPOCH`] until which the target is ejected; 0:
+    /// never ejected.
+    ejected_until: AtomicU64,
+    /// Ejections in a row, which lengthen the next one.
+    ejections: AtomicU32,
+    /// Ejections since start.
+    ejected_total: AtomicU64,
 }
 
 /// least_time state of a target, in milliseconds (since [`EPOCH`] for
@@ -125,6 +135,11 @@ pub(crate) struct State {
     ring: Box<[(u32, u32)]>,
     max_fails: u32,
     fail_timeout_ms: u64,
+    circuit: Option<Circuit>,
+    outlier: Option<Outlier>,
+    /// Requests and retries in progress, for the circuit breaker; shared
+    /// across a snapshot swap like the peers.
+    load: Arc<Load>,
     /// Smooth weighted round robin positions, one set per worker like nginx
     /// without a shared zone.
     current: Box<[Mutex<Box<[i64]>>]>,
@@ -158,6 +173,50 @@ pub(crate) struct Reuse {
     pub peers: HashMap<(Box<str>, TargetAddr), Arc<Peer>>,
     /// Learned sticky sessions by upstream ID.
     pub sessions: HashMap<Box<str>, Arc<Sessions>>,
+    /// Circuit breaker counts by upstream ID.
+    pub loads: HashMap<Box<str>, Arc<Load>>,
+}
+
+/// Requests and retries in progress on an upstream.
+#[derive(Default)]
+pub(crate) struct Load {
+    requests: AtomicU32,
+    retries: AtomicU32,
+    /// Requests refused with 503 by max_requests, for metrics.
+    pub open: AtomicU64,
+}
+
+/// What a try got, for outlier detection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Outcome {
+    /// A connection failure or a timeout.
+    Failed,
+    /// A connection made, for actions without a response status.
+    Connected,
+    /// A response with this status.
+    Status(u16),
+}
+
+/// A request admitted by the circuit breaker, counted until dropped.
+pub(crate) struct Admitted(Option<Arc<Load>>);
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        if let Some(l) = &self.0 {
+            l.requests.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A retry admitted by the circuit breaker, counted until dropped.
+pub(crate) struct RetrySlot(Option<Arc<Load>>);
+
+impl Drop for RetrySlot {
+    fn drop(&mut self) {
+        if let Some(l) = &self.0 {
+            l.retries.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Learned sticky sessions (nginx sticky learn's zone): the session ID's
@@ -233,6 +292,12 @@ pub(crate) struct Choice {
     /// 20 they fall back to round robin, as in nginx.
     pub(crate) tries: u32,
     pub(crate) started: bool,
+    /// The circuit breaker's count of this request's retry in progress.
+    pub(crate) retry: Option<RetrySlot>,
+    /// Retries made, for the backoff.
+    pub(crate) retries: u32,
+    /// Tries already past the retry gate.
+    pub(crate) gated: u32,
 }
 
 const CRC_TABLE: [u32; 256] = {
@@ -444,6 +509,7 @@ impl State {
         };
         // nginx does not track the health of a single server.
         let single = targets.len() == 1;
+        let load = reuse.loads.get(&up.id).cloned().unwrap_or_default();
         Ok(Self {
             id: up.id.clone(),
             sessions,
@@ -471,6 +537,9 @@ impl State {
             ring,
             max_fails: if single { 0 } else { up.max_fails },
             fail_timeout_ms: up.fail_timeout.as_millis() as u64,
+            circuit: up.circuit,
+            outlier: up.outlier,
+            load,
             current,
             keepalive: up.keepalive_idle > 0,
             keepalive_requests: up.keepalive_requests,
@@ -488,6 +557,105 @@ impl State {
         &self.pools
     }
 
+    /// The circuit breaker counts, kept across a reload.
+    pub fn load(&self) -> &Arc<Load> {
+        &self.load
+    }
+
+    /// Admits a request under max_requests; `None`: the circuit is open and
+    /// the request gets 503.
+    pub fn admit(&self) -> Option<Admitted> {
+        let Some(c) = self.circuit.filter(|c| c.max_requests != 0) else {
+            return Some(Admitted(None));
+        };
+        if self.load.requests.fetch_add(1, Ordering::Relaxed) >= c.max_requests {
+            self.load.requests.fetch_sub(1, Ordering::Relaxed);
+            self.load.open.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(Admitted(Some(self.load.clone())))
+    }
+
+    /// Admits a retry under max_retries; `None`: no retry now.
+    pub fn admit_retry(&self) -> Option<RetrySlot> {
+        let Some(c) = self.circuit.filter(|c| c.max_retries != 0) else {
+            return Some(RetrySlot(None));
+        };
+        if self.load.retries.fetch_add(1, Ordering::Relaxed) >= c.max_retries {
+            self.load.retries.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(RetrySlot(Some(self.load.clone())))
+    }
+
+    /// Whether outlier detection has target `i` out now.
+    fn ejected(&self, i: usize, now: u64) -> bool {
+        self.outlier.is_some() && self.peers[i].ejected_until.load(Ordering::Relaxed) > now
+    }
+
+    /// Times outlier detection took target `i` out, for metrics.
+    pub fn ejections(&self, i: usize) -> u64 {
+        self.peers[i].ejected_total.load(Ordering::Relaxed)
+    }
+
+    /// Records what a try of target `i` got for outlier detection, which
+    /// may eject it.
+    pub fn outcome(&self, i: usize, o: Outcome) {
+        let Some(od) = self.outlier else { return };
+        let p = &self.peers[i];
+        let (error, gateway) = match o {
+            Outcome::Failed => (true, true),
+            Outcome::Connected => (false, false),
+            Outcome::Status(s) => (s >= 500, matches!(s, 502..=504)),
+        };
+        let errors = if error {
+            p.errors.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            p.errors.store(0, Ordering::Relaxed);
+            0
+        };
+        let gateway_errors = if gateway {
+            p.gateway_errors.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            p.gateway_errors.store(0, Ordering::Relaxed);
+            0
+        };
+        let trip = (od.errors != 0 && errors >= od.errors)
+            || (od.gateway_errors != 0 && gateway_errors >= od.gateway_errors);
+        if trip {
+            self.eject(i, od, now_ms());
+        }
+    }
+
+    /// Takes target `i` out unless that would put more than max_percent of
+    /// the targets out; at least one may always be.
+    fn eject(&self, i: usize, od: Outlier, now: u64) {
+        let p = &self.peers[i];
+        if p.ejected_until.load(Ordering::Relaxed) > now {
+            return;
+        }
+        let out = (0..self.len()).filter(|&j| self.ejected(j, now)).count();
+        let allowed = (self.len() * od.max_percent as usize / 100).max(1);
+        if out >= allowed {
+            return;
+        }
+        let max = od.max_ejection.as_millis() as u64;
+        let until = p.ejected_until.load(Ordering::Relaxed);
+        // Back for longer than the longest ejection: count afresh.
+        if until != 0 && now.saturating_sub(until) > max {
+            p.ejections.store(0, Ordering::Relaxed);
+        }
+        let n = u64::from(p.ejections.fetch_add(1, Ordering::Relaxed)) + 1;
+        let time = (od.base_ejection.as_millis() as u64)
+            .saturating_mul(n)
+            .min(max);
+        p.ejected_until.store(now + time, Ordering::Relaxed);
+        p.ejected_total.fetch_add(1, Ordering::Relaxed);
+        p.errors.store(0, Ordering::Relaxed);
+        p.gateway_errors.store(0, Ordering::Relaxed);
+        p.up_since.store((now + time).max(1), Ordering::Relaxed);
+    }
+
     pub fn peers(&self) -> impl Iterator<Item = (TargetAddr, &Arc<Peer>)> {
         self.pools
             .iter()
@@ -499,12 +667,12 @@ impl State {
         self.weights.len()
     }
 
-    /// Not taking requests: marked down, failing the active check or down
-    /// after max_fails failures, for fail_timeout after the last one (nginx
+    /// Not taking requests: marked down, failing the active check, ejected
+    /// by outlier detection or down after max_fails failures, for fail_timeout after the last one (nginx
     /// max_fails, fail_timeout).
     fn available(&self, i: usize, now: u64) -> bool {
         let p = &self.peers[i];
-        if self.down[i] || p.check_down.load(Ordering::Relaxed) {
+        if self.down[i] || p.check_down.load(Ordering::Relaxed) || self.ejected(i, now) {
             return false;
         }
         self.max_fails == 0
@@ -542,6 +710,16 @@ impl State {
         } else {
             (w * t as i64 / ss as i64).max(1)
         }
+    }
+
+    /// Whether a request of `p` could try again after the targets in
+    /// `tried`: with a backoff any target may be tried again.
+    pub fn can_retry(&self, p: &proxelo_snapshot::Proxy, tried: u64) -> bool {
+        let again = p.backoff.is_some() && p.tries != 0;
+        self.has_next(if again { 0 } else { tried })
+            && self.circuit.is_none_or(|c| {
+                c.max_retries == 0 || self.load.retries.load(Ordering::Relaxed) < c.max_retries
+            })
     }
 
     /// Whether another target could be tried after those in `tried`.
@@ -925,6 +1103,13 @@ impl State {
         }
         rt = if rt > 5000 { 5000 } else { rt + 20 - rt % 20 };
         rt * (1 + u64::from(self.peers[i].active.load(Ordering::Relaxed)))
+    }
+
+    /// A connection failure or timeout of target `i`: passive health and
+    /// outlier detection both count it.
+    pub fn errored(&self, i: usize) {
+        self.failed(i);
+        self.outcome(i, Outcome::Failed);
     }
 
     /// Records a failed attempt (nginx: an error, a timeout or a status
@@ -1349,6 +1534,53 @@ pub(crate) async fn until<F: std::future::Future>(
     }
 }
 
+/// Before a retry of a request of `p` that arrived at `arrived`: takes a
+/// retry from the circuit breaker, then waits the backoff, after which the
+/// targets tried may be tried again. `Err(None)`: no retry, the request ends
+/// with what its last try got; `Err(Some(504))`: the request timeout passed
+/// while waiting.
+pub(crate) async fn retry(
+    p: &proxelo_snapshot::Proxy,
+    ups: &State,
+    c: &mut Choice,
+    tries: u32,
+    arrived: Instant,
+) -> Result<(), Option<u16>> {
+    // Only once per try made: a try started again on a fresh connection,
+    // or a wait in the queue, is no retry.
+    if tries <= c.gated {
+        return Ok(());
+    }
+    c.gated = tries;
+    c.retry = None;
+    c.retry = Some(ups.admit_retry().ok_or(None)?);
+    let Some(backoff) = p.backoff else {
+        return Ok(());
+    };
+    let wait = backoff_wait(backoff, c.retries);
+    c.retries += 1;
+    let until = Instant::now() + wait;
+    match p.request_timeout.map(|t| arrived + t) {
+        Some(d) if d <= until => {
+            tokio::time::sleep_until(d.into()).await;
+            return Err(Some(504));
+        }
+        _ => tokio::time::sleep_until(until.into()).await,
+    }
+    if p.tries != 0 && !ups.has_next(c.tried) {
+        c.tried = 0;
+    }
+    Ok(())
+}
+
+/// The wait before retry `n` (from 0): the first backoff doubled per retry,
+/// at most the longest, plus up to half again at random.
+fn backoff_wait((base, max): (Duration, Duration), n: u32) -> Duration {
+    let wait = base.saturating_mul(1u32 << n.min(16)).min(max);
+    let half = wait.as_millis() as u64 / 2;
+    wait + Duration::from_millis(if half == 0 { 0 } else { rand() % (half + 1) })
+}
+
 /// Whether nginx's next_upstream_timeout forbids another target after
 /// trying began at `started`.
 pub(crate) fn next_expired(limit: Option<Duration>, started: std::time::Instant) -> bool {
@@ -1401,9 +1633,21 @@ mod tests {
             host: "".into(),
             max_fails: 1,
             fail_timeout: Duration::from_secs(10),
+            circuit: None,
+            outlier: None,
             dynamic: false,
             resolver: None,
         }
+    }
+
+    fn outlier(errors: u32, gateway_errors: u32, max_percent: u32) -> Option<Outlier> {
+        Some(Outlier {
+            errors,
+            gateway_errors,
+            base_ejection: Duration::from_secs(30),
+            max_ejection: Duration::from_secs(300),
+            max_percent,
+        })
     }
 
     fn state(weights: &[u32], balancing: Balancing) -> State {
@@ -1825,6 +2069,203 @@ mod tests {
         // Back with weight 1 of 4: the other target takes most requests.
         let first = (0..40).filter(|_| pick(&s, 0) == Some(0)).count();
         assert!(first <= 10, "first {first}");
+    }
+
+    #[test]
+    fn outlier_ejects_after_errors_in_a_row() {
+        let mut up = upstream(&[1, 1], Balancing::RoundRobin);
+        up.max_fails = 0;
+        up.outlier = outlier(3, 0, 50);
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        s.outcome(0, Outcome::Status(500));
+        s.outcome(0, Outcome::Failed);
+        // A good response clears the count.
+        s.outcome(0, Outcome::Status(200));
+        s.outcome(0, Outcome::Status(503));
+        s.outcome(0, Outcome::Status(500));
+        assert!(!s.down(0));
+        s.outcome(0, Outcome::Status(502));
+        assert!(s.down(0));
+        assert_eq!(s.ejections(0), 1);
+        assert!((0..4).all(|_| pick(&s, 0) == Some(1)));
+        // The second ejection in a row lasts twice as long.
+        let p = &s.peers[0];
+        let first = p.ejected_until.load(Ordering::Relaxed);
+        // Back again (the clock may still be at 0 ms here).
+        p.ejected_until.store(0, Ordering::Relaxed);
+        for _ in 0..3 {
+            s.outcome(0, Outcome::Failed);
+        }
+        let now = now_ms();
+        let second = p.ejected_until.load(Ordering::Relaxed) - now;
+        assert!((59_000..=60_000).contains(&second), "second {second}");
+        assert!(first >= 30_000);
+    }
+
+    #[test]
+    fn gateway_errors_count_502_to_504_and_failures() {
+        let mut up = upstream(&[1, 1], Balancing::RoundRobin);
+        up.max_fails = 0;
+        up.outlier = outlier(0, 2, 50);
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        s.outcome(0, Outcome::Status(500));
+        s.outcome(0, Outcome::Status(500));
+        assert!(!s.down(0));
+        s.outcome(0, Outcome::Failed);
+        // A 500 between them breaks the run of gateway errors.
+        s.outcome(0, Outcome::Status(500));
+        s.outcome(0, Outcome::Status(504));
+        assert!(!s.down(0));
+        s.outcome(0, Outcome::Status(503));
+        assert!(s.down(0));
+    }
+
+    #[test]
+    fn outlier_keeps_targets_within_max_percent() {
+        let mut up = upstream(&[1, 1, 1, 1], Balancing::RoundRobin);
+        up.outlier = outlier(1, 0, 50);
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        for i in 0..4 {
+            s.outcome(i, Outcome::Failed);
+        }
+        assert_eq!((0..4).filter(|&i| s.down(i)).count(), 2);
+        // At least one may go out, even of a single target.
+        let mut one = upstream(&[1], Balancing::RoundRobin);
+        one.outlier = outlier(1, 0, 10);
+        let s = State::new(&one, 1, &Reuse::default(), &[]).unwrap();
+        s.outcome(0, Outcome::Failed);
+        assert!(s.down(0));
+        assert!(pick(&s, 0).is_none());
+    }
+
+    #[test]
+    fn circuit_breaker_caps_requests_and_retries() {
+        let mut up = upstream(&[1, 1], Balancing::RoundRobin);
+        up.circuit = Some(Circuit {
+            max_requests: 2,
+            max_retries: 1,
+        });
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        let a = s.admit().unwrap();
+        let b = s.admit().unwrap();
+        assert!(s.admit().is_none());
+        assert_eq!(s.load().open.load(Ordering::Relaxed), 1);
+        drop(a);
+        assert!(s.admit().is_some());
+        drop(b);
+        let r = s.admit_retry().unwrap();
+        assert!(s.admit_retry().is_none());
+        drop(r);
+        assert!(s.admit_retry().is_some());
+        // Without limits every request passes.
+        let free = state(&[1], Balancing::RoundRobin);
+        let held: Vec<_> = (0..100).map(|_| free.admit().unwrap()).collect();
+        assert_eq!(held.len(), 100);
+    }
+
+    #[test]
+    fn retry_backs_off_and_tries_targets_again() {
+        let mut up = upstream(&[1, 1], Balancing::RoundRobin);
+        up.max_fails = 0;
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut p = test_proxy();
+        p.backoff = Some((Duration::from_millis(20), Duration::from_millis(50)));
+        p.tries = 4;
+        let mut c = Choice {
+            tried: 0b11,
+            ..Default::default()
+        };
+        let arrived = Instant::now();
+        rt.block_on(async {
+            // Each retry waits at least its backoff (timers may fire late).
+            for (n, lo) in [20, 40, 50].into_iter().enumerate() {
+                let t = tokio::time::Instant::now();
+                retry(&p, &s, &mut c, n as u32 + 1, arrived).await.unwrap();
+                let took = t.elapsed().as_millis() as u64;
+                assert!(took >= lo, "retry {n}: {took} ms");
+                // Every target was tried: they may be again.
+                assert_eq!(c.tried, 0);
+                c.tried = 0b11;
+            }
+            // The same try passes the gate once.
+            let t = tokio::time::Instant::now();
+            retry(&p, &s, &mut c, 3, arrived).await.unwrap();
+            assert!(t.elapsed() < Duration::from_millis(5));
+        });
+        // The request timeout ends the wait with 504.
+        p.request_timeout = Some(Duration::from_millis(10));
+        let mut c = Choice::default();
+        let r = rt.block_on(retry(&p, &s, &mut c, 1, Instant::now()));
+        assert_eq!(r, Err(Some(504)));
+        // Over max_retries the request does not retry.
+        let mut up = upstream(&[1, 1], Balancing::RoundRobin);
+        up.circuit = Some(Circuit {
+            max_requests: 0,
+            max_retries: 1,
+        });
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        let p = test_proxy();
+        let mut a = Choice::default();
+        let mut b = Choice::default();
+        rt.block_on(async {
+            assert_eq!(retry(&p, &s, &mut a, 1, Instant::now()).await, Ok(()));
+            assert_eq!(retry(&p, &s, &mut b, 1, Instant::now()).await, Err(None));
+            drop(a);
+            assert_eq!(retry(&p, &s, &mut b, 2, Instant::now()).await, Ok(()));
+        });
+    }
+
+    #[test]
+    fn backoff_doubles_to_the_cap_with_jitter() {
+        let b = (Duration::from_millis(100), Duration::from_millis(250));
+        for (n, (lo, hi)) in [(100, 150), (200, 300), (250, 375), (250, 375)]
+            .into_iter()
+            .enumerate()
+        {
+            let waits: Vec<u64> = (0..200)
+                .map(|_| backoff_wait(b, n as u32).as_millis() as u64)
+                .collect();
+            assert!(
+                waits.iter().all(|w| (lo..=hi).contains(w)),
+                "retry {n}: {waits:?}"
+            );
+            // The jitter spreads the waits.
+            assert!(waits.iter().any(|&w| w > lo + (hi - lo) / 2), "retry {n}");
+        }
+        // Huge retry counts saturate rather than overflow.
+        assert_eq!(
+            backoff_wait((Duration::from_millis(1), Duration::from_millis(1)), 99),
+            Duration::from_millis(1)
+        );
+    }
+
+    fn test_proxy() -> proxelo_snapshot::Proxy {
+        proxelo_snapshot::Proxy {
+            upstream: 0,
+            connect_timeout: Duration::from_secs(60),
+            send_timeout: Duration::from_secs(60),
+            read_timeout: Duration::from_secs(60),
+            next: proxelo_snapshot::NextOn::default(),
+            tries: 0,
+            intercept: false,
+            limit_rate: 0,
+            next_timeout: None,
+            response_timeout: None,
+            request_timeout: None,
+            backoff: None,
+            socket_keepalive: false,
+            socket: Default::default(),
+            force_ranges: false,
+            ignore_client_abort: false,
+            stream_body: false,
+            unbuffered: false,
+            pass_trailers: false,
+            target: None,
+        }
     }
 
     #[test]

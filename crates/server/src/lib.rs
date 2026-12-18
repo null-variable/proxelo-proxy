@@ -189,6 +189,10 @@ impl Server {
             if let Some(s) = state.sessions() {
                 reuse.sessions.insert(state.id.clone(), s.clone());
             }
+            reuse
+                .loads
+                .entry(state.id.clone())
+                .or_insert_with(|| state.load().clone());
             for (addr, peer) in state.peers() {
                 reuse
                     .peers

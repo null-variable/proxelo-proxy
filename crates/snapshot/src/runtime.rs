@@ -716,6 +716,7 @@ pub struct Route {
     pub internal: bool,
     pub post_action: Option<PostAction>,
     pub mirror: Option<Box<Mirror>>,
+    pub fault: Option<Fault>,
     /// Upstream request and response edits of the route's action.
     pub edits: Option<Box<crate::ProxyEdits>>,
     /// Core settings of this route's requests.
@@ -811,6 +812,8 @@ pub struct Proxy {
     pub response_timeout: Option<Duration>,
     /// The whole request across tries, from its arrival.
     pub request_timeout: Option<Duration>,
+    /// Wait before a retry: the first and the longest; `None`: none.
+    pub backoff: Option<(Duration, Duration)>,
     pub socket_keepalive: bool,
     /// proxy_socket_rcvbuf and proxy_socket_sndbuf.
     pub socket: Buffers,
@@ -1122,11 +1125,44 @@ pub struct Upstream {
     /// 0 disables passive health.
     pub max_fails: u32,
     pub fail_timeout: Duration,
+    /// Limits across all targets; `None`: none.
+    pub circuit: Option<Circuit>,
+    /// Ejection after errors in a row; `None`: none.
+    pub outlier: Option<Outlier>,
     pub tls: Option<UpstreamTls>,
     /// No fixed targets: proxy targets are resolved per request with
     /// `resolver` (nginx proxy_pass with variables).
     pub dynamic: bool,
     pub resolver: Option<proxelo_api::snapshot::v1::Resolver>,
+}
+
+/// Limits across an upstream's targets (Envoy circuit breakers); 0: no
+/// limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Circuit {
+    pub max_requests: u32,
+    pub max_retries: u32,
+}
+
+/// Envoy outlier detection by errors in a row; 0: not counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outlier {
+    pub errors: u32,
+    pub gateway_errors: u32,
+    pub base_ejection: Duration,
+    pub max_ejection: Duration,
+    /// Percent of the targets out at once at most.
+    pub max_percent: u32,
+}
+
+/// Fault injection of a route; shares in basis points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fault {
+    pub delay: Duration,
+    pub delay_bp: u32,
+    /// 0: no abort.
+    pub abort_status: u16,
+    pub abort_bp: u32,
 }
 
 /// One address of a configured target. A host name with several addresses
@@ -1441,6 +1477,10 @@ fn proxy(p: &ir::ProxyAction, target: Option<Arc<Template>>) -> Proxy {
         next_timeout: opt_ms(p.next_upstream_timeout_ms),
         response_timeout: opt_ms(p.response_timeout_ms),
         request_timeout: opt_ms(p.request_timeout_ms),
+        backoff: opt_ms(p.retry_backoff_ms).map(|b| {
+            let max = opt_ms(p.retry_max_backoff_ms).unwrap_or(b * 10);
+            (b, max.max(b))
+        }),
         socket_keepalive: p.socket_keepalive,
         socket: Buffers::build(p.socket.as_ref()),
         force_ranges: p.force_ranges,
@@ -2062,6 +2102,36 @@ impl Runtime {
                 resolver: up.resolver.clone(),
                 max_fails: up.max_fails,
                 fail_timeout: ms(up.fail_timeout_ms, Duration::from_secs(10)),
+                circuit: up
+                    .circuit_breaker
+                    .filter(|c| c.max_requests != 0 || c.max_retries != 0)
+                    .map(|c| Circuit {
+                        max_requests: c.max_requests,
+                        max_retries: c.max_retries,
+                    }),
+                outlier: match up.outlier_detection {
+                    Some(o) if o.consecutive_errors != 0 || o.consecutive_gateway_errors != 0 => {
+                        if o.max_ejection_percent > 100 {
+                            return Err(BuildError::Field {
+                                field: format!("{at}.outlier_detection.max_ejection_percent"),
+                                error: "must be at most 100".into(),
+                            });
+                        }
+                        let base = ms(o.base_ejection_ms, Duration::from_secs(30));
+                        Some(Outlier {
+                            errors: o.consecutive_errors,
+                            gateway_errors: o.consecutive_gateway_errors,
+                            base_ejection: base,
+                            max_ejection: ms(o.max_ejection_ms, Duration::from_secs(300)).max(base),
+                            max_percent: if o.max_ejection_percent == 0 {
+                                10
+                            } else {
+                                o.max_ejection_percent
+                            },
+                        })
+                    }
+                    _ => None,
+                },
             });
         }
 
@@ -2551,6 +2621,7 @@ impl SiteBuilder<'_> {
                 .map(|m| filters::mirror(m, self.named_base).map(Box::new))
                 .transpose()
                 .map_err(|(f, e)| self.err(format!("{at}.mirror.{f}"), e))?,
+            fault: self.fault(route.fault.as_ref(), &format!("{at}.fault"))?,
             edits: match route.action.as_ref().and_then(|a| a.kind.as_ref()) {
                 Some(action::Kind::Proxy(p)) => Some((p, "proxy")),
                 Some(action::Kind::Gateway(g)) => g.proxy.as_ref().map(|p| (p, "gateway.proxy")),
@@ -2572,6 +2643,24 @@ impl SiteBuilder<'_> {
                 .map_err(|(f, e)| self.err(format!("{at}.http.{f}"), e))?,
             children: None,
         })
+    }
+
+    fn fault(&self, f: Option<&ir::Fault>, at: &str) -> Result<Option<Fault>, BuildError> {
+        let Some(f) = f else { return Ok(None) };
+        if f.delay_basis_points > 10_000 || f.abort_basis_points > 10_000 {
+            return Err(self.err(at, "shares must be at most 10000 basis points"));
+        }
+        if f.abort_status != 0 && !(400..=599).contains(&f.abort_status) {
+            return Err(self.err(format!("{at}.abort_status"), "must be 400 to 599"));
+        }
+        let delay = f.delay_ms != 0 && f.delay_basis_points != 0;
+        let abort = f.abort_status != 0 && f.abort_basis_points != 0;
+        Ok((delay || abort).then(|| Fault {
+            delay: Duration::from_millis(if delay { u64::from(f.delay_ms) } else { 0 }),
+            delay_bp: if delay { f.delay_basis_points } else { 0 },
+            abort_status: if abort { f.abort_status as u16 } else { 0 },
+            abort_bp: if abort { f.abort_basis_points } else { 0 },
+        }))
     }
 
     fn post_action(&self, p: Option<&ir::PostAction>) -> Option<PostAction> {

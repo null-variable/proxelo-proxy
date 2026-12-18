@@ -346,7 +346,7 @@ impl Conn {
                     opened: std::time::Instant::now(),
                 },
                 Err(_) => {
-                    ups.failed(i);
+                    ups.errored(i);
                     active.metrics.upstream_failure(f.upstream, i);
                     return Err(500);
                 }
@@ -377,7 +377,7 @@ impl Conn {
             }
         };
         if !head {
-            ups.failed(i);
+            ups.errored(i);
             active.metrics.upstream_failure(f.upstream, i);
             return Err(500);
         }

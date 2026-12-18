@@ -831,6 +831,9 @@ impl Conn {
             }
             let outcome = phases.run(&mut self.x);
             done.route = phases.route;
+            if let Some(d) = phases.delay.take() {
+                tokio::time::sleep(d).await;
+            }
             // The route's core settings, for the body it reads and the
             // response it makes.
             let http = match phases.route {
