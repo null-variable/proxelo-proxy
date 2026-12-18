@@ -461,7 +461,7 @@ async fn connect<'a>(
         };
         tries += 1;
         let i = picked.index;
-        x.sent.upstream_addr = Some(ups.pools()[i].addr);
+        x.sent.upstream_addr = Some(ups.pools()[i].addr.clone());
         let started = Instant::now();
         match ups
             .connect(
@@ -1196,8 +1196,15 @@ async fn udp_session(
     let Some(picked) = ups.pick(&mut choice, &x.tmpl) else {
         return 502;
     };
-    let target = ups.pools()[picked.index].addr;
-    x.sent.upstream_addr = Some(target);
+    let target = match &ups.pools()[picked.index].addr {
+        proxelo_snapshot::TargetAddr::Inet(a) => *a,
+        // A datagram stream has no Unix socket peer.
+        proxelo_snapshot::TargetAddr::Unix(_) => {
+            ups.failed(picked.index);
+            return 502;
+        }
+    };
+    x.sent.upstream_addr = Some(target.into());
     let local = s
         .bind
         .as_ref()

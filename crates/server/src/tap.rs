@@ -161,6 +161,7 @@ pub(crate) fn record(x: &Exchange, site: &str, route: Option<&str>) {
         upstream: x
             .sent
             .upstream_addr
+            .as_ref()
             .map(|a| a.to_string())
             .unwrap_or_default(),
         upstream_status: u32::from(x.sent.upstream_status),

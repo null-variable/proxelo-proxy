@@ -352,7 +352,7 @@ impl Conn {
                 }
             },
         };
-        self.auth_head(f, &ups.host, ups.keepalive, pool.addr);
+        self.auth_head(f, &ups.host, ups.keepalive, &pool.addr);
         if write_timeout(&mut up.stream, &self.out, f.timeout)
             .await
             .is_err()
@@ -443,7 +443,13 @@ impl Conn {
 
     /// The forward auth request: GET of the expanded URI with the client's
     /// headers and where the request was going.
-    fn auth_head(&mut self, f: &ForwardAuth, host: &str, keepalive: bool, target: SocketAddr) {
+    fn auth_head(
+        &mut self,
+        f: &ForwardAuth,
+        host: &str,
+        keepalive: bool,
+        target: &proxelo_snapshot::TargetAddr,
+    ) {
         expand(&mut self.x, &f.uri);
         let mut out = std::mem::take(&mut self.out);
         out.clear();
@@ -465,7 +471,7 @@ impl Conn {
             out.extend_from_slice(b"\r\n");
         }
         if host.is_empty() {
-            let _ = std::io::Write::write_fmt(&mut out, format_args!("Host: {target}\r\n"));
+            crate::upstream::push_host(&mut out, target);
         } else {
             out.extend_from_slice(b"Host: ");
             out.extend_from_slice(host.as_bytes());

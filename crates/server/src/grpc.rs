@@ -167,7 +167,7 @@ impl Conn {
             tries += 1;
             let i = picked.index;
             let pool = &ups.pools()[i];
-            self.x.sent.upstream_addr = Some(pool.addr);
+            self.x.sent.upstream_addr = Some(pool.addr.clone());
             let started = Instant::now();
             let local = crate::edits::bind(&mut self.x, route.edits.as_deref());
             let send = match sender(ups, i, p, local).await {
@@ -330,7 +330,10 @@ impl Conn {
             path.extend_from_slice(self.x.req.target.get(&self.x.head));
         }
         let authority = if host.is_empty() {
-            pool.addr.to_string()
+            match &pool.addr {
+                proxelo_snapshot::TargetAddr::Inet(a) => a.to_string(),
+                proxelo_snapshot::TargetAddr::Unix(_) => "localhost".into(),
+            }
         } else {
             host.to_string()
         };

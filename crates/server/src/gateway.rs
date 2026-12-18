@@ -391,8 +391,7 @@ impl Conn {
             };
             *tries += 1;
             let i = picked.index;
-            let addr = ups.pools()[i].addr;
-            self.x.sent.upstream_addr = Some(addr);
+            self.x.sent.upstream_addr = Some(ups.pools()[i].addr.clone());
             let started = Instant::now();
             let local = crate::edits::bind(&mut self.x, edits);
             // TLS when the upstream has it (nginx uwsgis://, grpcs://).

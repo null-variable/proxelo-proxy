@@ -1133,8 +1133,8 @@ pub struct Upstream {
 /// gives one `Target` per address, all with the same `name`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    pub addr: SocketAddr,
-    /// The address as configured, host:port.
+    pub addr: TargetAddr,
+    /// The address as configured, host:port or unix:/path.
     pub name: Box<str>,
     pub weight: u32,
     pub backup: bool,
@@ -1200,6 +1200,36 @@ pub struct StickyCookie {
     pub name: Box<str>,
     /// Attributes after the value, starting with "; ".
     pub attributes: Box<str>,
+}
+
+/// Where a target is: a TCP address, or a Unix socket path (nginx
+/// `server unix:/path`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TargetAddr {
+    Inet(SocketAddr),
+    Unix(Arc<std::path::Path>),
+}
+
+impl TargetAddr {
+    /// The Unix socket path of an address written `unix:/path`.
+    pub fn unix(address: &str) -> Option<&str> {
+        address.strip_prefix("unix:").filter(|p| p.starts_with('/'))
+    }
+}
+
+impl From<SocketAddr> for TargetAddr {
+    fn from(a: SocketAddr) -> Self {
+        Self::Inet(a)
+    }
+}
+
+impl fmt::Display for TargetAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inet(a) => a.fmt(f),
+            Self::Unix(p) => write!(f, "unix:{}", p.display()),
+        }
+    }
 }
 
 /// Addresses of host names, from the DNS re-resolution of targets marked
@@ -1917,6 +1947,20 @@ impl Runtime {
         for (u, up) in snap.upstreams.iter().enumerate() {
             let mut targets = Vec::new();
             for (t, target) in up.targets.iter().enumerate() {
+                let peer = |addr: TargetAddr| Target {
+                    addr,
+                    name: target.address.as_str().into(),
+                    weight: target.weight.max(1),
+                    backup: target.backup,
+                    down: target.down,
+                    max_conns: target.max_conns,
+                    slow_start: Duration::from_millis(target.slow_start_ms.into()),
+                    route: target.route.as_str().into(),
+                };
+                if let Some(path) = TargetAddr::unix(&target.address) {
+                    targets.push(peer(TargetAddr::Unix(std::path::Path::new(path).into())));
+                    continue;
+                }
                 let key = resolve_key(&target.address, up.resolver.as_ref());
                 let addrs = match resolved.get(&key) {
                     Some(a) if target.resolve => a.clone(),
@@ -1937,22 +1981,13 @@ impl Runtime {
                 };
                 // A name with several addresses becomes one peer per address,
                 // each with the configured weight, as in nginx.
-                targets.extend(addrs.iter().map(|&addr| Target {
-                    addr,
-                    name: target.address.as_str().into(),
-                    weight: target.weight.max(1),
-                    backup: target.backup,
-                    down: target.down,
-                    max_conns: target.max_conns,
-                    slow_start: Duration::from_millis(target.slow_start_ms.into()),
-                    route: target.route.as_str().into(),
-                }));
+                targets.extend(addrs.iter().map(|&addr| peer(addr.into())));
             }
             if up.discovered
                 && let Some(addrs) = resolved.get(&discovered_key(&up.id))
             {
                 targets.extend(addrs.iter().map(|&addr| Target {
-                    addr,
+                    addr: addr.into(),
                     name: addr.to_string().into(),
                     weight: 1,
                     backup: false,
@@ -3378,7 +3413,7 @@ mod tests {
         assert_eq!(
             &*rt.upstreams[0].targets,
             &[Target {
-                addr: "127.0.0.1:9000".parse().unwrap(),
+                addr: TargetAddr::Inet("127.0.0.1:9000".parse().unwrap()),
                 name: "127.0.0.1:9000".into(),
                 weight: 1,
                 backup: false,

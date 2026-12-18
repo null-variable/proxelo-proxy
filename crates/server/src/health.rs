@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use proxelo_http1::{Response, parse_response};
-use proxelo_snapshot::{CheckKind, HealthCheck, Resolved};
+use proxelo_snapshot::{CheckKind, HealthCheck, Resolved, TargetAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -17,24 +17,31 @@ use crate::Active;
 /// this much.
 const PROBE_MAX: usize = 64 * 1024;
 
+/// A probe's connection.
+trait Probe: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send> Probe for T {}
+
 /// Probes `addr` once.
-async fn probe(addr: SocketAddr, host: &str, h: &HealthCheck) -> Result<(), String> {
-    let addr = if h.port == 0 {
-        addr
-    } else {
-        SocketAddr::new(addr.ip(), h.port)
+async fn probe(addr: &TargetAddr, host: &str, h: &HealthCheck) -> Result<(), String> {
+    let addr = match addr {
+        TargetAddr::Inet(a) if h.port != 0 => SocketAddr::new(a.ip(), h.port).into(),
+        a => a.clone(),
     };
     let run = async {
-        let mut s = TcpStream::connect(addr)
-            .await
-            .map_err(|e| format!("connect: {e}"))?;
+        let mut s: std::pin::Pin<Box<dyn Probe>> = match &addr {
+            TargetAddr::Inet(a) => TcpStream::connect(a).await.map(|s| Box::pin(s) as _),
+            TargetAddr::Unix(p) => tokio::net::UnixStream::connect(p)
+                .await
+                .map(|s| Box::pin(s) as _),
+        }
+        .map_err(|e| format!("connect: {e}"))?;
         if h.kind == CheckKind::Tcp {
             return Ok(());
         }
-        let host = if host.is_empty() {
-            addr.to_string()
-        } else {
-            host.to_owned()
+        let host = match (&addr, host.is_empty()) {
+            (_, false) => host.to_owned(),
+            (TargetAddr::Inet(a), true) => a.to_string(),
+            (TargetAddr::Unix(_), true) => "localhost".into(),
         };
         let req = format!(
             "GET {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: proxelo-health\r\nConnection: close\r\n\r\n",
@@ -98,7 +105,7 @@ async fn check_loop(weak: Weak<Active>, u: usize, i: usize) {
             let Some(h) = &up.health_check else {
                 return;
             };
-            let r = probe(up.targets[i].addr, &up.host, h).await;
+            let r = probe(&up.targets[i].addr, &up.host, h).await;
             active.upstreams[u].probed(i, r, h.fails, h.passes);
             h.interval
         };

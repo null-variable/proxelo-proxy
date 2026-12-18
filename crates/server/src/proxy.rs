@@ -1,17 +1,17 @@
 //! `proxy_pass` to an upstream over HTTP/1.1 with keepalive connections.
 
-use std::io::Write as _;
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use proxelo_http1::{Body, ChunkedDecoder, HeaderKind, Method, Version, parse_response, push_hex};
-use proxelo_snapshot::{Balancing, BodyInFile, Proxy, ProxyEdits, Route, Sticky, TimeMetric};
+use proxelo_snapshot::{
+    Balancing, BodyInFile, Proxy, ProxyEdits, Route, Sticky, TargetAddr, TimeMetric,
+};
 use tokio::io::AsyncRead;
 
 use crate::conn::{BodyLeft, Conn, Fail, KeepAlive, upstream_fail};
 use crate::exchange::Exchange;
 use crate::io::write_timeout;
-use crate::upstream::{Choice, Conn as UpConn, ConnectError, State, UpStream};
+use crate::upstream::{Choice, Conn as UpConn, ConnectError, State, UpStream, push_host};
 use crate::{Active, compress, headers, reply};
 
 /// `proxy_buffer_size`: the upstream response head must fit.
@@ -172,7 +172,7 @@ impl Conn {
             tries += 1;
             let i = picked.index;
             let pool = &ups.pools()[i];
-            self.x.sent.upstream_addr = Some(pool.addr);
+            self.x.sent.upstream_addr = Some(pool.addr.clone());
             let connect = Instant::now();
             let mut up = match pool.take() {
                 Some(c) => c,
@@ -222,7 +222,7 @@ impl Conn {
                     .into(),
                 None => std::borrow::Cow::Borrowed(&*ups.host),
             };
-            let head = self.upstream_head(pool.addr, &host, ups.keepalive, upgrade, route);
+            let head = self.upstream_head(&pool.addr, &host, ups.keepalive, upgrade, route);
             let last =
                 !replayable || !ups.has_next(choice.tried) || (p.tries != 0 && tries >= p.tries);
             let exchanged = crate::upstream::until(
@@ -791,7 +791,7 @@ impl Conn {
     /// $proxy_host`. The route's request headers are applied.
     pub(crate) fn upstream_head(
         &mut self,
-        target: SocketAddr,
+        target: &TargetAddr,
         host: &str,
         keepalive: bool,
         upgrade: Option<proxelo_http1::Span>,
@@ -861,7 +861,7 @@ impl Conn {
         }
         if !has_host {
             if host.is_empty() {
-                _ = write!(out, "Host: {target}\r\n");
+                push_host(&mut out, target);
             } else {
                 out.extend_from_slice(b"Host: ");
                 out.extend_from_slice(host.as_bytes());

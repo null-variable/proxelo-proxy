@@ -1,6 +1,8 @@
 //! Password hashes in the formats nginx's auth_basic_user_file accepts:
 //! its own `$apr1$`, `{PLAIN}`, `{SHA}` and `{SSHA}`, and what glibc crypt()
-//! takes on common systems (`$1$`, `$5$`, `$6$`, bcrypt).
+//! takes on common systems (`$1$`, `$5$`, `$6$`, bcrypt). Caddy's
+//! basic_auth adds Argon2id PHC strings (`$argon2id$`) and its legacy
+//! scrypt, stored as `{SCRYPT}<base64 salt>$<base64 key>`.
 
 use openssl::base64;
 use openssl::hash::{Hasher, MessageDigest, hash};
@@ -47,7 +49,75 @@ pub(crate) fn verify(password: &[u8], stored: &str) -> bool {
     if stored.starts_with("$2") {
         return bcrypt::verify(password, stored).unwrap_or(false);
     }
+    if let Some(rest) = stored.strip_prefix("$argon2id$") {
+        return argon2id(password, rest).unwrap_or(false);
+    }
+    if let Some(rest) = stored.strip_prefix("{SCRYPT}") {
+        return scrypt(password, rest).unwrap_or(false);
+    }
     false
+}
+
+/// Argon2id memory cost limit, in KiB: a hash asking for more (256 MiB)
+/// never matches rather than let a configuration exhaust memory.
+const ARGON2_MAX_KIB: u32 = 256 * 1024;
+
+/// A PHC string's parameters and hash after `$argon2id$`:
+/// `v=19$m=<KiB>,t=<iterations>,p=<lanes>$<salt>$<hash>` in unpadded base64.
+fn argon2id(password: &[u8], rest: &str) -> Option<bool> {
+    let mut parts = rest.split('$');
+    let first = parts.next()?;
+    // The version is optional; 19 (0x13) is the only one.
+    let params = match first.strip_prefix("v=") {
+        Some("19") => parts.next()?,
+        Some(_) => return None,
+        None => first,
+    };
+    let (salt, want) = (unpadded(parts.next()?)?, unpadded(parts.next()?)?);
+    if parts.next().is_some() || want.is_empty() || salt.len() < 8 {
+        return None;
+    }
+    let (mut m, mut t, mut p) = (0u32, 0u32, 0u32);
+    for kv in params.split(',') {
+        let (k, v) = kv.split_once('=')?;
+        let v: u32 = v.parse().ok()?;
+        match k {
+            "m" => m = v,
+            "t" => t = v,
+            "p" => p = v,
+            _ => return None,
+        }
+    }
+    if m == 0 || m > ARGON2_MAX_KIB || t == 0 || t > 16 || p == 0 || p > 16 {
+        return None;
+    }
+    let mut out = vec![0u8; want.len()];
+    openssl::kdf::argon2id(None, password, &salt, None, None, t, p, m, &mut out).ok()?;
+    Some(eq(&out, &want))
+}
+
+/// Caddy's scrypt: N=32768, r=8, p=1 and a 32-byte key over the salt.
+fn scrypt(password: &[u8], rest: &str) -> Option<bool> {
+    let (salt, want) = rest.split_once('$')?;
+    let (salt, want) = (
+        base64::decode_block(salt).ok()?,
+        base64::decode_block(want).ok()?,
+    );
+    if want.is_empty() {
+        return None;
+    }
+    let mut out = vec![0u8; want.len()];
+    openssl::pkcs5::scrypt(password, &salt, 32768, 8, 1, 64 << 20, &mut out).ok()?;
+    Some(eq(&out, &want))
+}
+
+/// Decodes unpadded standard base64, as PHC strings use.
+fn unpadded(s: &str) -> Option<Vec<u8>> {
+    let mut padded = s.to_owned();
+    while !padded.len().is_multiple_of(4) {
+        padded.push('=');
+    }
+    base64::decode_block(&padded).ok()
 }
 
 fn eq(a: &[u8], b: &[u8]) -> bool {
@@ -156,5 +226,20 @@ mod tests {
         }
         assert!(!verify(b"secret", "secret"));
         assert!(!verify(b"secret", "{SHA}!!"));
+    }
+
+    /// Caddy's documented example (Bob, "hiccup"), a hash made with
+    /// argon2-cffi, and Caddy's scrypt over salt "salt".
+    #[test]
+    fn caddy_hashes() {
+        let bob = "$argon2id$v=19$m=47104,t=1,p=1$zJPvVe48N64JUa9MFlVhiw$b5Tznu0PxnA4TciY6qYe2BFPxncF1ePQaeNukHhH1cU";
+        assert!(verify(b"hiccup", bob));
+        assert!(!verify(b"hiccuP", bob));
+        // Over the memory limit: never matches.
+        assert!(!verify(b"hiccup", &bob.replace("m=47104", "m=1048576")));
+        let scrypt = "{SCRYPT}c2FsdA==$S8D9UH6TpgB2gCE0HscmxXwAy1WkcCoWUBMTZVAM9HE=";
+        assert!(verify(b"password", scrypt), "{scrypt}");
+        assert!(!verify(b"passworD", scrypt));
+        assert!(!verify(b"password", "{SCRYPT}c2FsdA=="));
     }
 }

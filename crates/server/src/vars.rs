@@ -403,7 +403,7 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         Var::ConnectionsWriting => push_u64(out, crate::metrics::status().writing),
         Var::ConnectionsWaiting => push_u64(out, crate::metrics::status().waiting),
         Var::UpstreamAddr => {
-            if let Some(a) = x.sent.upstream_addr {
+            if let Some(a) = &x.sent.upstream_addr {
                 _ = write!(out, "{a}");
             }
         }

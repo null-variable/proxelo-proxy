@@ -17,7 +17,7 @@ pub(crate) struct Sent {
     /// Bytes written to the client, head included.
     pub bytes: u64,
     pub body_bytes: u64,
-    pub upstream_addr: Option<SocketAddr>,
+    pub upstream_addr: Option<proxelo_snapshot::TargetAddr>,
     pub upstream_status: u16,
     /// Seconds.
     pub upstream_connect: Option<f64>,

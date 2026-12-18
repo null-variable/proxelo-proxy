@@ -180,7 +180,7 @@ pub(crate) async fn upstream<'a>(
     let targets: Vec<Target> = addrs
         .iter()
         .map(|&addr| Target {
-            addr,
+            addr: addr.into(),
             name: key.1.clone(),
             weight: 1,
             backup: false,

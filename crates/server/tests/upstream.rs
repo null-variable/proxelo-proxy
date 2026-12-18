@@ -536,3 +536,57 @@ fn upgrade_needs_connection_upgrade() {
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
     assert!(!body.contains("upgrade"), "{body}");
 }
+
+#[test]
+fn unix_socket_target() {
+    let dir = std::env::temp_dir().join(format!("pxunix-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("app.sock");
+    let _ = std::fs::remove_file(&path);
+    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                        _ => return,
+                    }
+                }
+                // The body is the Host the proxy sent.
+                let head = String::from_utf8_lossy(&buf).into_owned();
+                let host = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Host: "))
+                    .unwrap_or("")
+                    .to_owned();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{host}",
+                    host.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            });
+        }
+    });
+    let mut up = upstream(&[]);
+    up.targets.push(Target {
+        address: format!("unix:{}", path.display()),
+        weight: 1,
+        ..Default::default()
+    });
+    up.health_check = Some(HealthCheck {
+        kind: health_check::Kind::Http.into(),
+        interval_ms: 50,
+        timeout_ms: 500,
+        ..Default::default()
+    });
+    let addr = start(&snapshot(up));
+    thread::sleep(Duration::from_millis(150));
+    let (head, body) = get(addr, "");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, "localhost");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use proxelo_snapshot::{Balancing, Target, TimeMetric, Upstream};
+use proxelo_snapshot::{Balancing, Target, TargetAddr, TimeMetric, Upstream};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
@@ -153,9 +153,9 @@ pub(crate) struct State {
 #[derive(Default)]
 pub(crate) struct Reuse {
     /// By target address, idle limit and idle timeout.
-    pub pools: HashMap<(SocketAddr, u32, Duration), Arc<Pool>>,
+    pub pools: HashMap<(TargetAddr, u32, Duration), Arc<Pool>>,
     /// By upstream ID and target address.
-    pub peers: HashMap<(Box<str>, SocketAddr), Arc<Peer>>,
+    pub peers: HashMap<(Box<str>, TargetAddr), Arc<Peer>>,
     /// Learned sticky sessions by upstream ID.
     pub sessions: HashMap<Box<str>, Arc<Sessions>>,
 }
@@ -166,7 +166,7 @@ pub(crate) struct Reuse {
 pub(crate) struct Sessions(Mutex<HashMap<Box<[u8]>, Session>>);
 
 /// A learned session's target address and last use.
-type Session = (SocketAddr, u64);
+type Session = (TargetAddr, u64);
 
 /// An upstream's sticky learn sessions and their limits.
 struct Learn {
@@ -382,10 +382,10 @@ impl State {
         let pools = targets
             .iter()
             .map(|t| {
-                let key = (t.addr, up.keepalive_idle, up.keepalive_timeout);
+                let key = (t.addr.clone(), up.keepalive_idle, up.keepalive_timeout);
                 reuse.pools.get(&key).cloned().unwrap_or_else(|| {
                     Arc::new(Pool::new(
-                        t.addr,
+                        t.addr.clone(),
                         up.keepalive_idle,
                         up.keepalive_timeout,
                         shards,
@@ -398,7 +398,7 @@ impl State {
             .map(|t| {
                 reuse
                     .peers
-                    .get(&(up.id.clone(), t.addr))
+                    .get(&(up.id.clone(), t.addr.clone()))
                     .cloned()
                     .unwrap_or_default()
             })
@@ -488,8 +488,11 @@ impl State {
         &self.pools
     }
 
-    pub fn peers(&self) -> impl Iterator<Item = (SocketAddr, &Arc<Peer>)> {
-        self.pools.iter().map(|p| p.addr).zip(self.peers.iter())
+    pub fn peers(&self) -> impl Iterator<Item = (TargetAddr, &Arc<Peer>)> {
+        self.pools
+            .iter()
+            .map(|p| p.addr.clone())
+            .zip(self.peers.iter())
     }
 
     pub fn len(&self) -> usize {
@@ -593,11 +596,11 @@ impl State {
     pub fn by_session(&self, id: &[u8]) -> Option<usize> {
         let l = self.learn.as_ref()?;
         let map = l.sessions.0.lock().unwrap_or_else(|e| e.into_inner());
-        let &(addr, last) = map.get(id)?;
-        if now_ms().saturating_sub(last) >= l.timeout_ms {
+        let (addr, last) = map.get(id)?;
+        if now_ms().saturating_sub(*last) >= l.timeout_ms {
             return None;
         }
-        self.pools.iter().position(|p| p.addr == addr)
+        self.pools.iter().position(|p| p.addr == *addr)
     }
 
     /// Learns that session `id` is on target `i`, as nginx's learn_peer: a
@@ -607,11 +610,11 @@ impl State {
     pub fn learn(&self, id: &[u8], i: usize, create: bool) {
         let Some(l) = &self.learn else { return };
         let now = now_ms();
-        let addr = self.pools[i].addr;
+        let addr = &self.pools[i].addr;
         let mut map = l.sessions.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = map.get_mut(id) {
             if create || now.saturating_sub(s.1) < l.timeout_ms {
-                *s = (addr, now);
+                *s = (addr.clone(), now);
             }
             return;
         }
@@ -623,7 +626,7 @@ impl State {
         {
             map.remove(&oldest);
         }
-        map.insert(id.into(), (addr, now));
+        map.insert(id.into(), (addr.clone(), now));
     }
 
     /// The first target with sticky route `v`.
@@ -1021,7 +1024,7 @@ pub(crate) struct Conn {
 
 /// Idle connections to one target, one LIFO stack per worker.
 pub(crate) struct Pool {
-    pub addr: SocketAddr,
+    pub addr: TargetAddr,
     /// The HTTP/2 connection grpc requests to this target share.
     pub h2: tokio::sync::Mutex<Option<h2::client::SendRequest<bytes::Bytes>>>,
     max_idle: usize,
@@ -1030,7 +1033,7 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
-    fn new(addr: SocketAddr, max_idle: u32, timeout: Duration, shards: usize) -> Self {
+    fn new(addr: TargetAddr, max_idle: u32, timeout: Duration, shards: usize) -> Self {
         let max_idle = max_idle as usize;
         Self {
             addr,
@@ -1043,8 +1046,8 @@ impl Pool {
         }
     }
 
-    pub fn key(&self) -> (SocketAddr, u32, Duration) {
-        (self.addr, self.max_idle as u32, self.timeout)
+    pub fn key(&self) -> (TargetAddr, u32, Duration) {
+        (self.addr.clone(), self.max_idle as u32, self.timeout)
     }
 
     fn shard(&self) -> std::sync::MutexGuard<'_, Vec<Idle>> {
@@ -1087,17 +1090,20 @@ impl Pool {
     }
 }
 
-/// An upstream connection: plain TCP or TLS (proxy_pass https://).
+/// An upstream connection: plain TCP, TLS (proxy_pass https://), or a
+/// Unix socket (nginx `server unix:/path`).
 pub(crate) enum UpStream {
     Tcp(TcpStream),
     Tls(Box<tokio_openssl::SslStream<TcpStream>>),
+    Unix(tokio::net::UnixStream),
 }
 
 impl UpStream {
-    fn tcp(&self) -> &TcpStream {
+    fn try_read(&self, b: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Self::Tcp(s) => s,
-            Self::Tls(s) => s.get_ref(),
+            Self::Tcp(s) => s.try_read(b),
+            Self::Tls(s) => s.get_ref().try_read(b),
+            Self::Unix(s) => s.try_read(b),
         }
     }
 }
@@ -1111,6 +1117,7 @@ impl tokio::io::AsyncRead for UpStream {
         match self.get_mut() {
             Self::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
+            Self::Unix(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -1124,6 +1131,7 @@ impl tokio::io::AsyncWrite for UpStream {
         match self.get_mut() {
             Self::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
+            Self::Unix(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -1134,6 +1142,7 @@ impl tokio::io::AsyncWrite for UpStream {
         match self.get_mut() {
             Self::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
             Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
+            Self::Unix(s) => std::pin::Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -1144,6 +1153,7 @@ impl tokio::io::AsyncWrite for UpStream {
         match self.get_mut() {
             Self::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
+            Self::Unix(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -1189,7 +1199,19 @@ impl State {
         buffers: proxelo_snapshot::Buffers,
         h2: bool,
     ) -> Result<UpStream, ConnectError> {
-        let addr = self.pools[i].addr;
+        let addr = match &self.pools[i].addr {
+            TargetAddr::Inet(a) => *a,
+            // A local socket: no bind, keepalive or TLS apply.
+            TargetAddr::Unix(path) => {
+                return match tokio::time::timeout(limit, tokio::net::UnixStream::connect(path))
+                    .await
+                {
+                    Ok(Ok(s)) => Ok(UpStream::Unix(s)),
+                    Ok(Err(_)) => Err(ConnectError::Failed),
+                    Err(_) => Err(ConnectError::TimedOut),
+                };
+            }
+        };
         let run = async {
             let s = tcp_connect(addr, local, keepalive, buffers)
                 .await
@@ -1233,6 +1255,16 @@ impl State {
             Ok(r) => r,
             Err(_) => Err(ConnectError::TimedOut),
         }
+    }
+}
+
+/// The default Host of a request to `target`: its address, or localhost
+/// for a Unix socket, as nginx sends.
+pub(crate) fn push_host(out: &mut Vec<u8>, target: &TargetAddr) {
+    use std::io::Write as _;
+    match target {
+        TargetAddr::Inet(a) => _ = write!(out, "Host: {a}\r\n"),
+        TargetAddr::Unix(_) => out.extend_from_slice(b"Host: localhost\r\n"),
     }
 }
 
@@ -1327,7 +1359,7 @@ pub(crate) fn next_expired(limit: Option<Duration>, started: std::time::Instant)
 /// and unsolicited bytes mean it can no longer be framed.
 fn open(stream: &UpStream) -> bool {
     let mut b = [0u8; 1];
-    matches!(stream.tcp().try_read(&mut b), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    matches!(stream.try_read(&mut b), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 #[cfg(test)]
@@ -1344,7 +1376,7 @@ mod tests {
                 .map(|(i, &weight)| {
                     let addr = SocketAddr::from(([127, 0, 0, 1], 1000 + i as u16));
                     Target {
-                        addr,
+                        addr: addr.into(),
                         name: addr.to_string().into(),
                         weight,
                         backup: false,

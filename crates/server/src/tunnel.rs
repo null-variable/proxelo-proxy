@@ -41,7 +41,7 @@ impl Conn {
             };
             tries += 1;
             let i = picked.index;
-            self.x.sent.upstream_addr = Some(ups.pools()[i].addr);
+            self.x.sent.upstream_addr = Some(ups.pools()[i].addr.clone());
             let started = Instant::now();
             match ups
                 .connect(i, p.connect_timeout, local, p.socket_keepalive, p.socket)
