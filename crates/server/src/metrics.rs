@@ -602,6 +602,7 @@ pub fn render(server: &Server) -> String {
     }
     let _ = writeln!(out, "# TYPE proxelo_upstream_ejections_total counter");
     let _ = writeln!(out, "# TYPE proxelo_upstream_circuit_open_total counter");
+    let _ = writeln!(out, "# TYPE proxelo_upstream_concurrency_limit gauge");
     for (u, up) in rt.upstreams.iter().enumerate() {
         let state = &active.upstreams[u];
         let id = label(&up.id);
@@ -615,12 +616,19 @@ pub fn render(server: &Server) -> String {
                 );
             }
         }
-        if up.circuit.is_some() {
+        if let Some(c) = up.circuit {
             let _ = writeln!(
                 out,
                 "proxelo_upstream_circuit_open_total{{upstream=\"{id}\"}} {}",
                 state.load().open.load(Ordering::Relaxed)
             );
+            if let Some(a) = c.adaptive {
+                let _ = writeln!(
+                    out,
+                    "proxelo_upstream_concurrency_limit{{upstream=\"{id}\"}} {}",
+                    state.load().limit_now(&a)
+                );
+            }
         }
     }
     out

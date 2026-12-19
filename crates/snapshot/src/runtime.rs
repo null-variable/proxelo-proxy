@@ -1193,6 +1193,20 @@ pub struct Circuit {
     /// Retries in progress at most as a percent of the requests in
     /// progress, and the floor (Envoy retry budget); replaces max_retries.
     pub retry_budget: Option<(u32, u32)>,
+    /// A limit on requests in progress found from their latency.
+    pub adaptive: Option<Adaptive>,
+}
+
+/// Envoy adaptive concurrency's gradient controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Adaptive {
+    pub interval: Duration,
+    pub min_rtt_window: Duration,
+    /// 1 to 100.
+    pub percentile: u32,
+    pub min_limit: u32,
+    pub max_limit: u32,
+    pub tolerance_percent: u32,
 }
 
 /// Envoy outlier detection by errors in a row (0: not counted) and by
@@ -1226,6 +1240,29 @@ pub struct FailurePercentage {
     pub threshold: u32,
     pub minimum_hosts: u32,
     pub request_volume: u32,
+}
+
+fn adaptive(a: &ir::AdaptiveConcurrency, at: &str) -> Result<Adaptive, BuildError> {
+    let bad = |field: &str, error: &str| BuildError::Field {
+        field: format!("{at}.circuit_breaker.adaptive.{field}"),
+        error: error.into(),
+    };
+    if a.percentile > 100 {
+        return Err(bad("percentile", "must be at most 100"));
+    }
+    let min_limit = or(a.min_limit, 3);
+    let max_limit = or(a.max_limit, 1000);
+    if min_limit > max_limit {
+        return Err(bad("min_limit", "must not exceed max_limit"));
+    }
+    Ok(Adaptive {
+        interval: ms(a.interval_ms, Duration::from_millis(100)),
+        min_rtt_window: ms(a.min_rtt_window_ms, Duration::from_secs(30)),
+        percentile: or(a.percentile, 90),
+        min_limit,
+        max_limit,
+        tolerance_percent: or(a.tolerance_percent, 10),
+    })
 }
 
 /// `v`, or `default` when it is zero.
@@ -2226,14 +2263,21 @@ impl Runtime {
                 circuit: up
                     .circuit_breaker
                     .filter(|c| {
-                        c.max_requests != 0 || c.max_retries != 0 || c.retry_budget_percent != 0
+                        c.max_requests != 0
+                            || c.max_retries != 0
+                            || c.retry_budget_percent != 0
+                            || c.adaptive.is_some()
                     })
-                    .map(|c| Circuit {
-                        max_requests: c.max_requests,
-                        max_retries: c.max_retries,
-                        retry_budget: (c.retry_budget_percent != 0)
-                            .then(|| (c.retry_budget_percent, or(c.min_retry_concurrency, 3))),
-                    }),
+                    .map(|c| -> Result<Circuit, BuildError> {
+                        Ok(Circuit {
+                            max_requests: c.max_requests,
+                            max_retries: c.max_retries,
+                            retry_budget: (c.retry_budget_percent != 0)
+                                .then(|| (c.retry_budget_percent, or(c.min_retry_concurrency, 3))),
+                            adaptive: c.adaptive.as_ref().map(|a| adaptive(a, &at)).transpose()?,
+                        })
+                    })
+                    .transpose()?,
                 outlier: outlier(up.outlier_detection.as_ref(), &at)?,
             });
         }

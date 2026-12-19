@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use proxelo_snapshot::{Balancing, Circuit, Outlier, Target, TargetAddr, TimeMetric, Upstream};
+use proxelo_snapshot::{
+    Adaptive, Balancing, Circuit, Outlier, Target, TargetAddr, TimeMetric, Upstream,
+};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
@@ -226,6 +228,10 @@ pub(crate) struct Load {
     /// Milliseconds since [`EPOCH`] when the current outlier interval
     /// began; 0: none yet.
     interval_start: AtomicU64,
+    /// Adaptive concurrency: the limit now (0: not yet set) and the
+    /// latencies it learns from.
+    adaptive_limit: AtomicU32,
+    gradient: Mutex<Gradient>,
     /// Requests refused with 503 by max_requests, for metrics.
     pub open: AtomicU64,
 }
@@ -241,13 +247,83 @@ pub(crate) enum Outcome {
     Status(u16),
 }
 
-/// A request admitted by the circuit breaker, counted until dropped.
-pub(crate) struct Admitted(Option<Arc<Load>>);
+/// Latencies that adaptive concurrency learns from, in microseconds.
+#[derive(Default)]
+struct Gradient {
+    /// The interval's latencies.
+    samples: Vec<u32>,
+    interval_start: Option<Instant>,
+    /// The lowest latency in the current window and when it began.
+    min_rtt: u32,
+    window_start: Option<Instant>,
+}
+
+/// Envoy's gradient: the new limit from the old one and the interval's
+/// latencies, which are sorted for the percentile.
+fn next_limit(a: &Adaptive, limit: u32, min_rtt: u32, samples: &mut [u32]) -> u32 {
+    samples.sort_unstable();
+    let at = (samples.len() * a.percentile as usize).div_ceil(100).max(1) - 1;
+    let sample = f64::from(samples[at].max(1));
+    let tolerated = f64::from(min_rtt.max(1)) * (1.0 + f64::from(a.tolerance_percent) / 100.0);
+    // Faster than tolerated grows the limit by at most twice; slower
+    // shrinks it, but not below half.
+    let gradient = (tolerated / sample).clamp(0.5, 2.0);
+    let limit = f64::from(limit) * gradient;
+    // Envoy's headroom: the square root of the new limit.
+    let next = limit + limit.sqrt();
+    (next as u32).clamp(a.min_limit, a.max_limit)
+}
+
+/// A request admitted by the circuit breaker, counted until dropped; with
+/// adaptive concurrency, its latency is learned then.
+pub(crate) struct Admitted(Option<(Arc<Load>, Option<Timed>)>);
+
+/// Adaptive concurrency's settings and when the request was admitted.
+type Timed = (Adaptive, Instant);
 
 impl Drop for Admitted {
     fn drop(&mut self) {
-        if let Some(l) = &self.0 {
-            l.requests.fetch_sub(1, Ordering::Relaxed);
+        let Some((l, adaptive)) = &self.0 else { return };
+        l.requests.fetch_sub(1, Ordering::Relaxed);
+        if let Some((a, started)) = adaptive {
+            l.learn(a, started.elapsed());
+        }
+    }
+}
+
+impl Load {
+    /// Records a request's latency and, once an interval is over, moves
+    /// the adaptive limit.
+    fn learn(&self, a: &Adaptive, took: Duration) {
+        let now = Instant::now();
+        let us = took.as_micros().min(u128::from(u32::MAX)) as u32;
+        let mut g = self.gradient.lock().unwrap_or_else(|e| e.into_inner());
+        if g.window_start.is_none_or(|w| now - w >= a.min_rtt_window) {
+            g.window_start = Some(now);
+            g.min_rtt = us;
+        }
+        g.min_rtt = g.min_rtt.min(us);
+        g.samples.push(us);
+        let start = *g.interval_start.get_or_insert(now);
+        if now - start < a.interval || g.samples.is_empty() {
+            return;
+        }
+        let limit = self.limit_now(a);
+        let min_rtt = g.min_rtt;
+        let mut samples = std::mem::take(&mut g.samples);
+        let next = next_limit(a, limit, min_rtt, &mut samples);
+        samples.clear();
+        g.samples = samples;
+        g.interval_start = Some(now);
+        self.adaptive_limit.store(next, Ordering::Relaxed);
+    }
+
+    /// The adaptive limit now: until the first interval ends, 100 within
+    /// the bounds.
+    pub fn limit_now(&self, a: &Adaptive) -> u32 {
+        match self.adaptive_limit.load(Ordering::Relaxed) {
+            0 => 100u32.clamp(a.min_limit, a.max_limit),
+            n => n,
         }
     }
 }
@@ -614,12 +690,16 @@ impl State {
         };
         // A retry budget counts the requests even without max_requests.
         let n = self.load.requests.fetch_add(1, Ordering::Relaxed);
-        if c.max_requests != 0 && n >= c.max_requests {
+        let adaptive = c.adaptive.map(|a| self.load.limit_now(&a));
+        if (c.max_requests != 0 && n >= c.max_requests) || adaptive.is_some_and(|l| n >= l) {
             self.load.requests.fetch_sub(1, Ordering::Relaxed);
             self.load.open.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        Some(Admitted(Some(self.load.clone())))
+        Some(Admitted(Some((
+            self.load.clone(),
+            c.adaptive.map(|a| (a, Instant::now())),
+        ))))
     }
 
     /// Admits a retry under the retry budget or max_retries; `None`: no
@@ -2324,6 +2404,7 @@ mod tests {
             max_requests: 0,
             max_retries: 1,
             retry_budget: Some((20, 3)),
+            adaptive: None,
         });
         let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
         // The floor of three with few requests, over max_retries.
@@ -2339,6 +2420,66 @@ mod tests {
         assert_eq!(s.load().retries.load(Ordering::Relaxed), 0);
     }
 
+    fn adaptive() -> Adaptive {
+        Adaptive {
+            interval: Duration::from_millis(100),
+            min_rtt_window: Duration::from_secs(30),
+            percentile: 90,
+            min_limit: 3,
+            max_limit: 1000,
+            tolerance_percent: 10,
+        }
+    }
+
+    #[test]
+    fn gradient_grows_when_fast_and_shrinks_when_slow() {
+        let a = adaptive();
+        // At the minimum latency the limit grows by the tolerance plus
+        // headroom: 110 + sqrt(110).
+        assert_eq!(next_limit(&a, 100, 1000, &mut [1000; 10]), 120);
+        // Much faster than ever: at most twice, plus headroom.
+        assert_eq!(next_limit(&a, 100, 1000, &mut [100; 10]), 214);
+        // Within the tolerance it still grows a little.
+        let grown = next_limit(&a, 100, 1000, &mut [1100; 10]);
+        assert!((100..=115).contains(&grown), "{grown}");
+        // Twice as slow: about half, not below min_limit.
+        assert_eq!(next_limit(&a, 100, 1000, &mut [2000; 10]), 62);
+        assert_eq!(next_limit(&a, 4, 1000, &mut [9000; 10]), 3);
+        // The percentile ignores a few slow outliers.
+        let mut s = [1000; 20];
+        s[19] = 50_000;
+        assert!(next_limit(&a, 100, 1000, &mut s) > 100);
+        // Bounded by max_limit.
+        assert_eq!(next_limit(&a, 900, 10, &mut [10; 5]), 1000);
+    }
+
+    #[test]
+    fn adaptive_limit_refuses_over_it_and_learns() {
+        let mut up = upstream(&[1], Balancing::RoundRobin);
+        up.circuit = Some(Circuit {
+            max_requests: 0,
+            max_retries: 0,
+            retry_budget: None,
+            adaptive: Some(Adaptive {
+                interval: Duration::from_millis(20),
+                max_limit: 5,
+                ..adaptive()
+            }),
+        });
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        // Until the first interval ends: 100 within the bounds.
+        let held: Vec<_> = (0..5).map(|_| s.admit().unwrap()).collect();
+        assert!(s.admit().is_none());
+        assert_eq!(s.load().open.load(Ordering::Relaxed), 1);
+        drop(held);
+        // Fast requests over an interval keep it at max_limit.
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(30) {
+            drop(s.admit().unwrap());
+        }
+        assert_eq!(s.load().adaptive_limit.load(Ordering::Relaxed), 5);
+    }
+
     #[test]
     fn circuit_breaker_caps_requests_and_retries() {
         let mut up = upstream(&[1, 1], Balancing::RoundRobin);
@@ -2346,6 +2487,7 @@ mod tests {
             max_requests: 2,
             max_retries: 1,
             retry_budget: None,
+            adaptive: None,
         });
         let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
         let a = s.admit().unwrap();
@@ -2409,6 +2551,7 @@ mod tests {
             max_requests: 0,
             max_retries: 1,
             retry_budget: None,
+            adaptive: None,
         });
         let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
         let p = test_proxy();
