@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use proxelo_http1::{Body, ChunkedDecoder, HeaderKind, Method, Version, parse_response, push_hex};
+use proxelo_http1::{
+    Body, ChunkedDecoder, HeaderKind, Method, Response, Version, parse_response, push_hex,
+};
 use proxelo_snapshot::{
     Balancing, BodyInFile, Proxy, ProxyEdits, Route, Sticky, TargetAddr, TimeMetric,
 };
@@ -51,6 +53,40 @@ pub(crate) async fn read<S: AsyncRead + Unpin>(
         Ok(Ok(n)) => Ok(n),
         Ok(Err(e)) => Err(upstream_fail(e)),
         Err(_) => Err(Fail::UpstreamTimeout),
+    }
+}
+
+/// Reads the final response head from `s` into `buf`, skipping interim
+/// responses; `buf` comes back with it.
+async fn final_head<S: AsyncRead + Unpin>(
+    s: &mut S,
+    mut buf: crate::buf::Buf,
+    head: bool,
+    t: Duration,
+) -> (Result<Response, Fail>, crate::buf::Buf) {
+    let mut resp = Response::default();
+    loop {
+        if buf.end > 0 {
+            match parse_response(buf.filled(), head, &mut resp) {
+                Err(_) => return (Err(Fail::Upstream), buf),
+                // No upgrade was asked for.
+                Ok(true) if resp.status == 101 => return (Err(Fail::Upstream), buf),
+                Ok(true) if resp.status >= 200 => return (Ok(resp), buf),
+                Ok(true) => {
+                    buf.consume(resp.head_len);
+                    continue;
+                }
+                Ok(false) => {}
+            }
+        }
+        if buf.end >= HEAD_BUF {
+            return (Err(Fail::Upstream), buf);
+        }
+        match read(s, &mut buf, HEAD_BUF, t).await {
+            Ok(0) => return (Err(Fail::Upstream), buf),
+            Ok(_) => {}
+            Err(f) => return (Err(f), buf),
+        }
     }
 }
 
@@ -239,18 +275,53 @@ impl Conn {
             let last = !replayable
                 || !ups.can_retry(p, choice.tried)
                 || (p.tries != 0 && tries >= p.tries);
-            let exchanged = crate::upstream::until(
-                deadline,
-                self.exchange(
-                    &mut up.stream,
-                    p,
-                    route.edits.as_deref(),
-                    head,
-                    last,
-                    started,
-                ),
-            )
-            .await;
+            // Hedging: the first try of a request without a body goes to
+            // a second target too when its answer is slow.
+            let hedge = p.hedge.filter(|_| {
+                tries == 1 && replayable && !client_body && upgrade.is_none() && ups.len() > 1
+            });
+            let exchanged = match hedge {
+                Some(delay) => {
+                    let h = crate::upstream::until(
+                        deadline,
+                        self.hedged(&ups, &mut choice, i, &mut up, p, route, &host, head, delay),
+                    )
+                    .await;
+                    // The hedge answered first: it is this try's target.
+                    h.map(|(r, won)| {
+                        if let Some((hp, hc)) = won {
+                            picked = hp;
+                            up = hc;
+                        }
+                        r.and_then(|()| {
+                            let last =
+                                last || crate::upstream::next_expired(p.next_timeout, started);
+                            if !last && p.next.on_status(self.resp.status) {
+                                Err(Ok(Retry))
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    })
+                }
+                None => {
+                    crate::upstream::until(
+                        deadline,
+                        self.exchange(
+                            &mut up.stream,
+                            p,
+                            route.edits.as_deref(),
+                            head,
+                            last,
+                            started,
+                        ),
+                    )
+                    .await
+                }
+            };
+            let i = picked.index;
+            let pool = &ups.pools()[i];
+            self.x.sent.upstream_addr = Some(pool.addr.clone());
             // The deadline is the request's, not the target's fault: no
             // failure counts against it, and no other target is tried.
             let Some(exchanged) = exchanged else {
@@ -949,6 +1020,143 @@ impl Conn {
         out.extend_from_slice(&body);
         self.out = out;
         head
+    }
+
+    /// Sends the request head in `out`, which has no body, to target `i`
+    /// on `up`, and reads the final response head into `ubuf` and `resp`.
+    /// When none came within `delay`, the request also goes to another
+    /// target, and the first final head wins; the hedge's target and
+    /// connection come back when it won. The other connection is dropped;
+    /// a try that failed counts against its target. Interim responses are
+    /// skipped.
+    #[allow(clippy::too_many_arguments)]
+    async fn hedged<'s>(
+        &mut self,
+        ups: &'s State,
+        choice: &mut Choice,
+        i: usize,
+        up: &mut UpConn,
+        p: &Proxy,
+        route: &Route,
+        host: &str,
+        head: bool,
+        delay: Duration,
+    ) -> (
+        Result<(), Result<Retry, Fail>>,
+        Option<(crate::upstream::Picked<'s>, UpConn)>,
+    ) {
+        if let Err(e) = write_timeout(&mut up.stream, &self.out, p.send_timeout).await {
+            return (Err(Err(upstream_fail(e))), None);
+        }
+        let mut buf = std::mem::replace(&mut self.ubuf, crate::buf::Buf::new());
+        buf.end = 0;
+        let mut primary = Box::pin(final_head(&mut up.stream, buf, head, p.read_timeout));
+        let (got, won) = match tokio::time::timeout(delay, &mut primary).await {
+            Ok(got) => (got, None),
+            Err(_) => match self.hedge(ups, choice, p, route, host).await {
+                None => ((&mut primary).await, None),
+                Some((hp, mut hc)) => {
+                    let mut second = Box::pin(final_head(
+                        &mut hc.stream,
+                        crate::buf::Buf::new(),
+                        head,
+                        p.read_timeout,
+                    ));
+                    let first_done = tokio::select! {
+                        a = &mut primary => Ok(a),
+                        b = &mut second => Err(b),
+                    };
+                    // The first good head wins; a failed one waits for the
+                    // other.
+                    let (got, hedge_won) = match first_done {
+                        Ok(a) if a.0.is_ok() => (a, false),
+                        // The first try failed: the caller counts it
+                        // unless the hedge answers.
+                        Ok(a) => {
+                            drop(a);
+                            // Both failed: the caller counts the first;
+                            // this counts the hedge.
+                            let b = (&mut second).await;
+                            if b.0.is_ok() {
+                                ups.errored(i);
+                                (b, true)
+                            } else {
+                                ups.errored(hp.index);
+                                (b, false)
+                            }
+                        }
+                        Err(b) if b.0.is_ok() => (b, true),
+                        Err(b) => {
+                            ups.errored(hp.index);
+                            drop(b);
+                            ((&mut primary).await, false)
+                        }
+                    };
+                    drop(second);
+                    (got, hedge_won.then_some((hp, hc)))
+                }
+            },
+        };
+        drop(primary);
+        let ((resp, buf), won) = ((got.0, got.1), won);
+        self.ubuf = buf;
+        match resp {
+            Ok(r) => {
+                self.resp = r;
+                (Ok(()), won)
+            }
+            Err(f) => (Err(Err(f)), None),
+        }
+    }
+
+    /// Starts a hedge of the request in `out`: another target under the
+    /// circuit breaker's retry limit, a connection to it and the request,
+    /// with that target's Host when the upstream sets none.
+    async fn hedge<'s>(
+        &mut self,
+        ups: &'s State,
+        choice: &mut Choice,
+        p: &Proxy,
+        route: &Route,
+        host: &str,
+    ) -> Option<(crate::upstream::Picked<'s>, UpConn)> {
+        let slot = ups.admit_retry()?;
+        let hp = ups.pick(choice, &self.x.tmpl)?;
+        let hi = hp.index;
+        let pool = &ups.pools()[hi];
+        let mut hc = match pool.take() {
+            Some(c) => c,
+            None => {
+                let local = crate::edits::bind(&mut self.x, route.edits.as_deref());
+                match ups
+                    .connect(hi, p.connect_timeout, local, p.socket_keepalive, p.socket)
+                    .await
+                {
+                    Ok(s) => UpConn {
+                        stream: s,
+                        used: 0,
+                        opened: Instant::now(),
+                    },
+                    Err(_) => {
+                        ups.errored(hi);
+                        return None;
+                    }
+                }
+            }
+        };
+        let first = std::mem::take(&mut self.out);
+        self.upstream_head(&pool.addr, host, ups.keepalive, None, route);
+        let sent = write_timeout(&mut hc.stream, &self.out, p.send_timeout).await;
+        self.out = first;
+        if sent.is_err() {
+            ups.errored(hi);
+            return None;
+        }
+        ups.load()
+            .hedges
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        drop(slot);
+        Some((hp, hc))
     }
 
     /// Sends the head in `out` and the body, then reads the response head

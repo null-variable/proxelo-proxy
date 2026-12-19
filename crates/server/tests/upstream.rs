@@ -737,3 +737,48 @@ fn fault_injection_aborts_and_delays() {
     assert_eq!(body, "a");
     assert!(t.elapsed() >= Duration::from_millis(300));
 }
+
+#[test]
+fn hedging_sends_a_slow_request_to_another_target() {
+    let slow = backend(
+        "slow",
+        Arc::new(AtomicBool::new(true)),
+        Duration::from_millis(800),
+    );
+    let fast = backend("fast", Arc::new(AtomicBool::new(true)), Duration::ZERO);
+    let mut snap = snapshot(upstream(&[slow, fast]));
+    let Some(action::Kind::Proxy(p)) = &mut snap.sites[0].routes[0].action.as_mut().unwrap().kind
+    else {
+        panic!()
+    };
+    p.hedge_delay_ms = 100;
+    let addr = start(&snap);
+    // Round robin goes to "slow" first: the hedge answers.
+    for _ in 0..4 {
+        let t = std::time::Instant::now();
+        let (head, body) = get(addr, "");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, "fast");
+        assert!(
+            t.elapsed() < Duration::from_millis(600),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+    // A POST with a body is not hedged: it waits for its target.
+    let mut bodies = Vec::new();
+    for _ in 0..2 {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "POST /x HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        bodies.push(out.split_once("\r\n\r\n").unwrap().1.to_owned());
+    }
+    bodies.sort();
+    assert_eq!(bodies, ["fast", "slow"]);
+}

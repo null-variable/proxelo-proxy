@@ -234,6 +234,8 @@ pub(crate) struct Load {
     gradient: Mutex<Gradient>,
     /// Requests refused with 503 by max_requests, for metrics.
     pub open: AtomicU64,
+    /// Hedged requests sent, for metrics.
+    pub hedges: AtomicU64,
 }
 
 /// What a try got, for outlier detection.
@@ -2603,6 +2605,7 @@ mod tests {
             response_timeout: None,
             request_timeout: None,
             backoff: None,
+            hedge: None,
             socket_keepalive: false,
             socket: Default::default(),
             force_ranges: false,

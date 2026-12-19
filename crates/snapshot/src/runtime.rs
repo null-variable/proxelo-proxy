@@ -862,6 +862,8 @@ pub struct Proxy {
     pub request_timeout: Option<Duration>,
     /// Wait before a retry: the first and the longest; `None`: none.
     pub backoff: Option<(Duration, Duration)>,
+    /// Hedging: a second try after this long without a response head.
+    pub hedge: Option<Duration>,
     pub socket_keepalive: bool,
     /// proxy_socket_rcvbuf and proxy_socket_sndbuf.
     pub socket: Buffers,
@@ -1638,6 +1640,7 @@ fn proxy(p: &ir::ProxyAction, target: Option<Arc<Template>>) -> Proxy {
             let max = opt_ms(p.retry_max_backoff_ms).unwrap_or(b * 10);
             (b, max.max(b))
         }),
+        hedge: opt_ms(p.hedge_delay_ms),
         socket_keepalive: p.socket_keepalive,
         socket: Buffers::build(p.socket.as_ref()),
         force_ranges: p.force_ranges,

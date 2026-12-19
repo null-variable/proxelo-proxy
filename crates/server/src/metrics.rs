@@ -603,6 +603,7 @@ pub fn render(server: &Server) -> String {
     let _ = writeln!(out, "# TYPE proxelo_upstream_ejections_total counter");
     let _ = writeln!(out, "# TYPE proxelo_upstream_circuit_open_total counter");
     let _ = writeln!(out, "# TYPE proxelo_upstream_concurrency_limit gauge");
+    let _ = writeln!(out, "# TYPE proxelo_upstream_hedges_total counter");
     for (u, up) in rt.upstreams.iter().enumerate() {
         let state = &active.upstreams[u];
         let id = label(&up.id);
@@ -615,6 +616,13 @@ pub fn render(server: &Server) -> String {
                     state.ejections(i)
                 );
             }
+        }
+        let hedges = state.load().hedges.load(Ordering::Relaxed);
+        if hedges > 0 {
+            let _ = writeln!(
+                out,
+                "proxelo_upstream_hedges_total{{upstream=\"{id}\"}} {hedges}"
+            );
         }
         if let Some(c) = up.circuit {
             let _ = writeln!(
