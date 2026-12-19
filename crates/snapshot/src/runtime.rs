@@ -1142,9 +1142,13 @@ pub struct Upstream {
 pub struct Circuit {
     pub max_requests: u32,
     pub max_retries: u32,
+    /// Retries in progress at most as a percent of the requests in
+    /// progress, and the floor (Envoy retry budget); replaces max_retries.
+    pub retry_budget: Option<(u32, u32)>,
 }
 
-/// Envoy outlier detection by errors in a row; 0: not counted.
+/// Envoy outlier detection by errors in a row (0: not counted) and by
+/// success rate or failure percentage over an interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outlier {
     pub errors: u32,
@@ -1153,6 +1157,74 @@ pub struct Outlier {
     pub max_ejection: Duration,
     /// Percent of the targets out at once at most.
     pub max_percent: u32,
+    pub success_rate: Option<SuccessRate>,
+    pub failure_percentage: Option<FailurePercentage>,
+    /// What success_rate and failure_percentage count over.
+    pub interval: Duration,
+}
+
+/// Ejection of targets whose success rate is below the mean minus
+/// `stdev_factor` (in thousandths) standard deviations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuccessRate {
+    pub minimum_hosts: u32,
+    pub request_volume: u32,
+    pub stdev_factor: u32,
+}
+
+/// Ejection of targets with at least `threshold` percent errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailurePercentage {
+    pub threshold: u32,
+    pub minimum_hosts: u32,
+    pub request_volume: u32,
+}
+
+/// `v`, or `default` when it is zero.
+fn or(v: u32, default: u32) -> u32 {
+    if v == 0 { default } else { v }
+}
+
+fn outlier(o: Option<&ir::OutlierDetection>, at: &str) -> Result<Option<Outlier>, BuildError> {
+    let Some(o) = o else { return Ok(None) };
+    let bad = |field: &str, error: &str| BuildError::Field {
+        field: format!("{at}.outlier_detection.{field}"),
+        error: error.into(),
+    };
+    if o.max_ejection_percent > 100 {
+        return Err(bad("max_ejection_percent", "must be at most 100"));
+    }
+    let failure_percentage = o.failure_percentage.map(|f| FailurePercentage {
+        threshold: or(f.threshold, 85),
+        minimum_hosts: or(f.minimum_hosts, 5),
+        request_volume: or(f.request_volume, 50),
+    });
+    if failure_percentage.is_some_and(|f| f.threshold > 100) {
+        return Err(bad("failure_percentage.threshold", "must be at most 100"));
+    }
+    let success_rate = o.success_rate.map(|r| SuccessRate {
+        minimum_hosts: or(r.minimum_hosts, 5),
+        request_volume: or(r.request_volume, 100),
+        stdev_factor: or(r.stdev_factor, 1900),
+    });
+    if o.consecutive_errors == 0
+        && o.consecutive_gateway_errors == 0
+        && success_rate.is_none()
+        && failure_percentage.is_none()
+    {
+        return Ok(None);
+    }
+    let base = ms(o.base_ejection_ms, Duration::from_secs(30));
+    Ok(Some(Outlier {
+        errors: o.consecutive_errors,
+        gateway_errors: o.consecutive_gateway_errors,
+        base_ejection: base,
+        max_ejection: ms(o.max_ejection_ms, Duration::from_secs(300)).max(base),
+        max_percent: or(o.max_ejection_percent, 10),
+        success_rate,
+        failure_percentage,
+        interval: ms(o.interval_ms, Duration::from_secs(10)),
+    }))
 }
 
 /// Fault injection of a route; shares in basis points.
@@ -2104,34 +2176,16 @@ impl Runtime {
                 fail_timeout: ms(up.fail_timeout_ms, Duration::from_secs(10)),
                 circuit: up
                     .circuit_breaker
-                    .filter(|c| c.max_requests != 0 || c.max_retries != 0)
+                    .filter(|c| {
+                        c.max_requests != 0 || c.max_retries != 0 || c.retry_budget_percent != 0
+                    })
                     .map(|c| Circuit {
                         max_requests: c.max_requests,
                         max_retries: c.max_retries,
+                        retry_budget: (c.retry_budget_percent != 0)
+                            .then(|| (c.retry_budget_percent, or(c.min_retry_concurrency, 3))),
                     }),
-                outlier: match up.outlier_detection {
-                    Some(o) if o.consecutive_errors != 0 || o.consecutive_gateway_errors != 0 => {
-                        if o.max_ejection_percent > 100 {
-                            return Err(BuildError::Field {
-                                field: format!("{at}.outlier_detection.max_ejection_percent"),
-                                error: "must be at most 100".into(),
-                            });
-                        }
-                        let base = ms(o.base_ejection_ms, Duration::from_secs(30));
-                        Some(Outlier {
-                            errors: o.consecutive_errors,
-                            gateway_errors: o.consecutive_gateway_errors,
-                            base_ejection: base,
-                            max_ejection: ms(o.max_ejection_ms, Duration::from_secs(300)).max(base),
-                            max_percent: if o.max_ejection_percent == 0 {
-                                10
-                            } else {
-                                o.max_ejection_percent
-                            },
-                        })
-                    }
-                    _ => None,
-                },
+                outlier: outlier(up.outlier_detection.as_ref(), &at)?,
             });
         }
 

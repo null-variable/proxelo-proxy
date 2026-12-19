@@ -47,6 +47,9 @@ pub(crate) struct Peer {
     ejections: AtomicU32,
     /// Ejections since start.
     ejected_total: AtomicU64,
+    /// Tries that did and did not err in the current outlier interval.
+    window_ok: AtomicU32,
+    window_err: AtomicU32,
 }
 
 /// least_time state of a target, in milliseconds (since [`EPOCH`] for
@@ -103,6 +106,44 @@ impl Timing {
         }
         self.reqs = self.reqs.saturating_sub(1);
     }
+}
+
+/// Targets that an outlier interval's successes and errors, `counts`, put
+/// out: by success rate below the mean minus stdev_factor standard
+/// deviations, or by failure percentage at least threshold, each among the
+/// targets in and with enough requests, when there are enough of them.
+fn judge(od: Outlier, counts: &[(u32, u32)], ejected: impl Fn(usize) -> bool) -> Vec<usize> {
+    let mut out = Vec::new();
+    let rates = |volume: u32| -> Vec<(usize, f64)> {
+        counts
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(ok, err))| !ejected(i) && ok + err >= volume)
+            .map(|(i, &(ok, err))| (i, f64::from(ok) * 100.0 / f64::from(ok + err)))
+            .collect()
+    };
+    if let Some(sr) = od.success_rate {
+        let hosts = rates(sr.request_volume);
+        if hosts.len() >= sr.minimum_hosts as usize && !hosts.is_empty() {
+            let n = hosts.len() as f64;
+            let mean = hosts.iter().map(|h| h.1).sum::<f64>() / n;
+            let var = hosts.iter().map(|h| (h.1 - mean).powi(2)).sum::<f64>() / n;
+            let floor = mean - var.sqrt() * f64::from(sr.stdev_factor) / 1000.0;
+            out.extend(hosts.iter().filter(|h| h.1 < floor).map(|h| h.0));
+        }
+    }
+    if let Some(fp) = od.failure_percentage {
+        let hosts = rates(fp.request_volume);
+        if hosts.len() >= fp.minimum_hosts as usize {
+            let most = 100.0 - f64::from(fp.threshold);
+            for &(i, rate) in &hosts {
+                if rate <= most && !out.contains(&i) {
+                    out.push(i);
+                }
+            }
+        }
+    }
+    out
 }
 
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -182,6 +223,9 @@ pub(crate) struct Reuse {
 pub(crate) struct Load {
     requests: AtomicU32,
     retries: AtomicU32,
+    /// Milliseconds since [`EPOCH`] when the current outlier interval
+    /// began; 0: none yet.
+    interval_start: AtomicU64,
     /// Requests refused with 503 by max_requests, for metrics.
     pub open: AtomicU64,
 }
@@ -565,10 +609,12 @@ impl State {
     /// Admits a request under max_requests; `None`: the circuit is open and
     /// the request gets 503.
     pub fn admit(&self) -> Option<Admitted> {
-        let Some(c) = self.circuit.filter(|c| c.max_requests != 0) else {
+        let Some(c) = self.circuit else {
             return Some(Admitted(None));
         };
-        if self.load.requests.fetch_add(1, Ordering::Relaxed) >= c.max_requests {
+        // A retry budget counts the requests even without max_requests.
+        let n = self.load.requests.fetch_add(1, Ordering::Relaxed);
+        if c.max_requests != 0 && n >= c.max_requests {
             self.load.requests.fetch_sub(1, Ordering::Relaxed);
             self.load.open.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -576,12 +622,19 @@ impl State {
         Some(Admitted(Some(self.load.clone())))
     }
 
-    /// Admits a retry under max_retries; `None`: no retry now.
+    /// Admits a retry under the retry budget or max_retries; `None`: no
+    /// retry now.
     pub fn admit_retry(&self) -> Option<RetrySlot> {
-        let Some(c) = self.circuit.filter(|c| c.max_retries != 0) else {
+        let Some(max) = self.circuit.and_then(|c| match c.retry_budget {
+            Some((percent, min)) => {
+                let requests = u64::from(self.load.requests.load(Ordering::Relaxed));
+                Some((requests * u64::from(percent) / 100).max(u64::from(min)) as u32)
+            }
+            None => (c.max_retries != 0).then_some(c.max_retries),
+        }) else {
             return Some(RetrySlot(None));
         };
-        if self.load.retries.fetch_add(1, Ordering::Relaxed) >= c.max_retries {
+        if self.load.retries.fetch_add(1, Ordering::Relaxed) >= max {
             self.load.retries.fetch_sub(1, Ordering::Relaxed);
             return None;
         }
@@ -622,8 +675,48 @@ impl State {
         };
         let trip = (od.errors != 0 && errors >= od.errors)
             || (od.gateway_errors != 0 && gateway_errors >= od.gateway_errors);
+        let now = now_ms();
         if trip {
-            self.eject(i, od, now_ms());
+            self.eject(i, od, now);
+        }
+        if od.success_rate.is_some() || od.failure_percentage.is_some() {
+            if error {
+                p.window_err.fetch_add(1, Ordering::Relaxed);
+            } else {
+                p.window_ok.fetch_add(1, Ordering::Relaxed);
+            }
+            self.maybe_judge(od, now);
+        }
+    }
+
+    /// Judges the targets once the outlier interval is over; the try that
+    /// ends it does the work, so an idle upstream is never judged.
+    fn maybe_judge(&self, od: Outlier, now: u64) {
+        let start = &self.load.interval_start;
+        let began = start.load(Ordering::Relaxed);
+        if began == 0 {
+            let _ = start.compare_exchange(0, now.max(1), Ordering::Relaxed, Ordering::Relaxed);
+            return;
+        }
+        if now.saturating_sub(began) < od.interval.as_millis() as u64
+            || start
+                .compare_exchange(began, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let counts: Vec<(u32, u32)> = self
+            .peers
+            .iter()
+            .map(|p| {
+                (
+                    p.window_ok.swap(0, Ordering::Relaxed),
+                    p.window_err.swap(0, Ordering::Relaxed),
+                )
+            })
+            .collect();
+        for i in judge(od, &counts, |i| self.ejected(i, now)) {
+            self.eject(i, od, now);
         }
     }
 
@@ -1597,7 +1690,7 @@ fn open(stream: &UpStream) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proxelo_snapshot::{Target, Template};
+    use proxelo_snapshot::{FailurePercentage, SuccessRate, Target, Template};
 
     fn upstream(weights: &[u32], balancing: Balancing) -> Upstream {
         Upstream {
@@ -1647,6 +1740,9 @@ mod tests {
             base_ejection: Duration::from_secs(30),
             max_ejection: Duration::from_secs(300),
             max_percent,
+            success_rate: None,
+            failure_percentage: None,
+            interval: Duration::from_secs(10),
         })
     }
 
@@ -2138,12 +2234,118 @@ mod tests {
         assert!(pick(&s, 0).is_none());
     }
 
+    fn rates(sr: Option<SuccessRate>, fp: Option<FailurePercentage>) -> Outlier {
+        Outlier {
+            success_rate: sr,
+            failure_percentage: fp,
+            ..outlier(0, 0, 100).unwrap()
+        }
+    }
+
+    #[test]
+    fn success_rate_ejects_the_target_far_below_the_mean() {
+        let od = rates(
+            Some(SuccessRate {
+                minimum_hosts: 5,
+                request_volume: 100,
+                stdev_factor: 1900,
+            }),
+            None,
+        );
+        // Ten targets at 98-100% and one at 50%.
+        let mut counts = vec![(100, 0); 5];
+        counts.extend([(99, 1); 3]);
+        counts.extend([(98, 2); 2]);
+        counts.push((50, 50));
+        assert_eq!(judge(od, &counts, |_| false), vec![10]);
+        // Too few requests: not judged, and the rest are close enough.
+        counts[10] = (40, 50);
+        assert!(judge(od, &counts, |_| false).is_empty());
+        // Too few hosts with enough requests: not judged.
+        let few = vec![(100, 0), (100, 0), (100, 0), (0, 100)];
+        assert!(judge(od, &few, |_| false).is_empty());
+        // All alike: nobody is below the mean.
+        assert!(judge(od, &[(90, 10); 6], |_| false).is_empty());
+        // An ejected target does not count.
+        counts[10] = (50, 50);
+        assert!(judge(od, &counts, |i| i == 10).is_empty());
+    }
+
+    #[test]
+    fn failure_percentage_ejects_targets_over_the_threshold() {
+        let od = rates(
+            None,
+            Some(FailurePercentage {
+                threshold: 85,
+                minimum_hosts: 2,
+                request_volume: 50,
+            }),
+        );
+        let counts = [(100, 0), (15, 85), (16, 84), (5, 40)];
+        // 85% errors is out, 84% is not, and 45 requests are too few.
+        assert_eq!(judge(od, &counts, |_| false), vec![1]);
+        assert!(judge(od, &counts[1..2], |_| false).is_empty());
+    }
+
+    #[test]
+    fn outcomes_are_judged_each_interval() {
+        let mut up = upstream(&[1, 1, 1, 1, 1], Balancing::RoundRobin);
+        up.outlier = Some(Outlier {
+            interval: Duration::from_millis(30),
+            ..rates(
+                None,
+                Some(FailurePercentage {
+                    threshold: 50,
+                    minimum_hosts: 1,
+                    request_volume: 10,
+                }),
+            )
+        });
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        s.outcome(0, Outcome::Status(200));
+        for _ in 0..10 {
+            s.outcome(1, Outcome::Status(500));
+            s.outcome(2, Outcome::Status(200));
+        }
+        assert!(!s.down(1), "not before the interval ends");
+        std::thread::sleep(Duration::from_millis(40));
+        s.outcome(2, Outcome::Status(200));
+        assert!(s.down(1));
+        assert!(!s.down(2));
+        assert_eq!(s.ejections(1), 1);
+        // The counts start afresh.
+        assert_eq!(s.peers[2].window_ok.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn retry_budget_follows_the_requests_in_progress() {
+        let mut up = upstream(&[1, 1], Balancing::RoundRobin);
+        up.circuit = Some(Circuit {
+            max_requests: 0,
+            max_retries: 1,
+            retry_budget: Some((20, 3)),
+        });
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        // The floor of three with few requests, over max_retries.
+        let reqs: Vec<_> = (0..5).map(|_| s.admit().unwrap()).collect();
+        let r: Vec<_> = (0..3).map(|_| s.admit_retry().unwrap()).collect();
+        assert!(s.admit_retry().is_none());
+        // 20% of 30 requests.
+        let more: Vec<_> = (0..25).map(|_| s.admit().unwrap()).collect();
+        let r2: Vec<_> = (0..3).map(|_| s.admit_retry().unwrap()).collect();
+        assert!(s.admit_retry().is_none());
+        drop((reqs, more, r, r2));
+        assert_eq!(s.load().requests.load(Ordering::Relaxed), 0);
+        assert_eq!(s.load().retries.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn circuit_breaker_caps_requests_and_retries() {
         let mut up = upstream(&[1, 1], Balancing::RoundRobin);
         up.circuit = Some(Circuit {
             max_requests: 2,
             max_retries: 1,
+            retry_budget: None,
         });
         let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
         let a = s.admit().unwrap();
@@ -2206,6 +2408,7 @@ mod tests {
         up.circuit = Some(Circuit {
             max_requests: 0,
             max_retries: 1,
+            retry_budget: None,
         });
         let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
         let p = test_proxy();

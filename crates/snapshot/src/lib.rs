@@ -44,13 +44,13 @@ pub use mail::{AuthMethods, Capabilities, Mail, MailProtocol, MailStartTls};
 pub use runtime::{
     ALIAS_ALL, AccessLog, Action, Autoindex, AutoindexFormat, Balancing, Buffers, BuildError,
     Captures, Certificate, CheckKind, Circuit, ClientAuth, ClientAuthMode, ClientOcsp, Dav,
-    ErrorPage, ErrorTarget, Fallback, Fault, FileTest, Gateway, GatewayParam, GatewayProtocol,
-    HeaderOps, HeaderValue, HealthCheck, LeastTime, Listener, ListenerTls, MatchError, Memcached,
-    Mp4, NextOn, OcspResponder, Outlier, Pattern, PostAction, Proxy, Quic, Resolved, Return,
-    Rewrite, RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime, Site, SocketOpts,
-    Stapling, StaticHandlers, Sticky, StickyCookie, StickyLearn, Stream, StreamContent,
-    StreamRoute, Target, TargetAddr, TimeMetric, TryFiles, Upstream, UpstreamTls, alias_rest,
-    discovered_key, parse_size, resolve_key,
+    ErrorPage, ErrorTarget, FailurePercentage, Fallback, Fault, FileTest, Gateway, GatewayParam,
+    GatewayProtocol, HeaderOps, HeaderValue, HealthCheck, LeastTime, Listener, ListenerTls,
+    MatchError, Memcached, Mp4, NextOn, OcspResponder, Outlier, Pattern, PostAction, Proxy, Quic,
+    Resolved, Return, Rewrite, RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime,
+    Site, SocketOpts, Stapling, StaticHandlers, Sticky, StickyCookie, StickyLearn, Stream,
+    StreamContent, StreamRoute, SuccessRate, Target, TargetAddr, TimeMetric, TryFiles, Upstream,
+    UpstreamTls, alias_rest, discovered_key, parse_size, resolve_key,
 };
 pub use template::{Part, Template, Var, variable};
 pub use wasm::{WasmFilter, WasmModule, hex};
