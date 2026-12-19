@@ -252,7 +252,7 @@ async fn callback(x: &mut Exchange, o: &Oidc) -> Result<(), u16> {
         push_query(&mut creds, o.client_secret.as_bytes());
         Some(format!("Basic {}", STANDARD.encode(creds)))
     };
-    let r = fetch(&p.token, Some(&form), auth.as_deref())
+    let r = fetch(&p.token, Some((crate::fetch::FORM, &form)), auth.as_deref())
         .await
         .map_err(|_| 502u16)?;
     if r.status != 200 {

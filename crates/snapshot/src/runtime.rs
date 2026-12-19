@@ -36,6 +36,7 @@ pub struct Runtime {
     pub upstreams: Box<[Upstream]>,
     pub certificates: Box<[Certificate]>,
     pub access_logs: Box<[AccessLog]>,
+    pub tracers: Box<[Tracer]>,
     pub rate_zones: Box<[RateZone]>,
     pub conn_zones: Box<[ConnZone]>,
     pub streams: Box<[Stream]>,
@@ -133,6 +134,49 @@ pub struct AccessLog {
     /// Each write is one gzip member at this level (access_log gzip); zero:
     /// plain.
     pub gzip: u32,
+}
+
+/// OpenTelemetry span export over OTLP/HTTP JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tracer {
+    pub endpoint: crate::Url,
+    pub service_name: Box<str>,
+    /// New traces recorded, in basis points.
+    pub sample: u32,
+    /// Header name and value for the collector.
+    pub headers: Box<[(Box<str>, Box<str>)]>,
+    pub queue_size: usize,
+    pub flush: Duration,
+}
+
+fn tracer(t: &ir::Tracer, at: &str) -> Result<Tracer, BuildError> {
+    let bad = |field: &str, error: String| BuildError::Field {
+        field: format!("{at}.{field}"),
+        error,
+    };
+    if t.sample_basis_points > 10_000 {
+        return Err(bad("sample_basis_points", "must be at most 10000".into()));
+    }
+    Ok(Tracer {
+        endpoint: crate::Url::parse(&t.endpoint).map_err(|e| bad("endpoint", e))?,
+        service_name: if t.service_name.is_empty() {
+            "proxelo".into()
+        } else {
+            t.service_name.as_str().into()
+        },
+        sample: t.sample_basis_points,
+        headers: t
+            .headers
+            .iter()
+            .map(|h| (h.name.as_str().into(), h.value.as_str().into()))
+            .collect(),
+        queue_size: if t.queue_size == 0 {
+            2048
+        } else {
+            t.queue_size as usize
+        },
+        flush: ms(t.flush_ms, Duration::from_secs(5)),
+    })
 }
 
 /// TLS settings of a listener.
@@ -672,6 +716,8 @@ pub struct Site {
     /// add_trailer; `None` without any.
     pub response_trailers: Option<Arc<[HeaderValue]>>,
     pub access_log: Option<u32>,
+    /// Index into `Runtime::tracers` for requests without a route.
+    pub tracer: Option<u32>,
     pub real_ip: Option<RealIp>,
     /// Index into `Runtime::compressions` for responses without a route.
     pub compression: Option<u32>,
@@ -706,6 +752,8 @@ pub struct Route {
     pub response_trailers: Option<Arc<[HeaderValue]>>,
     pub request_headers: HeaderOps,
     pub access_log: Option<u32>,
+    /// Index into `Runtime::tracers`.
+    pub tracer: Option<u32>,
     pub access: Access,
     pub bandwidth: Option<Bandwidth>,
     /// Index into `Runtime::compressions`.
@@ -2037,6 +2085,7 @@ impl Runtime {
                     b.header_values(&site.response_trailers, "response_trailers")?,
                 ),
                 access_log: site.access_log,
+                tracer: site.tracer,
                 real_ip: site
                     .real_ip
                     .as_ref()
@@ -2286,6 +2335,12 @@ impl Runtime {
             }
         }
         let access_logs: Box<[AccessLog]> = access_logs.into();
+        let tracers = snap
+            .tracers
+            .iter()
+            .enumerate()
+            .map(|(i, t)| tracer(t, &format!("tracers[{i}]")))
+            .collect::<Result<_, _>>()?;
         let rate_zones = snap
             .rate_zones
             .iter()
@@ -2359,6 +2414,7 @@ impl Runtime {
             upstreams: upstreams.into(),
             certificates,
             access_logs,
+            tracers,
             rate_zones,
             conn_zones,
             lookups: lookups.into(),
@@ -2645,6 +2701,7 @@ impl SiteBuilder<'_> {
                 &format!("{at}.request_headers"),
             )?,
             access_log: route.access_log,
+            tracer: route.tracer,
             access: match &route.access {
                 Some(a) => access::access(
                     a,
@@ -2945,6 +3002,7 @@ impl Runtime {
             upstreams: Box::default(),
             certificates: Box::default(),
             access_logs: Box::default(),
+            tracers: Box::default(),
             rate_zones: Box::default(),
             conn_zones: Box::default(),
             streams: Box::default(),
@@ -3741,6 +3799,37 @@ mod tests {
                 error: "must be an absolute path".into()
             })
         );
+    }
+
+    #[test]
+    fn tracers() {
+        let mut snap = snapshot(vec![site(vec![0], &[], vec![])], None);
+        snap.tracers = vec![ir::Tracer {
+            endpoint: "http://collector:4318/v1/traces".into(),
+            sample_basis_points: 2500,
+            ..Default::default()
+        }];
+        snap.sites[0].tracer = Some(0);
+        crate::validate(&snap).unwrap();
+        let rt = Runtime::build(&snap).unwrap();
+        let t = &rt.tracers[0];
+        assert_eq!(
+            (&*t.service_name, t.sample, t.queue_size),
+            ("proxelo", 2500, 2048)
+        );
+        assert_eq!(t.flush, Duration::from_secs(5));
+        assert_eq!(rt.sites[0].tracer, Some(0));
+        snap.tracers[0].sample_basis_points = 10_001;
+        assert!(
+            matches!(Runtime::build(&snap), Err(BuildError::Field { field, .. }) if field == "tracers[0].sample_basis_points")
+        );
+        snap.tracers[0].sample_basis_points = 0;
+        snap.tracers[0].endpoint = "collector:4318".into();
+        assert!(
+            matches!(Runtime::build(&snap), Err(BuildError::Field { field, .. }) if field == "tracers[0].endpoint")
+        );
+        snap.tracers.clear();
+        assert!(crate::validate(&snap).is_err());
     }
 
     #[test]

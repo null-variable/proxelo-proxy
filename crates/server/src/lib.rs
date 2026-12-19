@@ -56,6 +56,7 @@ mod subrequest;
 mod symlinks;
 mod tap;
 mod tls;
+mod trace;
 mod tunnel;
 mod upstream;
 mod vars;
@@ -105,6 +106,8 @@ pub struct Active {
     mail_tls: Box<[Option<openssl::ssl::SslContext>]>,
     metrics: metrics::Table,
     logs: log::Logs,
+    /// Span queues, indexed like `rt.tracers`.
+    tracers: Box<[Arc<trace::Exporter>]>,
     zones: limits::Zones,
     /// Indexed like `rt.cache_zones`.
     caches: Box<[std::sync::Arc<cache::Zone>]>,
@@ -216,6 +219,7 @@ impl Server {
             .or_else(|| self.background.get().cloned())
         {
             health::start_checks(&next, &h);
+            trace::start(&next, &h);
         }
         let old = self.active.swap(next);
         metrics::swapped(started.elapsed());
@@ -518,6 +522,11 @@ fn build(
     Ok(Active {
         metrics: metrics::Table::new(&rt),
         logs: log::Logs::new(&rt.access_logs),
+        tracers: rt
+            .tracers
+            .iter()
+            .map(|_| Arc::new(trace::Exporter::new()))
+            .collect(),
         zones,
         caches,
         upstreams,

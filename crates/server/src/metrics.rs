@@ -590,6 +590,16 @@ pub fn render(server: &Server) -> String {
                 .write(&mut out, "proxelo_upstream_response_seconds", &labels);
         }
     }
+    let _ = writeln!(out, "# TYPE proxelo_trace_spans_total counter");
+    for (i, e) in active.tracers.iter().enumerate() {
+        for (result, n) in [("exported", &e.exported), ("dropped", &e.dropped)] {
+            let _ = writeln!(
+                out,
+                "proxelo_trace_spans_total{{tracer=\"{i}\",result=\"{result}\"}} {}",
+                n.load(Ordering::Relaxed)
+            );
+        }
+    }
     let _ = writeln!(out, "# TYPE proxelo_upstream_ejections_total counter");
     let _ = writeln!(out, "# TYPE proxelo_upstream_circuit_open_total counter");
     for (u, up) in rt.upstreams.iter().enumerate() {

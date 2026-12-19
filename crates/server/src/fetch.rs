@@ -21,22 +21,42 @@ pub(crate) struct Fetched {
     pub body: Vec<u8>,
 }
 
-/// GET `url`, or POST `form` (application/x-www-form-urlencoded) to it with
-/// `auth` as the Authorization header.
+/// A request body and its content type.
+pub(crate) type Payload<'a> = (&'a str, &'a [u8]);
+
+/// The content type of form bodies.
+pub(crate) const FORM: &str = "application/x-www-form-urlencoded";
+
+/// GET `url`, or POST `body` to it, with `auth` as the Authorization header.
 pub(crate) async fn fetch(
     url: &Url,
-    form: Option<&[u8]>,
+    body: Option<Payload<'_>>,
     auth: Option<&str>,
 ) -> Result<Fetched, String> {
-    timeout(TIMEOUT, exchange(url, form, auth))
+    fetch_with(url, body, auth, &[]).await
+}
+
+/// [`fetch`] with more request headers.
+pub(crate) async fn fetch_with(
+    url: &Url,
+    body: Option<Payload<'_>>,
+    auth: Option<&str>,
+    headers: &[(&str, &str)],
+) -> Result<Fetched, String> {
+    timeout(TIMEOUT, exchange(url, body, auth, headers))
         .await
         .map_err(|_| format!("{url}: timed out"))?
         .map_err(|e| format!("{url}: {e}"))
 }
 
-async fn exchange(url: &Url, form: Option<&[u8]>, auth: Option<&str>) -> Result<Fetched, String> {
+async fn exchange(
+    url: &Url,
+    body: Option<Payload<'_>>,
+    auth: Option<&str>,
+    headers: &[(&str, &str)],
+) -> Result<Fetched, String> {
     let mut req = Vec::with_capacity(512);
-    req.extend_from_slice(if form.is_some() { b"POST " } else { b"GET " });
+    req.extend_from_slice(if body.is_some() { b"POST " } else { b"GET " });
     req.extend_from_slice(url.target.as_bytes());
     req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
     req.extend_from_slice(url.authority().as_bytes());
@@ -48,10 +68,16 @@ async fn exchange(url: &Url, form: Option<&[u8]>, auth: Option<&str>) -> Result<
         req.extend_from_slice(a.as_bytes());
         req.extend_from_slice(b"\r\n");
     }
-    if let Some(f) = form {
-        req.extend_from_slice(
-            b"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ",
-        );
+    for (name, value) in headers {
+        req.extend_from_slice(name.as_bytes());
+        req.extend_from_slice(b": ");
+        req.extend_from_slice(value.as_bytes());
+        req.extend_from_slice(b"\r\n");
+    }
+    if let Some((kind, f)) = body {
+        req.extend_from_slice(b"Content-Type: ");
+        req.extend_from_slice(kind.as_bytes());
+        req.extend_from_slice(b"\r\nContent-Length: ");
         proxelo_http1::push_u64(&mut req, f.len() as u64);
         req.extend_from_slice(b"\r\n\r\n");
         req.extend_from_slice(f);

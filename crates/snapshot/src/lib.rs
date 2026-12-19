@@ -49,8 +49,8 @@ pub use runtime::{
     MatchError, Memcached, Mp4, NextOn, OcspResponder, Outlier, Pattern, PostAction, Proxy, Quic,
     Resolved, Return, Rewrite, RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime,
     Site, SocketOpts, Stapling, StaticHandlers, Sticky, StickyCookie, StickyLearn, Stream,
-    StreamContent, StreamRoute, SuccessRate, Target, TargetAddr, TimeMetric, TryFiles, Upstream,
-    UpstreamTls, alias_rest, discovered_key, parse_size, resolve_key,
+    StreamContent, StreamRoute, SuccessRate, Target, TargetAddr, TimeMetric, Tracer, TryFiles,
+    Upstream, UpstreamTls, alias_rest, discovered_key, parse_size, resolve_key,
 };
 pub use template::{Part, Template, Var, variable};
 pub use wasm::{WasmFilter, WasmModule, hex};
@@ -127,6 +127,7 @@ struct SiteCheck<'a> {
     dynamic: &'a [bool],
     named: usize,
     logs: usize,
+    tracers: usize,
 }
 
 /// A proxy target with a dynamic upstream, and only then.
@@ -265,6 +266,9 @@ impl SiteCheck<'_> {
         self.error_pages(&route.error_pages, &format!("{at}.error_pages"))?;
         if route.access_log.is_some_and(|l| l as usize >= self.logs) {
             return Err((format!("{at}.access_log"), "no such access log"));
+        }
+        if route.tracer.is_some_and(|t| t as usize >= self.tracers) {
+            return Err((format!("{at}.tracer"), "no such tracer"));
         }
         if matched {
             self.routes(&route.children, &format!("{at}.children"), true)?;
@@ -667,11 +671,18 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
         if site.access_log.is_some_and(|l| l as usize >= logs) {
             return field(format!("sites[{s}].access_log"), "no such access log");
         }
+        if site
+            .tracer
+            .is_some_and(|t| t as usize >= snap.tracers.len())
+        {
+            return field(format!("sites[{s}].tracer"), "no such tracer");
+        }
         let v = SiteCheck {
             upstreams,
             dynamic: &dynamic,
             named: site.named_routes.len(),
             logs,
+            tracers: snap.tracers.len(),
         };
         let at = |field: String, error| LoadError::Site {
             site: s,

@@ -259,6 +259,14 @@ struct Done {
     route: Option<u32>,
 }
 
+/// The tracer of `route`, or of `site` before a route is chosen.
+fn tracer(site: &proxelo_snapshot::Site, route: Option<u32>) -> Option<u32> {
+    match route {
+        Some(r) => site.routes[r as usize].tracer,
+        None => site.tracer,
+    }
+}
+
 impl Conn {
     pub fn new(client: Stream, listener: SocketAddr, local: SocketAddr, peer: SocketAddr) -> Self {
         let mut x = Exchange::new(local, peer);
@@ -713,6 +721,13 @@ impl Conn {
             &s.id,
             done.route.map(|r| &*s.routes[r as usize].id),
         );
+        if let Some(t) = tracer(s, done.route)
+            && let Some(c) = self.x.trace.filter(|c| c.sampled)
+        {
+            let span =
+                crate::trace::span(&self.x, c, &s.id, done.route.map(|r| &s.routes[r as usize]));
+            active.tracers[t as usize].push(span, rt.tracers[t as usize].queue_size);
+        }
     }
 
     async fn handle_in(&mut self, active: &Active, done: &mut Done) -> KeepAlive {
@@ -831,6 +846,15 @@ impl Conn {
             }
             let outcome = phases.run(&mut self.x);
             done.route = phases.route;
+            if self.x.trace.is_none()
+                && let Some(t) = tracer(site, phases.route)
+            {
+                let header = self.x.request_header(b"traceparent");
+                self.x.trace = Some(crate::trace::Context::new(
+                    header,
+                    active.rt.tracers[t as usize].sample,
+                ));
+            }
             if let Some(d) = phases.delay.take() {
                 tokio::time::sleep(d).await;
             }

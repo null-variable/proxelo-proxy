@@ -399,6 +399,13 @@ impl Conn {
             self.out = lines;
         }
         map.insert(http::header::TE, HeaderValue::from_static("trailers"));
+        if let Some(t) = &self.x.trace {
+            let mut v = Vec::with_capacity(55);
+            t.traceparent(&mut v);
+            if let Ok(v) = HeaderValue::from_bytes(&v) {
+                map.insert(HeaderName::from_static("traceparent"), v);
+            }
+        }
         if !self.gw_body.is_empty() {
             map.insert(
                 http::header::CONTENT_LENGTH,

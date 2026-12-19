@@ -77,6 +77,9 @@ pub(crate) struct Exchange {
     /// $request_id: 32 hex digits, made when first used.
     pub request_id: [u8; 32],
     pub request_id_set: bool,
+    /// The request's trace context, made when a traced route first needs
+    /// it.
+    pub trace: Option<crate::trace::Context>,
     pub sent: Sent,
     /// Response headers from the route's (or site's) HeaderOps, expanded
     /// as complete lines, added to generated responses.
@@ -311,6 +314,7 @@ impl Exchange {
             conn_id: 0,
             request_id: [0; 32],
             request_id_set: false,
+            trace: None,
             sent: Sent::default(),
             resp_extra: Vec::new(),
             sticky_cookie: Vec::new(),
@@ -422,6 +426,7 @@ impl Exchange {
     pub fn begin(&mut self) -> Result<(), u16> {
         self.caps.clear();
         self.request_id_set = false;
+        self.trace = None;
         self.sent = Sent::default();
         self.reset_extra();
         self.sticky_cookie.clear();

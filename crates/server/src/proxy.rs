@@ -867,6 +867,7 @@ impl Conn {
                 || ((!client_body || self.x.spool.active) && h.kind == HeaderKind::ContentLength)
                 || (!ops.is_empty() && ops.drops(name))
                 || (self.fill.is_some() && crate::cache_serve::dropped_on_fill(name))
+                || (self.x.trace.is_some() && name.eq_ignore_ascii_case(b"traceparent"))
             {
                 continue;
             }
@@ -892,6 +893,11 @@ impl Conn {
         }
         self.wasm_req = wasm;
         out.extend_from_slice(&self.x.auth_resp);
+        if let Some(t) = &self.x.trace {
+            out.extend_from_slice(b"traceparent: ");
+            t.traceparent(&mut out);
+            out.extend_from_slice(b"\r\n");
+        }
         out.extend_from_slice(&self.x.cache_cond);
         if self.fill.is_some() && !self.x.slice_range.is_empty() {
             out.extend_from_slice(b"Range: ");
