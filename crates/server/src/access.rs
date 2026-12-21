@@ -240,6 +240,9 @@ impl Conn {
                 &mut self.holds,
             )?;
         }
+        if let Some(g) = &a.global_rate_limit {
+            self.global_rate_limit(active, g).await?;
+        }
         if a.satisfy_any {
             return self.satisfy_any(active, site, route, a).await;
         }

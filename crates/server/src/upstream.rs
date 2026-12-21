@@ -681,6 +681,11 @@ impl State {
         })
     }
 
+    /// Whether connections to the targets use TLS.
+    pub fn has_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
     pub fn pools(&self) -> &[Arc<Pool>] {
         &self.pools
     }

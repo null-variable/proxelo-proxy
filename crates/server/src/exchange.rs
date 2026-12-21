@@ -93,6 +93,10 @@ pub(crate) struct Exchange {
     pub sticky_id: Vec<u8>,
     /// The request and connection limits ran for this request.
     pub limited: bool,
+    /// The global rate limit service was asked about this request.
+    pub global_limited: bool,
+    /// Header lines the rate limit service gave an over-limit answer.
+    pub rate_headers: Vec<u8>,
     /// Rate limit nodes held between lookup and accounting.
     pub rate_held: Vec<(u32, u32)>,
     /// A WWW-Authenticate line for a 401 from the access phase.
@@ -321,6 +325,8 @@ impl Exchange {
             up_head: Vec::new(),
             sticky_id: Vec::new(),
             limited: false,
+            global_limited: false,
+            rate_headers: Vec::new(),
             rate_held: Vec::new(),
             auth_header: Vec::new(),
             auth_resp: Vec::new(),
@@ -434,6 +440,8 @@ impl Exchange {
         self.sticky_id.clear();
         self.peer = self.conn_peer;
         self.limited = false;
+        self.global_limited = false;
+        self.rate_headers.clear();
         self.auth_header.clear();
         self.auth_resp.clear();
         self.jwt = None;

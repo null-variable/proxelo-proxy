@@ -129,6 +129,20 @@ pub struct BasicUser {
     pub hash: Box<str>,
 }
 
+/// A rate limit descriptor: keys and their value templates.
+pub type Descriptor = Box<[(Box<str>, Template)]>;
+
+/// An Envoy rate limit service asked about each request.
+#[derive(Debug)]
+pub struct GlobalRateLimit {
+    pub upstream: u32,
+    pub domain: Box<str>,
+    pub descriptors: Box<[Descriptor]>,
+    pub timeout: Duration,
+    pub failure_mode_deny: bool,
+    pub status: u16,
+}
+
 #[derive(Debug)]
 pub struct ForwardAuth {
     pub upstream: u32,
@@ -149,6 +163,7 @@ pub struct Access {
     pub oidc: Option<crate::auth::Oidc>,
     pub wasm: Box<[crate::wasm::WasmFilter]>,
     pub forward_auth: Option<ForwardAuth>,
+    pub global_rate_limit: Option<GlobalRateLimit>,
     /// nginx satisfy any: one allowing check is enough.
     pub satisfy_any: bool,
     /// nginx auth_delay before a 401.
@@ -184,6 +199,7 @@ impl Access {
             && self.oidc.is_none()
             && self.wasm.is_empty()
             && self.forward_auth.is_none()
+            && self.global_rate_limit.is_none()
             && self.limit_except.is_none()
     }
 
@@ -353,6 +369,50 @@ pub(crate) fn access(
             })
         }
     };
+    let global_rate_limit = match &a.global_rate_limit {
+        None => None,
+        Some(g) => {
+            let bad = |f: &str, e: &str| (format!("global_rate_limit.{f}"), e.to_string());
+            if g.upstream as usize >= upstreams {
+                return Err(bad("upstream", "no such upstream"));
+            }
+            if g.domain.is_empty() {
+                return Err(bad("domain", "is required"));
+            }
+            if g.status != 0 && !(400..=599).contains(&g.status) {
+                return Err(bad("status", "must be 400 to 599"));
+            }
+            let mut descriptors = Vec::with_capacity(g.descriptors.len());
+            for (i, d) in g.descriptors.iter().enumerate() {
+                if d.entries.is_empty() {
+                    return Err(bad(&format!("descriptors[{i}]"), "has no entries"));
+                }
+                let mut entries = Vec::with_capacity(d.entries.len());
+                for (j, e) in d.entries.iter().enumerate() {
+                    let at = format!("descriptors[{i}].entries[{j}]");
+                    if e.key.is_empty() {
+                        return Err(bad(&format!("{at}.key"), "is required"));
+                    }
+                    let v = Template::parse_in(&e.value, names)
+                        .map_err(|err| (format!("global_rate_limit.{at}.value"), err))?;
+                    entries.push((e.key.as_str().into(), v));
+                }
+                descriptors.push(entries.into());
+            }
+            Some(GlobalRateLimit {
+                upstream: g.upstream,
+                domain: g.domain.as_str().into(),
+                descriptors: descriptors.into(),
+                timeout: Duration::from_millis(if g.timeout_ms == 0 {
+                    20
+                } else {
+                    g.timeout_ms.into()
+                }),
+                failure_mode_deny: g.failure_mode_deny,
+                status: if g.status == 0 { 429 } else { g.status as u16 },
+            })
+        }
+    };
     Ok(Access {
         rate_limits: a.rate_limits.clone().into(),
         conn_limits: a.conn_limits.clone().into(),
@@ -373,6 +433,7 @@ pub(crate) fn access(
             })
             .collect::<Result<_, _>>()?,
         forward_auth,
+        global_rate_limit,
         satisfy_any: a.satisfy_any,
         auth_delay: Duration::from_millis(a.auth_delay_ms.into()),
         limit_except: match &a.limit_except {
@@ -436,6 +497,51 @@ mod tests {
         for bad in ["10.0.0.0/33", "x", "10.0.0.0/"] {
             assert!(Cidr::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn global_rate_limit_checks() {
+        let g = |f: &dyn Fn(&mut ir::GlobalRateLimit)| {
+            let mut g = ir::GlobalRateLimit {
+                upstream: 0,
+                domain: "edge".into(),
+                descriptors: vec![ir::RateLimitDescriptor {
+                    entries: vec![ir::RateLimitEntry {
+                        key: "ip".into(),
+                        value: "$remote_addr".into(),
+                    }],
+                }],
+                ..Default::default()
+            };
+            f(&mut g);
+            access(
+                &ir::Access {
+                    global_rate_limit: Some(g),
+                    ..Default::default()
+                },
+                0,
+                0,
+                1,
+                0,
+                &[],
+            )
+        };
+        let ok = g(&|_| {}).unwrap();
+        let rl = ok.global_rate_limit.as_ref().unwrap();
+        assert_eq!((rl.status, rl.timeout), (429, Duration::from_millis(20)));
+        assert!(!ok.is_empty());
+        let field = |f: &dyn Fn(&mut ir::GlobalRateLimit)| g(f).unwrap_err().0;
+        assert_eq!(field(&|g| g.upstream = 1), "global_rate_limit.upstream");
+        assert_eq!(field(&|g| g.domain.clear()), "global_rate_limit.domain");
+        assert_eq!(field(&|g| g.status = 200), "global_rate_limit.status");
+        assert_eq!(
+            field(&|g| g.descriptors[0].entries.clear()),
+            "global_rate_limit.descriptors[0]"
+        );
+        assert_eq!(
+            field(&|g| g.descriptors[0].entries[0].key.clear()),
+            "global_rate_limit.descriptors[0].entries[0].key"
+        );
     }
 
     #[test]

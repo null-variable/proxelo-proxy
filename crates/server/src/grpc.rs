@@ -93,11 +93,31 @@ impl AsyncRead for Chunked {
 /// `local` (grpc_bind; as with nginx keepalive, a live connection is used
 /// whatever it was bound to); over TLS when the upstream has it (nginx
 /// grpcs://).
-async fn sender(
+pub(crate) async fn sender(
     ups: &State,
     i: usize,
     p: &Proxy,
     local: Option<crate::edits::Local>,
+) -> Result<SendRequest<Bytes>, u16> {
+    connection(
+        ups,
+        i,
+        p.connect_timeout,
+        local,
+        p.socket_keepalive,
+        p.socket,
+    )
+    .await
+}
+
+/// [`sender`] with the connection settings given one by one.
+pub(crate) async fn connection(
+    ups: &State,
+    i: usize,
+    connect_timeout: std::time::Duration,
+    local: Option<crate::edits::Local>,
+    keepalive: bool,
+    socket: proxelo_snapshot::Buffers,
 ) -> Result<SendRequest<Bytes>, u16> {
     let pool = &ups.pools()[i];
     let mut slot = pool.h2.lock().await;
@@ -109,14 +129,14 @@ async fn sender(
         *slot = None;
     }
     let up = match ups
-        .connect_h2(i, p.connect_timeout, local, p.socket_keepalive, p.socket)
+        .connect_h2(i, connect_timeout, local, keepalive, socket)
         .await
     {
         Ok(s) => s,
         Err(ConnectError::Failed) => return Err(502),
         Err(ConnectError::TimedOut) => return Err(504),
     };
-    let (send, conn) = match timeout(p.connect_timeout, h2::client::handshake(up)).await {
+    let (send, conn) = match timeout(connect_timeout, h2::client::handshake(up)).await {
         Ok(Ok(h)) => h,
         Ok(Err(_)) => return Err(502),
         Err(_) => return Err(504),

@@ -1299,6 +1299,8 @@ impl Conn {
         if matches!(status, 401 | 302) {
             self.out.extend_from_slice(&self.x.auth_header);
         }
+        // An over-limit answer of the global rate limit service.
+        self.out.extend_from_slice(&self.x.rate_headers);
         let head = self.x.req.method == Method::Head;
         // A filter's response; without a body it gets the default page.
         if self.wasm_local.is_some()

@@ -590,6 +590,17 @@ pub fn render(server: &Server) -> String {
                 .write(&mut out, "proxelo_upstream_response_seconds", &labels);
         }
     }
+    let _ = writeln!(out, "# TYPE proxelo_global_rate_limit_total counter");
+    for (n, name) in crate::ratelimit::RESULTS
+        .iter()
+        .zip(crate::ratelimit::RESULT_NAMES)
+    {
+        let _ = writeln!(
+            out,
+            "proxelo_global_rate_limit_total{{result=\"{name}\"}} {}",
+            n.load(Ordering::Relaxed)
+        );
+    }
     let _ = writeln!(out, "# TYPE proxelo_trace_spans_total counter");
     for (i, e) in active.tracers.iter().enumerate() {
         for (result, n) in [("exported", &e.exported), ("dropped", &e.dropped)] {
