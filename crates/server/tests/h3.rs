@@ -105,6 +105,16 @@ fn start_quic(upstream: SocketAddr, quic: Option<ir::Quic>) -> SocketAddr {
 
 /// `start_quic`, answering every request with `text` when it is set.
 fn start_with(upstream: SocketAddr, quic: Option<ir::Quic>, text: Option<&str>) -> SocketAddr {
+    start_groups(upstream, quic, text, "")
+}
+
+/// `start_with` with the listener's key exchange groups (ssl_ecdh_curve).
+fn start_groups(
+    upstream: SocketAddr,
+    quic: Option<ir::Quic>,
+    text: Option<&str>,
+    groups: &str,
+) -> SocketAddr {
     let addr = common::free_addr();
     let snap = ir::Snapshot {
         revision: 1,
@@ -112,6 +122,7 @@ fn start_with(upstream: SocketAddr, quic: Option<ir::Quic>, text: Option<&str>) 
             address: addr.to_string(),
             tls: Some(ListenerTls {
                 default_certificate: Some(0),
+                groups: groups.into(),
                 ..Default::default()
             }),
             http2: true,
@@ -210,14 +221,14 @@ impl rustls::client::danger::ServerCertVerifier for AnyCert {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
 }
 
 fn client(alpn: &[u8]) -> quinn::Endpoint {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -245,7 +256,13 @@ async fn hq(conn: &quinn::Connection, req: &[u8]) -> Result<Vec<u8>, quinn::VarI
 }
 
 async fn get(addr: SocketAddr, method: &str, body: &[u8]) -> (u16, Vec<u8>, http::HeaderMap) {
-    get_with(addr, method, body, rustls::crypto::ring::default_provider()).await
+    get_with(
+        addr,
+        method,
+        body,
+        rustls::crypto::aws_lc_rs::default_provider(),
+    )
+    .await
 }
 
 async fn get_with(
@@ -447,11 +464,9 @@ async fn quic_retry_validates_addresses() {
             .await
             .unwrap();
         conn.close(0u32.into(), b"");
-        assert_eq!(
-            retries.load(Ordering::Relaxed),
-            usize::from(retry),
-            "retry {retry}"
-        );
+        // A post-quantum key share spreads the ClientHello over two
+        // Initial datagrams, and each one without a token gets a Retry.
+        assert_eq!(retries.load(Ordering::Relaxed) > 0, retry, "retry {retry}");
     }
 }
 
@@ -464,15 +479,55 @@ async fn ssl_cipher_is_the_negotiated_suite() {
         String::from_utf8_lossy(&body),
         "TLSv1.3 TLS_AES_256_GCM_SHA384"
     );
-    let mut chacha = rustls::crypto::ring::default_provider();
+    let mut chacha = rustls::crypto::aws_lc_rs::default_provider();
     // QUIC Initial packets need AES-128-GCM; the client prefers ChaCha20.
     chacha.cipher_suites = vec![
-        rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-        rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
     ];
     let (_, body, _) = get_with(addr, "GET", b"", chacha).await;
     assert_eq!(
         String::from_utf8_lossy(&body),
         "TLSv1.3 TLS_CHACHA20_POLY1305_SHA256"
     );
+}
+
+/// A client offering only X25519MLKEM768.
+fn pq_only() -> rustls::crypto::CryptoProvider {
+    let mut p = rustls::crypto::aws_lc_rs::default_provider();
+    p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    p
+}
+
+/// Connects to `addr` with `provider`, returning whether the handshake
+/// succeeded.
+async fn handshake(addr: SocketAddr, provider: rustls::crypto::CryptoProvider) -> bool {
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCert))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    let ok = ep.connect(addr, "example.com").unwrap().await.is_ok();
+    ep.close(0u32.into(), b"");
+    ok
+}
+
+/// HTTP/3 offers the hybrid post-quantum key exchange X25519MLKEM768 by
+/// default, and the listener's groups restrict it as they do over TCP.
+#[tokio::test]
+async fn http3_key_exchange_is_post_quantum_by_default() {
+    let addr = start_with(echo(), None, Some("ok"));
+    assert!(handshake(addr, pq_only()).await);
+    let (status, body, _) = get_with(addr, "GET", b"", pq_only()).await;
+    assert_eq!((status, &body[..]), (200, &b"ok"[..]));
+
+    let classic = start_groups(echo(), None, Some("ok"), "X25519:prime256v1");
+    assert!(!handshake(classic, pq_only()).await);
+    let (status, _, _) = get(classic, "GET", b"").await;
+    assert_eq!(status, 200);
 }

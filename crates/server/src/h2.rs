@@ -291,7 +291,7 @@ fn head(req: &Request<RecvStream>, out: &mut Vec<u8>, tunnel: bool) -> bool {
     if tunnel {
         // The stream's DATA is the WebSocket itself, not a request body.
         let mut key = [0u8; 16];
-        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key);
+        let _ = aws_lc_rs::rand::fill(&mut key);
         out.extend_from_slice(b"Upgrade: websocket\r\nSec-WebSocket-Key: ");
         out.extend_from_slice(STANDARD.encode(key).as_bytes());
         // One request per pipe here too, should it not switch.

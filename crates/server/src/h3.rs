@@ -59,7 +59,13 @@ pub(crate) fn config(rt: &Arc<Runtime>, li: usize) -> Result<quinn::ServerConfig
         keys,
         default,
     };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if let Some(t) = &rt.listeners[li].tls
+        && !t.groups.is_empty()
+    {
+        provider.kx_groups = kx_groups(&t.groups).map_err(|e| err(&e))?;
+    }
+    let provider = Arc::new(provider);
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| err(&e))?
@@ -89,16 +95,43 @@ pub(crate) fn config(rt: &Arc<Runtime>, li: usize) -> Result<quinn::ServerConfig
     Ok(cfg)
 }
 
+/// The listener's key exchange groups (ssl_ecdh_curve, OpenSSL names,
+/// colon separated) as rustls groups, in order. Names OpenSSL takes that
+/// QUIC's provider lacks are an error, not silently dropped; without
+/// groups the provider's defaults apply, X25519MLKEM768 first.
+fn kx_groups(list: &str) -> Result<Vec<&'static dyn rustls::crypto::SupportedKxGroup>, String> {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    list.split(':')
+        .filter(|n| !n.is_empty())
+        .map(|n| {
+            Ok(match n.to_ascii_lowercase().as_str() {
+                "x25519mlkem768" => kx_group::X25519MLKEM768,
+                "secp256r1mlkem768" => kx_group::SECP256R1MLKEM768,
+                "mlkem768" => kx_group::MLKEM768,
+                "mlkem1024" => kx_group::MLKEM1024,
+                "x25519" => kx_group::X25519,
+                "prime256v1" | "secp256r1" | "p-256" => kx_group::SECP256R1,
+                "secp384r1" | "p-384" => kx_group::SECP384R1,
+                _ => {
+                    return Err(format!(
+                        "key exchange group {n:?} is not available for HTTP/3"
+                    ));
+                }
+            })
+        })
+        .collect()
+}
+
 /// The key address validation tokens (Retry and NEW_TOKEN) are sealed
 /// with: nginx's av_token_key derived from quic_host_key, or random
 /// without one.
-fn token_key(host_key: &[u8]) -> ring::hkdf::Prk {
+fn token_key(host_key: &[u8]) -> aws_lc_rs::hkdf::Prk {
     let key = if host_key.is_empty() {
         rand_key()
     } else {
         derive_key("av_token_key", host_key)
     };
-    ring::hkdf::Prk::new_less_safe(ring::hkdf::HKDF_SHA256, &key)
+    aws_lc_rs::hkdf::Prk::new_less_safe(aws_lc_rs::hkdf::HKDF_SHA256, &key)
 }
 
 /// The endpoint's settings: the stateless reset key, nginx's sr_token_key
@@ -109,8 +142,8 @@ pub(crate) fn endpoint_config(host_key: &[u8]) -> quinn::EndpointConfig {
         return quinn::EndpointConfig::default();
     }
     let key = derive_key("sr_token_key", host_key);
-    quinn::EndpointConfig::new(Arc::new(ring::hmac::Key::new(
-        ring::hmac::HMAC_SHA256,
+    quinn::EndpointConfig::new(Arc::new(aws_lc_rs::hmac::Key::new(
+        aws_lc_rs::hmac::HMAC_SHA256,
         &key,
     )))
 }
@@ -123,7 +156,7 @@ fn derive_key(label: &str, host_key: &[u8]) -> [u8; 32] {
     info.extend_from_slice(label.as_bytes());
     info.push(0);
     let mut key = [0u8; 32];
-    ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"ngx_quic")
+    aws_lc_rs::hkdf::Salt::new(aws_lc_rs::hkdf::HKDF_SHA256, b"ngx_quic")
         .extract(host_key)
         .expand(&[&info], Len(32))
         .and_then(|okm| okm.fill(&mut key))
@@ -133,7 +166,7 @@ fn derive_key(label: &str, host_key: &[u8]) -> [u8; 32] {
 
 struct Len(usize);
 
-impl ring::hkdf::KeyType for Len {
+impl aws_lc_rs::hkdf::KeyType for Len {
     fn len(&self) -> usize {
         self.0
     }
@@ -141,8 +174,7 @@ impl ring::hkdf::KeyType for Len {
 
 fn rand_key() -> [u8; 32] {
     let mut k = [0u8; 32];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut k)
-        .expect("the system random source works");
+    aws_lc_rs::rand::fill(&mut k).expect("the system random source works");
     k
 }
 
@@ -156,7 +188,8 @@ fn certified(c: &proxelo_snapshot::Certificate) -> Result<Arc<CertifiedKey>, Str
         .map_err(|e| e.to_string())?;
     let der = c.key.private_key_to_pkcs8().map_err(|e| e.to_string())?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der));
-    let signer = rustls::crypto::ring::sign::any_supported_type(&key).map_err(|e| e.to_string())?;
+    let signer =
+        rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).map_err(|e| e.to_string())?;
     Ok(Arc::new(CertifiedKey::new(chain, signer)))
 }
 
@@ -609,6 +642,43 @@ async fn relay<R: tokio::io::AsyncRead + Unpin>(
         }
         buf.data[buf.end..buf.end + n].copy_from_slice(&tmp[..n]);
         buf.end += n;
+    }
+}
+
+#[cfg(test)]
+mod kx_tests {
+    use rustls::NamedGroup;
+
+    use super::kx_groups;
+
+    fn names(list: &str) -> Result<Vec<NamedGroup>, String> {
+        kx_groups(list).map(|g| g.iter().map(|g| g.name()).collect())
+    }
+
+    #[test]
+    fn openssl_names_map_in_order() {
+        assert_eq!(
+            names("X25519MLKEM768:x25519:prime256v1:P-384").unwrap(),
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1
+            ]
+        );
+        assert_eq!(names("secp256r1").unwrap(), [NamedGroup::secp256r1]);
+    }
+
+    #[test]
+    fn unknown_groups_are_errors() {
+        let e = names("X25519:ffdhe2048").unwrap_err();
+        assert!(e.contains("ffdhe2048"), "{e}");
+    }
+
+    #[test]
+    fn the_default_provider_prefers_x25519mlkem768() {
+        let p = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(p.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
     }
 }
 
