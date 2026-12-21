@@ -100,6 +100,11 @@ fn start(upstream: SocketAddr) -> SocketAddr {
 }
 
 fn start_quic(upstream: SocketAddr, quic: Option<ir::Quic>) -> SocketAddr {
+    start_with(upstream, quic, None)
+}
+
+/// `start_quic`, answering every request with `text` when it is set.
+fn start_with(upstream: SocketAddr, quic: Option<ir::Quic>, text: Option<&str>) -> SocketAddr {
     let addr = common::free_addr();
     let snap = ir::Snapshot {
         revision: 1,
@@ -133,10 +138,16 @@ fn start_quic(upstream: SocketAddr, quic: Option<ir::Quic>) -> SocketAddr {
                     value: "/".into(),
                 }),
                 action: Some(Action {
-                    kind: Some(action::Kind::Proxy(ProxyAction {
-                        upstream: 0,
-                        ..Default::default()
-                    })),
+                    kind: Some(match text {
+                        None => action::Kind::Proxy(ProxyAction {
+                            upstream: 0,
+                            ..Default::default()
+                        }),
+                        Some(t) => action::Kind::Return(ir::ReturnAction {
+                            status: 200,
+                            text: t.into(),
+                        }),
+                    }),
                 }),
                 ..Default::default()
             }],
@@ -234,7 +245,16 @@ async fn hq(conn: &quinn::Connection, req: &[u8]) -> Result<Vec<u8>, quinn::VarI
 }
 
 async fn get(addr: SocketAddr, method: &str, body: &[u8]) -> (u16, Vec<u8>, http::HeaderMap) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    get_with(addr, method, body, rustls::crypto::ring::default_provider()).await
+}
+
+async fn get_with(
+    addr: SocketAddr,
+    method: &str,
+    body: &[u8],
+    provider: rustls::crypto::CryptoProvider,
+) -> (u16, Vec<u8>, http::HeaderMap) {
+    let provider = Arc::new(provider);
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -433,4 +453,26 @@ async fn quic_retry_validates_addresses() {
             "retry {retry}"
         );
     }
+}
+
+/// $ssl_cipher is the suite the connection negotiated.
+#[tokio::test]
+async fn ssl_cipher_is_the_negotiated_suite() {
+    let addr = start_with(echo(), None, Some("$ssl_protocol $ssl_cipher"));
+    let (_, body, _) = get(addr, "GET", b"").await;
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "TLSv1.3 TLS_AES_256_GCM_SHA384"
+    );
+    let mut chacha = rustls::crypto::ring::default_provider();
+    // QUIC Initial packets need AES-128-GCM; the client prefers ChaCha20.
+    chacha.cipher_suites = vec![
+        rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    ];
+    let (_, body, _) = get_with(addr, "GET", b"", chacha).await;
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "TLSv1.3 TLS_CHACHA20_POLY1305_SHA256"
+    );
 }

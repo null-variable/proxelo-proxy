@@ -2073,6 +2073,7 @@ dependencies = [
  "proxelo-sockopt",
  "proxelo-xslt",
  "quinn",
+ "quinn-proto",
  "ring",
  "rustix",
  "rustls",

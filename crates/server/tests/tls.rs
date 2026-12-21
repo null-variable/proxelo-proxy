@@ -1356,3 +1356,51 @@ fn early_data_over_http2() {
     let (ok, accepted, _) = run(Some(&s));
     assert!(accepted && ok);
 }
+
+/// ChaCha20-Poly1305 is offered by default, in TLS 1.3 and 1.2, for
+/// clients without AES hardware.
+#[test]
+fn chacha20_poly1305_by_default() {
+    let addr = tls_listener(
+        ListenerTls {
+            default_certificate: Some(0),
+            ..Default::default()
+        },
+        vec![Site {
+            listeners: vec![0],
+            hostnames: hosts(&["cipher.example.com"]),
+            certificates: vec![0],
+            routes: vec![ret("$ssl_protocol $ssl_cipher")],
+            ..Default::default()
+        }],
+    );
+    let mut c13 = connector();
+    c13.set_ciphersuites("TLS_CHACHA20_POLY1305_SHA256")
+        .unwrap();
+    let c13 = c13.build();
+    assert_eq!(
+        get(
+            addr,
+            ssl_for(&c13, Some("cipher.example.com")),
+            "cipher.example.com"
+        )
+        .unwrap(),
+        "TLSv1.3 TLS_CHACHA20_POLY1305_SHA256"
+    );
+    let mut c12 = connector();
+    c12.set_max_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))
+        .unwrap();
+    c12.set_cipher_list("ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-CHACHA20-POLY1305")
+        .unwrap();
+    let c12 = c12.build();
+    let got = get(
+        addr,
+        ssl_for(&c12, Some("cipher.example.com")),
+        "cipher.example.com",
+    )
+    .unwrap();
+    assert!(
+        got.starts_with("TLSv1.2 ") && got.contains("CHACHA20-POLY1305"),
+        "{got}"
+    );
+}

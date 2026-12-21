@@ -71,6 +71,7 @@ pub(crate) fn config(rt: &Arc<Runtime>, li: usize) -> Result<quinn::ServerConfig
     }
     tls.max_early_data_size = 0;
     let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| err(&e))?;
+    let quic = SuiteConfig(Arc::new(quic));
     let mut cfg = quinn::ServerConfig::new(Arc::new(quic), Arc::new(token_key(&q.host_key)));
     let window = |n: u64| quinn::VarInt::from_u64(n).map_err(|e| err(&e));
     let mut transport = quinn::TransportConfig::default();
@@ -253,7 +254,9 @@ impl Server {
         let _closed = crate::scopeguard(crate::metrics::connection_closed);
         let hs = conn
             .handshake_data()
-            .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
+            .and_then(|d| d.downcast::<Handshake>().ok());
+        let cipher = hs.as_ref().map_or("", |d| suite_name(d.suite));
+        let hs = hs.map(|d| d.data);
         let hq = hs.as_ref().and_then(|d| d.protocol.as_deref()) == Some(HQ);
         let server_name: Box<[u8]> = hs
             .and_then(|d| d.server_name)
@@ -261,7 +264,7 @@ impl Server {
             .unwrap_or_default();
         let info = TlsInfo {
             protocol: "TLSv1.3",
-            cipher: "TLS_AES_128_GCM_SHA256",
+            cipher,
             server_name,
             ..TlsInfo::default()
         };
@@ -630,5 +633,182 @@ mod tests {
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+}
+
+/// quinn's rustls server crypto, with the cipher suite of each connection
+/// read from its ServerHello: quinn does not tell it.
+struct SuiteConfig(Arc<quinn::crypto::rustls::QuicServerConfig>);
+
+impl quinn::crypto::ServerConfig for SuiteConfig {
+    fn initial_keys(
+        &self,
+        version: u32,
+        dst_cid: &quinn::ConnectionId,
+    ) -> Result<quinn::crypto::Keys, quinn::crypto::UnsupportedVersion> {
+        self.0.initial_keys(version, dst_cid)
+    }
+
+    fn retry_tag(
+        &self,
+        version: u32,
+        orig_dst_cid: &quinn::ConnectionId,
+        packet: &[u8],
+    ) -> [u8; 16] {
+        self.0.retry_tag(version, orig_dst_cid, packet)
+    }
+
+    fn start_session(
+        self: Arc<Self>,
+        version: u32,
+        params: &quinn_proto::transport_parameters::TransportParameters,
+    ) -> Box<dyn quinn::crypto::Session> {
+        Box::new(SuiteSession {
+            inner: Arc::clone(&self.0).start_session(version, params),
+            suite: 0,
+        })
+    }
+}
+
+/// A connection's handshake data with its cipher suite.
+struct Handshake {
+    data: Box<quinn::crypto::rustls::HandshakeData>,
+    suite: u16,
+}
+
+struct SuiteSession {
+    inner: Box<dyn quinn::crypto::Session>,
+    /// The ServerHello's cipher suite; 0 before it is written.
+    suite: u16,
+}
+
+/// The cipher suite of a ServerHello at the start of `hs`: type 2, a
+/// 3-byte length, the legacy version, 32 bytes of random and the session
+/// ID, then the suite.
+fn server_hello_suite(hs: &[u8]) -> Option<u16> {
+    if *hs.first()? != 2 {
+        return None;
+    }
+    let sid = usize::from(*hs.get(38)?);
+    let at = 39 + sid;
+    Some(u16::from_be_bytes([*hs.get(at)?, *hs.get(at + 1)?]))
+}
+
+/// The OpenSSL name of a TLS 1.3 cipher suite, as $ssl_cipher has it for
+/// TCP connections.
+fn suite_name(suite: u16) -> &'static str {
+    match suite {
+        0x1301 => "TLS_AES_128_GCM_SHA256",
+        0x1302 => "TLS_AES_256_GCM_SHA384",
+        0x1303 => "TLS_CHACHA20_POLY1305_SHA256",
+        _ => "",
+    }
+}
+
+impl quinn::crypto::Session for SuiteSession {
+    fn initial_keys(
+        &self,
+        dst_cid: &quinn::ConnectionId,
+        side: quinn::Side,
+    ) -> quinn::crypto::Keys {
+        self.inner.initial_keys(dst_cid, side)
+    }
+
+    fn handshake_data(&self) -> Option<Box<dyn std::any::Any>> {
+        let data = self.inner.handshake_data()?.downcast().ok()?;
+        Some(Box::new(Handshake {
+            data,
+            suite: self.suite,
+        }))
+    }
+
+    fn peer_identity(&self) -> Option<Box<dyn std::any::Any>> {
+        self.inner.peer_identity()
+    }
+
+    fn early_crypto(
+        &self,
+    ) -> Option<(
+        Box<dyn quinn::crypto::HeaderKey>,
+        Box<dyn quinn::crypto::PacketKey>,
+    )> {
+        self.inner.early_crypto()
+    }
+
+    fn early_data_accepted(&self) -> Option<bool> {
+        self.inner.early_data_accepted()
+    }
+
+    fn is_handshaking(&self) -> bool {
+        self.inner.is_handshaking()
+    }
+
+    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, quinn_proto::TransportError> {
+        self.inner.read_handshake(buf)
+    }
+
+    fn transport_parameters(
+        &self,
+    ) -> Result<
+        Option<quinn_proto::transport_parameters::TransportParameters>,
+        quinn_proto::TransportError,
+    > {
+        self.inner.transport_parameters()
+    }
+
+    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<quinn::crypto::Keys> {
+        let from = buf.len();
+        let keys = self.inner.write_handshake(buf);
+        if self.suite == 0
+            && let Some(s) = server_hello_suite(&buf[from..])
+        {
+            self.suite = s;
+        }
+        keys
+    }
+
+    fn next_1rtt_keys(
+        &mut self,
+    ) -> Option<quinn::crypto::KeyPair<Box<dyn quinn::crypto::PacketKey>>> {
+        self.inner.next_1rtt_keys()
+    }
+
+    fn is_valid_retry(
+        &self,
+        orig_dst_cid: &quinn::ConnectionId,
+        header: &[u8],
+        payload: &[u8],
+    ) -> bool {
+        self.inner.is_valid_retry(orig_dst_cid, header, payload)
+    }
+
+    fn export_keying_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: &[u8],
+    ) -> Result<(), quinn::crypto::ExportKeyingMaterialError> {
+        self.inner.export_keying_material(output, label, context)
+    }
+}
+
+#[cfg(test)]
+mod suite_tests {
+    use super::*;
+
+    #[test]
+    fn server_hello_suite_reads_past_the_session_id() {
+        let mut hs = vec![2, 0, 0, 0x30, 3, 3];
+        hs.extend_from_slice(&[0; 32]);
+        hs.push(4);
+        hs.extend_from_slice(&[9; 4]);
+        hs.extend_from_slice(&[0x13, 0x03, 0]);
+        assert_eq!(server_hello_suite(&hs), Some(0x1303));
+        assert_eq!(suite_name(0x1303), "TLS_CHACHA20_POLY1305_SHA256");
+        // Not a ServerHello, or cut short.
+        hs[0] = 8;
+        assert_eq!(server_hello_suite(&hs), None);
+        hs[0] = 2;
+        assert_eq!(server_hello_suite(&hs[..40]), None);
     }
 }
