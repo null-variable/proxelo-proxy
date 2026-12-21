@@ -168,6 +168,8 @@ pub(crate) struct State {
     name_id: Box<[u32]>,
     /// Sticky route values.
     routes: Box<[Box<str>]>,
+    /// Targets in the zone round robin takes first; all false: none.
+    local: Box<[bool]>,
     /// Sticky cookie values: the target address's CRC-32 in hex.
     cookies: Box<[[u8; 8]]>,
     learn: Option<Learn>,
@@ -651,6 +653,10 @@ impl State {
                 .map(|t| t.slow_start.as_millis() as u64)
                 .collect(),
             limited: targets.iter().any(|t| t.max_conns > 0),
+            local: targets
+                .iter()
+                .map(|t| !up.zone.is_empty() && t.zone == up.zone)
+                .collect(),
             name_id,
             routes: targets.iter().map(|t| t.route.clone()).collect(),
             cookies,
@@ -1195,6 +1201,9 @@ impl State {
         let ok = |i: usize| {
             self.candidate(i, tried, backup, now) && only.is_none_or(|id| self.name_id[i] == id)
         };
+        // Zone preference: the local targets while one may take this.
+        let local = self.local.contains(&true) && (0..n).any(|i| self.local[i] && ok(i));
+        let ok = |i: usize| ok(i) && (!local || self.local[i]);
         if n == 1 {
             return ok(0).then_some(0);
         }
@@ -1791,6 +1800,7 @@ mod tests {
                         max_conns: 0,
                         slow_start: Duration::ZERO,
                         route: "".into(),
+                        zone: "".into(),
                     }
                 })
                 .collect(),
@@ -1812,6 +1822,7 @@ mod tests {
             outlier: None,
             dynamic: false,
             resolver: None,
+            zone: "".into(),
         }
     }
 
@@ -2480,6 +2491,33 @@ mod tests {
             drop(s.admit().unwrap());
         }
         assert_eq!(s.load().adaptive_limit.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn prefer_zone_keeps_to_local_targets_while_one_is_available() {
+        let mut up = upstream(&[1, 1, 1], Balancing::RoundRobin);
+        up.zone = "a".into();
+        up.targets[1].zone = "a".into();
+        up.targets[2].zone = "b".into();
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        let pick = |s: &State| s.pick(&mut Choice::default(), b"").unwrap().index;
+        assert!((0..6).all(|_| pick(&s) == 1));
+        // A retry leaves the zone once its targets were tried.
+        let mut c = Choice::default();
+        assert_eq!(s.pick(&mut c, b"").unwrap().index, 1);
+        assert_ne!(s.pick(&mut c, b"").unwrap().index, 1);
+        // The local target down: the others share the requests.
+        s.failed(1);
+        let mut seen: Vec<usize> = (0..6).map(|_| pick(&s)).collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen, [0, 2]);
+        // No zone on the upstream: plain round robin.
+        up.zone = "".into();
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        let mut seen: Vec<usize> = (0..3).map(|_| pick(&s)).collect();
+        seen.sort();
+        assert_eq!(seen, [0, 1, 2]);
     }
 
     #[test]

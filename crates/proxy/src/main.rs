@@ -46,6 +46,10 @@ run options:
                       PROXELO_NODE_TOKEN. With --control, --node-id is
                       required and must be the name the token was made for
   --node-id <id>      name reported to the control plane (default: host name)
+  --zone <zone>       zone this proxy runs in, such as a Kubernetes
+                      topology.kubernetes.io/zone; upstreams with
+                      prefer_zone send to targets in it first (default:
+                      PROXELO_ZONE, else none)
   --drain <seconds>   how long open connections may finish after a graceful
                       stop or binary upgrade (default 60)
 
@@ -83,6 +87,7 @@ struct Options {
     fingerprint: Option<proxelo_sync::Fingerprint>,
     token_file: Option<PathBuf>,
     node_id: Option<String>,
+    zone: String,
     drain: std::time::Duration,
     connections: u64,
 }
@@ -151,6 +156,7 @@ fn parse_options(mut opts: &[&str], run: bool) -> Option<Options> {
         fingerprint: None,
         token_file: None,
         node_id: None,
+        zone: std::env::var("PROXELO_ZONE").unwrap_or_default(),
         drain: std::time::Duration::from_secs(60),
         connections: 0,
     };
@@ -179,6 +185,7 @@ fn parse_options(mut opts: &[&str], run: bool) -> Option<Options> {
             }
             "--node-token-file" if run => o.token_file = Some(PathBuf::from(value)),
             "--node-id" if run && !value.is_empty() => o.node_id = Some((*value).to_owned()),
+            "--zone" if run => o.zone = (*value).to_owned(),
             "--drain" if run => o.drain = std::time::Duration::from_secs(value.parse().ok()?),
             "--connections" => o.connections = value.parse().ok()?,
             _ => return None,
@@ -415,6 +422,8 @@ fn run(o: Options) -> Result<(), String> {
     let server = Server::new(Runtime::empty(), o.workers);
     let mut node = Node {
         id: node_id.clone(),
+        zone: o.zone.clone(),
+        zones: proxelo_snapshot::Zones::new(),
         server,
         listeners: Listeners::new(workers.handles, o.kind == RuntimeKind::PerCore),
         lkg,
@@ -611,6 +620,10 @@ struct Node {
     /// --node-id: listeners, streams and mail servers for other nodes are
     /// not served here.
     id: String,
+    /// --zone, for upstreams that prefer it.
+    zone: String,
+    /// Zones of discovered targets.
+    zones: proxelo_snapshot::Zones,
     server: Arc<Server>,
     listeners: Listeners,
     lkg: PathBuf,
@@ -633,6 +646,7 @@ impl Node {
     ) -> Result<Runtime, String> {
         let mut rt = Runtime::build_with(snap, resolved).map_err(|e| e.to_string())?;
         rt.for_node(snap, &self.id);
+        rt.for_zone(snap, &self.zone, &self.zones);
         Ok(rt)
     }
 
@@ -732,10 +746,22 @@ impl Apply for Node {
         addrs.sort();
         addrs.dedup();
         let addrs: Box<[std::net::SocketAddr]> = addrs.into();
-        if self.resolved.get(&key) == Some(&addrs) {
+        let zones: std::collections::HashMap<std::net::SocketAddr, Box<str>> = d
+            .zones
+            .iter()
+            .filter_map(|(a, z)| Some((a.parse().ok()?, z.as_str().into())))
+            .collect();
+        let old_zones = self.zones.get(&d.upstream_id);
+        let same_zones = old_zones.map_or(zones.is_empty(), |z| *z == zones);
+        if self.resolved.get(&key) == Some(&addrs) && same_zones {
             return;
         }
         self.resolved.insert(key, addrs);
+        if zones.is_empty() {
+            self.zones.remove(&d.upstream_id);
+        } else {
+            self.zones.insert(d.upstream_id.clone(), zones);
+        }
         let Some(snap) = &self.snap else {
             return;
         };

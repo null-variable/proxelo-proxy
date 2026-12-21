@@ -50,7 +50,7 @@ pub use runtime::{
     Proxy, Quic, Resolved, Return, Rewrite, RewriteCond, RewriteFlag, RewriteIf, RewriteRule,
     Route, Runtime, Site, SocketOpts, Stapling, StaticHandlers, Sticky, StickyCookie, StickyLearn,
     Stream, StreamContent, StreamRoute, SuccessRate, Target, TargetAddr, TimeMetric, Tracer,
-    TryFiles, Upstream, UpstreamTls, alias_rest, discovered_key, parse_size, resolve_key,
+    TryFiles, Upstream, UpstreamTls, Zones, alias_rest, discovered_key, parse_size, resolve_key,
 };
 pub use template::{Part, Template, Var, variable};
 pub use wasm::{WasmFilter, WasmModule, hex};

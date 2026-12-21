@@ -1184,6 +1184,10 @@ pub struct Upstream {
     /// `resolver` (nginx proxy_pass with variables).
     pub dynamic: bool,
     pub resolver: Option<proxelo_api::snapshot::v1::Resolver>,
+    /// Round robin and the least methods take targets in this zone first,
+    /// the proxy's own when the upstream prefers it; empty: none. Set by
+    /// [`Runtime::for_zone`].
+    pub zone: Box<str>,
 }
 
 /// Limits across an upstream's targets (Envoy circuit breakers); 0: no
@@ -1339,6 +1343,8 @@ pub struct Target {
     pub slow_start: Duration,
     /// Sticky route value.
     pub route: Box<str>,
+    /// Zone of the target; empty: unknown.
+    pub zone: Box<str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1431,6 +1437,9 @@ impl fmt::Display for TargetAddr {
 /// `resolve`, by name as configured, and the targets discovery providers
 /// found, under [`discovered_key`] of the upstream ID.
 pub type Resolved = HashMap<String, Box<[SocketAddr]>>;
+
+/// Zones of discovered target addresses, by upstream ID.
+pub type Zones = HashMap<String, HashMap<SocketAddr, Box<str>>>;
 
 /// The [`Resolved`] key of a `resolve` target's address looked up with an
 /// upstream's resolver, so the same name through two resolvers stays apart.
@@ -2157,6 +2166,7 @@ impl Runtime {
                     max_conns: target.max_conns,
                     slow_start: Duration::from_millis(target.slow_start_ms.into()),
                     route: target.route.as_str().into(),
+                    zone: target.zone.as_str().into(),
                 };
                 if let Some(path) = TargetAddr::unix(&target.address) {
                     targets.push(peer(TargetAddr::Unix(std::path::Path::new(path).into())));
@@ -2196,6 +2206,7 @@ impl Runtime {
                     max_conns: 0,
                     slow_start: Duration::ZERO,
                     route: "".into(),
+                    zone: "".into(),
                 }));
             }
             let at = format!("upstreams[{u}]");
@@ -2261,6 +2272,7 @@ impl Runtime {
                 tls,
                 dynamic: up.dynamic,
                 resolver: up.resolver.clone(),
+                zone: "".into(),
                 max_fails: up.max_fails,
                 fail_timeout: ms(up.fail_timeout_ms, Duration::from_secs(10)),
                 circuit: up
@@ -3067,6 +3079,28 @@ impl Runtime {
     /// `name` and serves what names `name`, as replicas of one Deployment
     /// do. `snap` is the snapshot this was built from; indexes into it stay
     /// valid.
+    /// Gives upstreams that prefer the proxy's zone that `zone`, and their
+    /// discovered targets the zones in `zones`. `snap` is the snapshot
+    /// this was built from.
+    pub fn for_zone(&mut self, snap: &ir::Snapshot, zone: &str, zones: &Zones) {
+        for (up, ir) in self.upstreams.iter_mut().zip(&snap.upstreams) {
+            if !ir.prefer_zone || zone.is_empty() {
+                continue;
+            }
+            up.zone = zone.into();
+            let Some(found) = zones.get(&*up.id) else {
+                continue;
+            };
+            for t in up.targets.iter_mut() {
+                if let (TargetAddr::Inet(a), true) = (&t.addr, t.zone.is_empty())
+                    && let Some(z) = found.get(a)
+                {
+                    t.zone = z.clone();
+                }
+            }
+        }
+    }
+
     pub fn for_node(&mut self, snap: &ir::Snapshot, node: &str) {
         let pool = node.split_once('/').map_or(node, |(p, _)| p);
         let other =
@@ -3669,6 +3703,7 @@ mod tests {
                 max_conns: 0,
                 slow_start: Duration::ZERO,
                 route: "".into(),
+                zone: "".into(),
             }]
         );
         assert_eq!(rt.upstreams[0].keepalive_idle, 4);
@@ -3897,6 +3932,37 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn for_zone_marks_preferring_upstreams_and_discovered_zones() {
+        let mut snap = snapshot(vec![], None);
+        snap.upstreams[0].prefer_zone = true;
+        snap.upstreams[0].targets[0].zone = "b".into();
+        let mut rt = Runtime::build(&snap).unwrap();
+        let addr = match rt.upstreams[0].targets[0].addr {
+            TargetAddr::Inet(a) => a,
+            _ => panic!(),
+        };
+        let zones: Zones = [(
+            rt.upstreams[0].id.to_string(),
+            [(addr, Box::<str>::from("c"))].into_iter().collect(),
+        )]
+        .into_iter()
+        .collect();
+        rt.for_zone(&snap, "a", &zones);
+        assert_eq!(&*rt.upstreams[0].zone, "a");
+        // A configured zone wins over a discovered one.
+        assert_eq!(&*rt.upstreams[0].targets[0].zone, "b");
+        snap.upstreams[0].targets[0].zone.clear();
+        let mut rt = Runtime::build(&snap).unwrap();
+        rt.for_zone(&snap, "a", &zones);
+        assert_eq!(&*rt.upstreams[0].targets[0].zone, "c");
+        // Without prefer_zone or a proxy zone nothing changes.
+        snap.upstreams[0].prefer_zone = false;
+        let mut rt = Runtime::build(&snap).unwrap();
+        rt.for_zone(&snap, "a", &zones);
+        assert_eq!(&*rt.upstreams[0].zone, "");
     }
 
     /// A node keeps the listeners for it and for every node; the others

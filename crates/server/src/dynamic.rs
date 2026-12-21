@@ -188,6 +188,7 @@ pub(crate) async fn upstream<'a>(
             max_conns: 0,
             slow_start: Duration::ZERO,
             route: "".into(),
+            zone: "".into(),
         })
         .collect();
     let state = State::with_targets(
