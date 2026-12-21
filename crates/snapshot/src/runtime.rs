@@ -1876,12 +1876,7 @@ impl Stream {
     }
 }
 
-fn stream(
-    s: &ir::Stream,
-    at: &str,
-    names: &[Box<str>],
-    set_vars: usize,
-) -> Result<Stream, BuildError> {
+fn stream(s: &ir::Stream, at: &str, names: &[Box<str>]) -> Result<Stream, BuildError> {
     let err = |field: String, error: String| BuildError::Field { field, error };
     let template = |v: &str, field: &str| {
         Template::parse_in(v, names).map_err(|e| err(format!("{at}.{field}"), e))
@@ -1898,16 +1893,13 @@ fn stream(
         .iter()
         .enumerate()
         .map(|(i, set)| {
-            let var = names
-                .iter()
-                .position(|n| **n == *set.name)
-                .filter(|&v| v < set_vars)
-                .ok_or_else(|| {
-                    err(
-                        format!("{at}.sets[{i}].name"),
-                        format!("${} is not a set variable", set.name),
-                    )
-                })?;
+            // nginx set may also overwrite a map, geo or other lookup.
+            let var = names.iter().position(|n| **n == *set.name).ok_or_else(|| {
+                err(
+                    format!("{at}.sets[{i}].name"),
+                    format!("${} is not a set variable", set.name),
+                )
+            })?;
             Ok((
                 var as u32,
                 template(&set.value, &format!("sets[{i}].value"))?,
@@ -2096,7 +2088,6 @@ impl Runtime {
                 wasm_modules: snap.wasm_modules.len(),
                 cache_zones: snap.cache_zones.len(),
                 names: &names,
-                set_vars: snap.variables.len(),
                 compressions: &mut compressions,
                 default_http: &default_http,
             };
@@ -2427,7 +2418,7 @@ impl Runtime {
             .streams
             .iter()
             .enumerate()
-            .map(|(i, s)| stream(s, &format!("streams[{i}]"), &names, snap.variables.len()))
+            .map(|(i, s)| stream(s, &format!("streams[{i}]"), &names))
             .collect::<Result<_, _>>()?;
         // nginx greets with the host name when a server has no server_name.
         let hostname = if snap.mails.iter().any(|m| m.server_name.is_empty()) {
@@ -2509,8 +2500,6 @@ struct SiteBuilder<'a> {
     cache_zones: usize,
     /// Lookup variable names templates may use.
     names: &'a [Box<str>],
-    /// The first this many names are set variables.
-    set_vars: usize,
     /// Compression settings built so far, shared across sites.
     compressions: &'a mut Vec<Compression>,
     /// nginx's core defaults, shared by every route without its own.
@@ -2985,11 +2974,11 @@ impl SiteBuilder<'_> {
                 Rewrite::Return(self.ret(ret, &format!("{at}.return"))?)
             }
             Some(rewrite::Step::Set(set)) => {
+                // nginx set may also overwrite a map, geo or other lookup.
                 let var = self
                     .names
                     .iter()
                     .position(|n| **n == *set.name)
-                    .filter(|&v| v < self.set_vars)
                     .ok_or_else(|| {
                         self.err(
                             format!("{at}.set.name"),

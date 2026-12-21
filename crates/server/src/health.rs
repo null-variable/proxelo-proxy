@@ -218,8 +218,9 @@ pub async fn resolve(n: &ResolveName) -> Answer {
 }
 
 /// A resolver asking the name servers of `r` (nginx resolver), and the
-/// time a lookup may take.
-pub(crate) fn resolver(
+/// time a lookup may take. A name server given by name is looked up with
+/// the system resolver, as nginx does when it reads its configuration.
+pub(crate) async fn resolver(
     r: &proxelo_api::snapshot::v1::Resolver,
 ) -> Result<
     (
@@ -233,21 +234,16 @@ pub(crate) fn resolver(
         ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig,
     };
     use hickory_resolver::net::runtime::TokioRuntimeProvider;
-    let servers = r
-        .servers
-        .iter()
-        .map(|s| {
-            let a: SocketAddr = s
-                .parse()
-                .or_else(|_| s.parse().map(|ip| SocketAddr::new(ip, 53)))
-                .map_err(|_| format!("resolver {s}: not an address"))?;
+    let mut servers = Vec::new();
+    for s in r.servers.iter() {
+        for a in name_server(s).await? {
             let mut udp = ConnectionConfig::udp();
             let mut tcp = ConnectionConfig::tcp();
             udp.port = a.port();
             tcp.port = a.port();
-            Ok(NameServerConfig::new(a.ip(), true, vec![udp, tcp]))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+            servers.push(NameServerConfig::new(a.ip(), true, vec![udp, tcp]));
+        }
+    }
     let mut b = Resolver::builder_with_config(
         ResolverConfig::from_parts(None, vec![], servers),
         TokioRuntimeProvider::default(),
@@ -268,6 +264,29 @@ pub(crate) fn resolver(
     Ok((b.build().map_err(|e| e.to_string())?, limit))
 }
 
+/// The addresses of name server `s`: "ip", "ip:port", "[ipv6]:port",
+/// "name" or "name:port", port 53 by default.
+async fn name_server(s: &str) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(a) = s.parse::<SocketAddr>() {
+        return Ok(vec![a]);
+    }
+    if let Ok(ip) = s.parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, 53)]);
+    }
+    let with_port = match s.rsplit_once(':') {
+        Some((_, p)) if p.parse::<u16>().is_ok() => s.to_owned(),
+        _ => format!("{s}:53"),
+    };
+    let found: Vec<_> = tokio::net::lookup_host(with_port.as_str())
+        .await
+        .map_err(|e| format!("resolver {s}: {e}"))?
+        .collect();
+    if found.is_empty() {
+        return Err(format!("resolver {s}: no addresses"));
+    }
+    Ok(found)
+}
+
 enum Lookup {
     Gone,
     Failed(String),
@@ -284,7 +303,7 @@ async fn lookup(
         .rsplit_once(':')
         .and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?)))
         .ok_or_else(|| fail("not host:port".into()))?;
-    let (resolver, limit) = resolver(r).map_err(fail)?;
+    let (resolver, limit) = resolver(r).await.map_err(fail)?;
     // An absolute name: no search domains.
     let fqdn = format!("{host}.");
     let found = match timeout(limit, resolver.lookup_ip(fqdn.as_str())).await {

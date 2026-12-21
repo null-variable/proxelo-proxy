@@ -195,6 +195,17 @@ impl Template {
     /// Parses a template that may also use the lookup variables `lookups`,
     /// by name, as `Part::Lookup` with the index into it.
     pub fn parse_in(s: &str, lookups: &[Box<str>]) -> Result<Self, String> {
+        Self::parse_with(s, lookups, &[])
+    }
+
+    /// [`Template::parse_in`] where `$name` may also be a named group of
+    /// the regex that sets the captures (nginx's named captures):
+    /// `groups[i]` names group `i`. Only groups 1-9 can be read, as `$1`..`$9`.
+    pub fn parse_with(
+        s: &str,
+        lookups: &[Box<str>],
+        groups: &[Option<String>],
+    ) -> Result<Self, String> {
         let b = s.as_bytes();
         let mut parts = Vec::new();
         let mut lit = Vec::new();
@@ -230,6 +241,13 @@ impl Template {
                     i += 1;
                 }
                 var(name)
+                    .or_else(|| {
+                        let i = groups
+                            .iter()
+                            .position(|g| g.as_deref() == Some(name))
+                            .filter(|&i| (1..=9).contains(&i))?;
+                        Some(Part::Var(Var::Capture(i as u8)))
+                    })
                     .or_else(|| {
                         let i = lookups.iter().position(|l| &**l == name)?;
                         Some(Part::Lookup(i as u32))

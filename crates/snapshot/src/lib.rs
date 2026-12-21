@@ -319,6 +319,28 @@ impl SiteCheck<'_> {
 }
 
 /// The return steps of rewrites, also inside ifs.
+/// Whether `s` names a name server: an IP address or a host name (nginx
+/// resolver), with an optional port.
+fn name_server(s: &str) -> bool {
+    if s.parse::<std::net::SocketAddr>().is_ok() || s.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let host = match s.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok_and(|p| p != 0) => h,
+        Some(_) => return false,
+        None => s,
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        })
+}
+
 fn check_rewrites(rs: &[proxelo_api::snapshot::v1::Rewrite], at: &str) -> Result<(), Invalid> {
     use proxelo_api::snapshot::v1::rewrite::Step;
     for (i, r) in rs.iter().enumerate() {
@@ -503,12 +525,10 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
                 return field(format!("upstreams[{i}].resolver.servers"), "required");
             }
             for (j, s) in r.servers.iter().enumerate() {
-                if s.parse::<std::net::SocketAddr>().is_err()
-                    && s.parse::<std::net::IpAddr>().is_err()
-                {
+                if !name_server(s) {
                     return field(
                         format!("upstreams[{i}].resolver.servers[{j}]"),
-                        "must be an ip or ip:port",
+                        "must be an address or host name, with an optional port",
                     );
                 }
             }
@@ -795,9 +815,21 @@ mod tests {
             validate(&s).map_err(|e| e.to_string())
         };
         assert_eq!(with(&["10.0.0.53", "[::1]:5353"], false), Ok(()));
+        // nginx takes name servers by name, as kube-dns.kube-system.svc.
         assert_eq!(
-            with(&["dns.local"], false),
-            Err("upstreams[1].resolver.servers[0]: must be an ip or ip:port".into())
+            with(
+                &["kube-dns.kube-system.svc.cluster.local", "dns:5353"],
+                false
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            with(&["dns..local"], false),
+            Err("upstreams[1].resolver.servers[0]: must be an address or host name, with an optional port".into())
+        );
+        assert_eq!(
+            with(&["dns:port"], false),
+            Err("upstreams[1].resolver.servers[0]: must be an address or host name, with an optional port".into())
         );
         assert_eq!(
             with(&[], false),

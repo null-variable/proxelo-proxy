@@ -305,7 +305,7 @@ pub(super) async fn client_host(m: &Mail, ip: IpAddr) -> Box<str> {
     let Some(r) = &m.resolver else {
         return UNAVAILABLE.into();
     };
-    let Ok((resolver, limit)) = crate::health::resolver(r) else {
+    let Ok((resolver, limit)) = crate::health::resolver(r).await else {
         return TEMPUNAVAIL.into();
     };
     let ip = ip.to_canonical();

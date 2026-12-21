@@ -2327,6 +2327,43 @@ fn rewrite_if_set_break_return() {
     let mut bad = snap.clone();
     bad.variables.clear();
     assert!(Runtime::build(&bad).is_err());
+
+    // set may overwrite a map variable, as nginx's named fallbacks do with
+    // map $host $upstream_host; before the set the map answers.
+    let mut r = route(
+        Prefix,
+        "/",
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: "$up".into(),
+        }),
+    );
+    r.rewrites = vec![cond(
+        Op::Unspecified,
+        "$arg_fallback",
+        "",
+        false,
+        vec![set("up", "fallback.example")],
+    )];
+    let mut snap = snapshot(vec![r], vec![]);
+    snap.lookups = vec![ir::Lookup {
+        name: "up".into(),
+        source: "$host".into(),
+        kind: Some(ir::lookup::Kind::Map(ir::LookupMap {
+            default: "$host".into(),
+            ..Default::default()
+        })),
+    }];
+    let (_, addr) = start(&snap);
+    assert_eq!(body_at(addr, "GET / HTTP/1.1"), b"example.com");
+    assert_eq!(
+        body_at(addr, "GET /?fallback=1 HTTP/1.1"),
+        b"fallback.example"
+    );
+}
+
+fn body_at(addr: SocketAddr, req: &str) -> Vec<u8> {
+    get(addr, &format!("{req}\r\nHost: example.com\r\n\r\n")).1
 }
 
 /// An upstream that reads one request head and body (by Content-Length or

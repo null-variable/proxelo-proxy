@@ -415,9 +415,9 @@ pub(crate) fn build(vars: &[String], list: &[ir::Lookup]) -> Result<Built, Inval
                 let mut regex = Vec::new();
                 for (e, entry) in m.entries.iter().enumerate() {
                     let f = format!("map.entries[{e}]");
-                    let value = tmpl(&entry.value, &format!("{f}.value"))?;
                     match entry.kind() {
                         lookup_map_entry::Kind::Exact | lookup_map_entry::Kind::Unspecified => {
+                            let value = tmpl(&entry.value, &format!("{f}.value"))?;
                             let key = entry.key.to_ascii_lowercase();
                             let put = |map: &mut Map<Template>, k: &str, v: Template| {
                                 // nginx keeps the first of duplicate keys.
@@ -440,6 +440,9 @@ pub(crate) fn build(vars: &[String], list: &[ir::Lookup]) -> Result<Built, Inval
                             let caseless = kind == lookup_map_entry::Kind::RegexCi;
                             let re = Pattern::new(&entry.key, caseless)
                                 .map_err(|e| (at(&format!("{f}.key")), e))?;
+                            // The value may use the entry's named captures.
+                            let value = Template::parse_with(&entry.value, &names, re.names())
+                                .map_err(|e| (at(&format!("{f}.value")), e))?;
                             regex.push((re, value));
                         }
                     }
@@ -674,6 +677,40 @@ mod tests {
         assert_eq!(find("/b/1"), "ci");
         assert_eq!(find(""), "none");
         assert_eq!(find("/c"), "none");
+    }
+
+    #[test]
+    fn map_named_captures() {
+        use lookup_map_entry::Kind::*;
+        // nginx: a regex entry's value may use the entry's named groups.
+        let (ls, _) = build(
+            &[],
+            &[map(
+                vec![entry(Regex, r"^(?<sub>.+)\.pmh\.so$", "$sub.pmh.codes")],
+                false,
+            )],
+        )
+        .unwrap();
+        let Table::Map(t) = &ls[0].table else {
+            panic!()
+        };
+        let v = t
+            .find(b"a.pmh.so", b"a.pmh.so", &mut Captures::default())
+            .unwrap();
+        assert_eq!(lit(v), "Var(Capture(1)).pmh.codes");
+        // Another entry's group name is unknown.
+        let err = build(
+            &[],
+            &[map(
+                vec![
+                    entry(Regex, "^(?<sub>a)$", "x"),
+                    entry(Regex, "^b$", "$sub"),
+                ],
+                false,
+            )],
+        )
+        .unwrap_err();
+        assert!(err.1.contains("unknown variable $sub"), "{err:?}");
     }
 
     #[test]

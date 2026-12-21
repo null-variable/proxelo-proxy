@@ -96,15 +96,17 @@ pub(crate) fn config(rt: &Arc<Runtime>, li: usize) -> Result<quinn::ServerConfig
 }
 
 /// The listener's key exchange groups (ssl_ecdh_curve, OpenSSL names,
-/// colon separated) as rustls groups, in order. Names OpenSSL takes that
-/// QUIC's provider lacks are an error, not silently dropped; without
-/// groups the provider's defaults apply, X25519MLKEM768 first.
+/// colon separated) as rustls groups, in order. The list also serves TCP,
+/// where OpenSSL has groups QUIC's provider lacks (secp521r1,
+/// SecP384r1MLKEM1024, ffdhe*); HTTP/3 leaves those out, and only a list
+/// with none it has is an error. Without groups the provider's defaults
+/// apply, X25519MLKEM768 first.
 fn kx_groups(list: &str) -> Result<Vec<&'static dyn rustls::crypto::SupportedKxGroup>, String> {
     use rustls::crypto::aws_lc_rs::kx_group;
-    list.split(':')
-        .filter(|n| !n.is_empty())
-        .map(|n| {
-            Ok(match n.to_ascii_lowercase().as_str() {
+    let groups: Vec<_> = list
+        .split(':')
+        .filter_map(|n| {
+            Some(match n.to_ascii_lowercase().as_str() {
                 "x25519mlkem768" => kx_group::X25519MLKEM768,
                 "secp256r1mlkem768" => kx_group::SECP256R1MLKEM768,
                 "mlkem768" => kx_group::MLKEM768,
@@ -112,14 +114,16 @@ fn kx_groups(list: &str) -> Result<Vec<&'static dyn rustls::crypto::SupportedKxG
                 "x25519" => kx_group::X25519,
                 "prime256v1" | "secp256r1" | "p-256" => kx_group::SECP256R1,
                 "secp384r1" | "p-384" => kx_group::SECP384R1,
-                _ => {
-                    return Err(format!(
-                        "key exchange group {n:?} is not available for HTTP/3"
-                    ));
-                }
+                _ => return None,
             })
         })
-        .collect()
+        .collect();
+    if groups.is_empty() && list.split(':').any(|n| !n.is_empty()) {
+        return Err(format!(
+            "none of the key exchange groups {list:?} is available for HTTP/3"
+        ));
+    }
+    Ok(groups)
 }
 
 /// The key address validation tokens (Retry and NEW_TOKEN) are sealed
@@ -670,9 +674,14 @@ mod kx_tests {
     }
 
     #[test]
-    fn unknown_groups_are_errors() {
-        let e = names("X25519:ffdhe2048").unwrap_err();
+    fn groups_quic_lacks_are_left_out() {
+        assert_eq!(
+            names("X25519MLKEM768:SecP384r1MLKEM1024:secp521r1:prime256v1").unwrap(),
+            [NamedGroup::X25519MLKEM768, NamedGroup::secp256r1]
+        );
+        let e = names("secp521r1:ffdhe2048").unwrap_err();
         assert!(e.contains("ffdhe2048"), "{e}");
+        assert!(names("").unwrap().is_empty());
     }
 
     #[test]
