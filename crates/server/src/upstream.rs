@@ -1806,6 +1806,7 @@ mod tests {
                         slow_start: Duration::ZERO,
                         route: "".into(),
                         zone: "".into(),
+                        service: "".into(),
                     }
                 })
                 .collect(),

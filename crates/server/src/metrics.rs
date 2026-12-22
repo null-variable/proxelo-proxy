@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use proxelo_snapshot::Runtime;
+use proxelo_snapshot::{Runtime, Target};
 
 use crate::Server;
 
@@ -469,6 +469,19 @@ fn label(v: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// The labels of an upstream's target.
+fn target_labels(upstream: &str, target: &Target) -> String {
+    let mut l = format!(
+        "upstream=\"{}\",target=\"{}\"",
+        label(upstream),
+        target.addr
+    );
+    if !target.service.is_empty() {
+        let _ = write!(l, ",service=\"{}\"", label(&target.service));
+    }
+    l
+}
+
 /// The metrics of `server` in Prometheus text format.
 pub fn render(server: &Server) -> String {
     let active = server.active();
@@ -564,7 +577,7 @@ pub fn render(server: &Server) -> String {
     let _ = writeln!(out, "# TYPE proxelo_upstream_response_seconds histogram");
     for (u, up) in rt.upstreams.iter().enumerate() {
         for (i, target) in up.targets.iter().enumerate() {
-            let labels = format!("upstream=\"{}\",target=\"{}\"", label(&up.id), target.addr);
+            let labels = target_labels(&up.id, target);
             let st = &t.targets[u][i];
             for (c, class) in classes.iter().enumerate() {
                 let n = st.responses[c].load(Ordering::Relaxed);
@@ -622,8 +635,8 @@ pub fn render(server: &Server) -> String {
             for (i, target) in up.targets.iter().enumerate() {
                 let _ = writeln!(
                     out,
-                    "proxelo_upstream_ejections_total{{upstream=\"{id}\",target=\"{}\"}} {}",
-                    target.addr,
+                    "proxelo_upstream_ejections_total{{{}}} {}",
+                    target_labels(&up.id, target),
                     state.ejections(i)
                 );
             }

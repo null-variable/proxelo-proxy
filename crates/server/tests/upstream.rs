@@ -782,3 +782,41 @@ fn hedging_sends_a_slow_request_to_another_target() {
     bodies.sort();
     assert_eq!(bodies, ["fast", "slow"]);
 }
+
+/// Targets of a Kubernetes Service, configured or discovered, carry it as a
+/// label of their metrics; others have no such label.
+#[test]
+fn service_label() {
+    let [a, b, c] = [
+        common::free_addr(),
+        common::free_addr(),
+        common::free_addr(),
+    ];
+    let mut up = upstream(&[a, b]);
+    up.id = "up_a".into();
+    up.targets[0].service = "shop/web-canary".into();
+    up.discovered = true;
+    up.discovered_service = "shop/web".into();
+    let snap = snapshot(up);
+    proxelo_snapshot::validate(&snap).unwrap();
+    let resolved = [(proxelo_snapshot::discovered_key("up_a"), [c].into())]
+        .into_iter()
+        .collect();
+    let rt = Runtime::build_with(&snap, &resolved).unwrap();
+    let server = Server::new(Runtime::empty(), 1);
+    let workers = tokio::runtime::Runtime::new().unwrap();
+    let mut listeners = Listeners::new(vec![workers.handle().clone()], false);
+    server.set_background(listeners.background());
+    listeners.apply(&server, rt).unwrap();
+    let text = proxelo_server::metrics::render(&server);
+    for (addr, service) in [
+        (a, ",service=\"shop/web-canary\""),
+        (b, ""),
+        (c, ",service=\"shop/web\""),
+    ] {
+        let line = format!(
+            "proxelo_upstream_failures_total{{upstream=\"up_a\",target=\"{addr}\"{service}}} 0\n"
+        );
+        assert!(text.contains(&line), "{line}{text}");
+    }
+}

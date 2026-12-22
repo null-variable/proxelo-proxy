@@ -1351,6 +1351,8 @@ pub struct Target {
     pub route: Box<str>,
     /// Zone of the target; empty: unknown.
     pub zone: Box<str>,
+    /// Kubernetes Service, as namespace/name; empty: none.
+    pub service: Box<str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2179,6 +2181,7 @@ impl Runtime {
                     slow_start: Duration::from_millis(target.slow_start_ms.into()),
                     route: target.route.as_str().into(),
                     zone: target.zone.as_str().into(),
+                    service: target.service.as_str().into(),
                 };
                 if let Some(path) = TargetAddr::unix(&target.address) {
                     targets.push(peer(TargetAddr::Unix(std::path::Path::new(path).into())));
@@ -2219,6 +2222,7 @@ impl Runtime {
                     slow_start: Duration::ZERO,
                     route: "".into(),
                     zone: "".into(),
+                    service: up.discovered_service.as_str().into(),
                 }));
             }
             let at = format!("upstreams[{u}]");
@@ -3732,6 +3736,7 @@ mod tests {
                 slow_start: Duration::ZERO,
                 route: "".into(),
                 zone: "".into(),
+                service: "".into(),
             }]
         );
         assert_eq!(rt.upstreams[0].keepalive_idle, 4);
