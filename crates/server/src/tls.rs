@@ -432,6 +432,30 @@ pub(crate) fn build_streams(rt: &Runtime) -> Result<Box<[Option<SslContext>]>, S
         .collect()
 }
 
+/// The TLS contexts of the routes of each stream that terminate TLS.
+pub(crate) type RouteTls = Box<[Box<[Option<SslContext>]>]>;
+
+pub(crate) fn build_stream_routes(rt: &Runtime) -> Result<RouteTls, String> {
+    let build = |i: usize, r: usize, t: &proxelo_snapshot::ListenerTls| {
+        let cert = t.default_certificate.map(|c| &rt.certificates[c as usize]);
+        let mut b =
+            context(t, false, cert).map_err(|e| format!("streams[{i}].routes[{r}].tls: {e}"))?;
+        // ALPN is not answered, as for a stream without a list of its own.
+        b.set_alpn_select_callback(|_, _| Err(AlpnError::NOACK));
+        Ok(b.build())
+    };
+    rt.streams
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let routes = s.routes.iter().enumerate();
+            routes
+                .map(|(r, route)| route.tls.as_ref().map(|t| build(i, r, t)).transpose())
+                .collect()
+        })
+        .collect()
+}
+
 /// The TLS contexts of mail servers, for `ssl` listeners and STARTTLS.
 pub(crate) fn build_mails(rt: &Runtime) -> Result<Box<[Option<SslContext>]>, String> {
     rt.mails

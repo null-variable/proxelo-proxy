@@ -576,6 +576,21 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
             {
                 return field(format!("{at}.routes[{r}].server_names"), "unspecified kind");
             }
+            if let Some(t) = &route.tls {
+                let at = format!("{at}.routes[{r}].tls");
+                if !st.ssl_preread {
+                    return field(at, "needs ssl_preread");
+                }
+                if let Err((f, e)) = check_tls(t) {
+                    return field(format!("{at}.{f}"), e);
+                }
+                if t.early_data {
+                    return field(format!("{at}.early_data"), "is only for HTTP listeners");
+                }
+                if t.default_certificate.is_none_or(|c| c as usize >= certs) {
+                    return field(format!("{at}.default_certificate"), "no such certificate");
+                }
+            }
         }
         if st
             .conn_limits

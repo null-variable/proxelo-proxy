@@ -831,6 +831,111 @@ fn listener_passthrough() {
     assert!(e.contains("no such stream"), "{e}");
 }
 
+/// Routes of one ssl_preread stream: one terminates TLS and its upstream
+/// gets the decrypted bytes, the other's upstream does the handshake. Both
+/// also work behind a listener's passthrough.
+#[test]
+fn stream_route_terminates() {
+    let through = alpn_upstream();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut b = [0u8; 4];
+            if s.read_exact(&mut b).is_ok() {
+                let _ = s.write_all(&[b"got ", &b[..]].concat());
+            }
+        }
+    });
+    let addr = common::free_addr();
+    let shared = common::free_addr();
+    let to = |a: SocketAddr| Upstream {
+        targets: vec![Target {
+            address: a.to_string(),
+            weight: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let own = ListenerTls {
+        default_certificate: Some(0),
+        ..Default::default()
+    };
+    let stream = |address: String| ir::Stream {
+        address,
+        ssl_preread: true,
+        routes: vec![
+            ir::StreamRoute {
+                server_names: hosts(&["term.test"]),
+                upstream: 0,
+                tls: Some(own.clone()),
+                ..Default::default()
+            },
+            ir::StreamRoute {
+                server_names: hosts(&["pass.test"]),
+                upstream: 1,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let snap = ir::Snapshot {
+        revision: 1,
+        listeners: vec![Listener {
+            address: shared.to_string(),
+            tls: Some(own.clone()),
+            passthrough: Some(1),
+            ..Default::default()
+        }],
+        sites: vec![Site {
+            listeners: vec![0],
+            hostnames: hosts(&["example.com"]),
+            certificates: vec![0],
+            routes: vec![ret("site")],
+            ..Default::default()
+        }],
+        streams: vec![stream(addr.to_string()), stream(String::new())],
+        upstreams: vec![to(plain), to(through)],
+        certificates: vec![certificate()],
+        ..Default::default()
+    };
+    start(&snap);
+    for at in [addr, shared] {
+        let connect = |sni: &str| {
+            let mut c = connector();
+            c.set_alpn_protos(b"\x02p1").unwrap();
+            let tcp = TcpStream::connect(at).unwrap();
+            ssl_for(&c.build(), Some(sni)).connect(tcp)
+        };
+        let mut s = connect("term.test").unwrap();
+        assert_eq!(s.ssl().selected_alpn_protocol(), None);
+        s.write_all(b"ping").unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert_eq!(out, "got ping");
+        let mut out = String::new();
+        let _ = connect("pass.test").unwrap().read_to_string(&mut out);
+        assert_eq!(out, "TLSv1.3 p1");
+    }
+    let c = connector().build();
+    let got = get(shared, ssl_for(&c, Some("example.com")), "example.com").unwrap();
+    assert!(got.ends_with("site"), "{got}");
+
+    let bad = |f: &dyn Fn(&mut ir::Stream)| {
+        let mut bad = snap.clone();
+        f(&mut bad.streams[0]);
+        proxelo_snapshot::validate(&bad).unwrap_err().to_string()
+    };
+    let e = bad(&|s| s.ssl_preread = false);
+    assert!(
+        e.contains("streams[0].routes[0].tls: needs ssl_preread"),
+        "{e}"
+    );
+    let e = bad(&|s| s.routes[0].tls.as_mut().unwrap().default_certificate = None);
+    assert!(e.contains("routes[0].tls.default_certificate"), "{e}");
+}
+
 /// Stream proxy_ssl_alpn offers its list; proxy_ssl_conf_command applies
 /// after the other upstream TLS settings.
 #[test]

@@ -108,6 +108,7 @@ pub struct Active {
     tls: Box<[Option<tls::Acceptor>]>,
     /// TLS of streams that terminate it, indexed like `rt.streams`.
     stream_tls: Box<[Option<openssl::ssl::SslContext>]>,
+    stream_route_tls: tls::RouteTls,
     mail_tls: Box<[Option<openssl::ssl::SslContext>]>,
     metrics: metrics::Table,
     logs: log::Logs,
@@ -506,6 +507,7 @@ fn build(
     let caches = cache::zones(&rt, old.map(|o| (&*o.rt, &*o.caches)));
     let tls = tls::build(&rt)?;
     let stream_tls = tls::build_streams(&rt)?;
+    let stream_route_tls = tls::build_stream_routes(&rt)?;
     let mail_tls = tls::build_mails(&rt)?;
     let quic = rt
         .listeners
@@ -538,6 +540,7 @@ fn build(
         dynamic: dynamic::Cache::new(&rt, shards),
         tls,
         stream_tls,
+        stream_route_tls,
         mail_tls,
         quic,
         wasm,

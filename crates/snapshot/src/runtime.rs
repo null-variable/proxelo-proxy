@@ -1865,19 +1865,26 @@ pub struct StreamRoute {
     /// proxy_pass with variables: the expanded host:port; the upstream is
     /// dynamic.
     pub target: Option<Template>,
+    /// TLS terminates here for this route of an ssl_preread stream.
+    pub tls: Option<ListenerTls>,
 }
 
 impl Stream {
     /// The first route matching the lowercase SNI name.
     pub fn route(&self, name: Option<&[u8]>) -> Result<Option<&StreamRoute>, MatchError> {
-        for r in &self.routes {
+        Ok(self.route_index(name)?.map(|i| &self.routes[i]))
+    }
+
+    /// The index in `routes` of [`Self::route`].
+    pub fn route_index(&self, name: Option<&[u8]>) -> Result<Option<usize>, MatchError> {
+        for (i, r) in self.routes.iter().enumerate() {
             if r.any {
-                return Ok(Some(r));
+                return Ok(Some(i));
             }
             if let Some(n) = name
                 && r.names.find(n)?.is_some()
             {
-                return Ok(Some(r));
+                return Ok(Some(i));
             }
         }
         Ok(None)
@@ -1948,6 +1955,12 @@ fn stream(s: &ir::Stream, at: &str, names: &[Box<str>]) -> Result<Stream, BuildE
                 any: route.server_names.is_empty(),
                 upstream: route.upstream,
                 target: optional(&route.target, &format!("routes[{r}].target"))?,
+                tls: route
+                    .tls
+                    .as_ref()
+                    .map(listener_tls)
+                    .transpose()
+                    .map_err(|e| err(format!("{at}.routes[{r}].tls"), e))?,
             })
         })
         .collect::<Result<_, BuildError>>()?;

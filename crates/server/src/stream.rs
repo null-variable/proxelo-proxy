@@ -976,7 +976,17 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         return Ended::Status(status);
     }
     let mut early = Vec::new();
-    let client = if let Some(ctx) = &active.stream_tls[si] {
+    // A route of an ssl_preread stream may terminate TLS: its ClientHello is
+    // only peeked, for the handshake here to read.
+    let mut own = None;
+    if active.stream_route_tls[si].iter().any(Option::is_some) {
+        let name = peek_server_name(&stream, PREREAD_TIMEOUT).await;
+        if let Ok(Some(r)) = s.route_index(name.as_deref()) {
+            own = active.stream_route_tls[si][r].as_ref().map(|c| (c, r));
+        }
+    }
+    let terminate = own.map(|(c, _)| c).or(active.stream_tls[si].as_ref());
+    let client = if let Some(ctx) = terminate {
         let Ok(ssl) = openssl::ssl::Ssl::new(ctx) else {
             return Ended::Status(500);
         };
@@ -991,9 +1001,11 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
             metrics::tls_handshake_error();
             return Ended::Status(400);
         }
-        let mode = s
-            .tls
-            .as_ref()
+        let settings = match own {
+            Some((_, r)) => s.routes[r].tls.as_ref(),
+            None => s.tls.as_ref(),
+        };
+        let mode = settings
             .and_then(|t| t.client_auth.as_ref())
             .map(|c| c.mode);
         let mut info = tls::TlsInfo::of(tls.ssl(), mode);
