@@ -751,6 +751,7 @@ impl quinn::crypto::ServerConfig for SuiteConfig {
             suite: 0,
             group: 0,
             hello: None,
+            hello_part: Vec::new(),
         })
     }
 }
@@ -779,7 +780,12 @@ struct SuiteSession {
     group: u16,
     /// What the ClientHello offered, kept when a template reads it.
     hello: Option<Arc<Offered>>,
+    /// The ClientHello received so far, until it is whole.
+    hello_part: Vec<u8>,
 }
+
+/// The most of a ClientHello kept to read it; real ones take 2 KiB or so.
+const MAX_HELLO: usize = 16 << 10;
 
 /// The cipher suites and supported groups of a ClientHello at the start of
 /// `hs`: type 1, a 3-byte length, the legacy version, 32 bytes of random,
@@ -977,14 +983,17 @@ impl quinn::crypto::Session for SuiteSession {
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, quinn_proto::TransportError> {
-        // The ClientHello is the first handshake data; quinn hands it over
-        // whole.
-        if self.hello.is_none()
-            && self.suite == 0
-            && proxelo_snapshot::uses_tls_details()
-            && let Some(o) = client_hello_offers(buf)
-        {
-            self.hello = Some(Arc::new(o));
+        // The ClientHello is the first handshake data. With a post-quantum
+        // key share it spans several packets, and quinn hands over the part
+        // each one brings.
+        if self.hello.is_none() && self.suite == 0 && proxelo_snapshot::uses_tls_details() {
+            if self.hello_part.len() + buf.len() <= MAX_HELLO {
+                self.hello_part.extend_from_slice(buf);
+            }
+            if let Some(o) = client_hello_offers(&self.hello_part) {
+                self.hello = Some(Arc::new(o));
+                self.hello_part = Vec::new();
+            }
         }
         self.inner.read_handshake(buf)
     }

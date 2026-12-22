@@ -81,6 +81,18 @@ pub(crate) fn expand_into(x: &mut Exchange, t: &Template, out: &mut Vec<u8>, log
     }
 }
 
+/// The protocol of a request that reached the HTTP/1.1 code from an HTTP/2
+/// or HTTP/3 stream, as nginx names it.
+fn bridged_protocol(x: &Exchange) -> Option<&'static [u8]> {
+    if x.h2 {
+        Some(b"HTTP/2.0")
+    } else if x.h3 && !x.hq {
+        Some(b"HTTP/3.0")
+    } else {
+        None
+    }
+}
+
 /// Appends the value of `p` to `out`. `false` when the variable has no
 /// value in this request (nginx `not_found`): an absent header, cookie,
 /// argument, claim or capture.
@@ -92,7 +104,11 @@ pub(crate) fn part(x: &mut Exchange, p: &Part, out: &mut Vec<u8>) -> bool {
             var(x, *v, out);
             return true;
         }
-        Part::Header(name) => x.request_header(name),
+        // The bridge to HTTP/1.1 adds "Connection: close"; HTTP/2 and HTTP/3
+        // clients send no such header.
+        Part::Header(name) => x.request_header(name).filter(|v| {
+            bridged_protocol(x).is_none() || &name[..] != b"connection" || *v != b"close"
+        }),
         Part::Cookie(name) => x.cookie(name),
         Part::AuthResp(name) => x.auth_resp(name),
         Part::UpstreamHeader(name) => return x.upstream_header(name, out),
@@ -303,15 +319,13 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         Var::ServerAddr => push_ip(out, x.local.ip()),
         // nginx: the site's first server_name, whatever the request asked.
         Var::ServerName => out.extend_from_slice(&x.server_name),
-        Var::ServerProtocol => out.extend_from_slice(if x.h2 {
-            b"HTTP/2.0"
-        } else {
-            match x.req.version {
+        Var::ServerProtocol => {
+            out.extend_from_slice(bridged_protocol(x).unwrap_or(match x.req.version {
                 Version::Http09 => b"",
                 Version::Http10 => b"HTTP/1.0",
                 Version::Http11 => b"HTTP/1.1",
-            }
-        }),
+            }));
+        }
         Var::Https => {
             if x.https() {
                 out.extend_from_slice(b"on");
@@ -338,7 +352,14 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         Var::Request => {
             // The request line as received, without the line ending.
             let line = x.head.split(|&c| c == b'\n').next().unwrap_or_default();
-            out.extend_from_slice(line.strip_suffix(b"\r").unwrap_or(line));
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            match (bridged_protocol(x), line.strip_suffix(b"HTTP/1.1")) {
+                (Some(p), Some(start)) => {
+                    out.extend_from_slice(start);
+                    out.extend_from_slice(p);
+                }
+                _ => out.extend_from_slice(line),
+            }
         }
         Var::RequestLength => push_u64(out, x.req.head_len as u64),
         // nginx has it only while the body is in memory.

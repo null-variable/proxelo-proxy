@@ -86,8 +86,16 @@ pub(crate) fn response(x: &mut Exchange, ops: &HeaderOps, status: u16, modified:
     }
     let mut out = std::mem::take(&mut x.resp_extra);
     out.clear();
-    out.extend_from_slice(&x.alt_svc);
     let any = add_header_status(status);
+    // A configured Alt-Svc replaces the one an HTTP/3 listener advertises.
+    let configured = ops
+        .set
+        .iter()
+        .chain(ops.add.iter())
+        .any(|h| (any || h.always) && h.name.eq_ignore_ascii_case(b"alt-svc"));
+    if !configured {
+        out.extend_from_slice(&x.alt_svc);
+    }
     // nginx's headers filter: expires first, main requests only.
     x.expires_sent = any && !x.is_sub() && expires(x, modified, &mut out);
     for h in ops.set.iter().chain(ops.add.iter()) {

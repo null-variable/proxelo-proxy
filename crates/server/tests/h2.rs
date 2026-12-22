@@ -329,6 +329,32 @@ async fn response_trailers() {
     assert_eq!(t.get("x-t").unwrap(), "/");
 }
 
+/// The variables of a request name its own protocol, not that of the
+/// HTTP/1.1 bridge its stream is served through.
+#[tokio::test]
+async fn variables_name_http2() {
+    let (up, _) = slow_upstream(Duration::ZERO);
+    let trailer = ir::HeaderValue {
+        name: "X-T".into(),
+        value: "$request|$server_protocol|$http2|$http_connection|".into(),
+        always: false,
+    };
+    let (mut send, _conn) = connect(start_with(up, 0, vec![trailer], None)).await;
+    send = send.ready().await.unwrap();
+    let (resp, _) = send.send_request(get(), true).unwrap();
+    let resp = resp.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("content-length").is_none());
+    let mut body = resp.into_body();
+    let mut data = Vec::new();
+    while let Some(d) = body.data().await {
+        data.extend_from_slice(&d.unwrap());
+    }
+    assert_eq!(data, b"ok");
+    let t = body.trailers().await.unwrap().unwrap();
+    assert_eq!(t.get("x-t").unwrap(), "GET / HTTP/2.0|HTTP/2.0|h2||");
+}
+
 /// early_hints: an upstream 103 arrives as an HTTP/2 informational
 /// response before the final one.
 #[tokio::test]

@@ -105,7 +105,7 @@ fn start_quic(upstream: SocketAddr, quic: Option<ir::Quic>) -> SocketAddr {
 
 /// `start_quic`, answering every request with `text` when it is set.
 fn start_with(upstream: SocketAddr, quic: Option<ir::Quic>, text: Option<&str>) -> SocketAddr {
-    start_groups(upstream, quic, text, "")
+    start_groups(upstream, quic, text, "", None)
 }
 
 /// `start_with` with the listener's key exchange groups (ssl_ecdh_curve).
@@ -114,6 +114,7 @@ fn start_groups(
     quic: Option<ir::Quic>,
     text: Option<&str>,
     groups: &str,
+    response_headers: Option<ir::HeaderOps>,
 ) -> SocketAddr {
     let addr = common::free_addr();
     let snap = ir::Snapshot {
@@ -160,6 +161,7 @@ fn start_groups(
                         }),
                     }),
                 }),
+                response_headers,
                 ..Default::default()
             }],
             ..Default::default()
@@ -325,10 +327,60 @@ async fn requests_over_http3() {
     );
 }
 
+/// The variables of a request name its own protocol, not that of the
+/// HTTP/1.1 bridge its stream is served through.
+#[tokio::test]
+async fn variables_name_http3() {
+    let text = "$request|$server_protocol|$http3|$http_connection|\
+                $ssl_curve|$ssl_alpn_protocol|$tcpinfo_rtt|$ssl_curves|$ssl_ciphers";
+    let addr = start_with(echo(), None, Some(text));
+    let (status, body, _) = get(addr, "GET", b"").await;
+    assert_eq!(status, 200);
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let f: Vec<&str> = body.split('|').collect();
+    assert_eq!(
+        f[..7],
+        [
+            "GET /x?y=1 HTTP/3.0",
+            "HTTP/3.0",
+            "h3",
+            "",
+            "X25519MLKEM768",
+            "h3",
+            ""
+        ],
+        "{body}"
+    );
+    assert!(f[7].contains("X25519"), "{body}");
+    assert!(f[8].contains("TLS_AES_128_GCM_SHA256"), "{body}");
+}
+
 #[tokio::test]
 async fn tls_responses_advertise_h3() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let addr = start(echo());
+    let out = over_tls(addr).await;
+    let want = format!("Alt-Svc: h3=\":{}\"; ma=86400", addr.port());
+    assert!(out.contains(&want), "{out}");
+    // A configured Alt-Svc replaces it.
+    let own = ir::HeaderOps {
+        add: vec![ir::HeaderValue {
+            name: "alt-svc".into(),
+            value: "h3=\":443\"; ma=60".into(),
+            always: true,
+        }],
+        ..Default::default()
+    };
+    let out = over_tls(start_groups(echo(), None, None, "", Some(own))).await;
+    let got: Vec<&str> = out
+        .lines()
+        .filter(|l| l.to_ascii_lowercase().starts_with("alt-svc:"))
+        .collect();
+    assert_eq!(got, ["alt-svc: h3=\":443\"; ma=60"], "{out}");
+}
+
+/// GET / over TLS on TCP: the whole response.
+async fn over_tls(addr: SocketAddr) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut c = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls_client()).unwrap();
     c.set_verify(openssl::ssl::SslVerifyMode::NONE);
     let ssl = c
@@ -346,9 +398,7 @@ async fn tls_responses_advertise_h3() {
     let mut raw = Vec::new();
     // The server closes without close_notify after Connection: close.
     let _ = tls.read_to_end(&mut raw).await;
-    let out = String::from_utf8_lossy(&raw);
-    let want = format!("Alt-Svc: h3=\":{}\"; ma=86400", addr.port());
-    assert!(out.contains(&want), "{out}");
+    String::from_utf8_lossy(&raw).into_owned()
 }
 
 #[tokio::test]
@@ -526,7 +576,7 @@ async fn http3_key_exchange_is_post_quantum_by_default() {
     let (status, body, _) = get_with(addr, "GET", b"", pq_only()).await;
     assert_eq!((status, &body[..]), (200, &b"ok"[..]));
 
-    let classic = start_groups(echo(), None, Some("ok"), "X25519:prime256v1");
+    let classic = start_groups(echo(), None, Some("ok"), "X25519:prime256v1", None);
     assert!(!handshake(classic, pq_only()).await);
     let (status, _, _) = get(classic, "GET", b"").await;
     assert_eq!(status, 200);
