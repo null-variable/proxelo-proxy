@@ -439,6 +439,12 @@ fn check_tls(
         }
     }
     if let Some(c) = &t.client_auth
+        && c.reject
+        && c.mode() == Mode::OptionalNoCa
+    {
+        return Err(("client_auth.reject", "conflicts with optional_no_ca"));
+    }
+    if let Some(c) = &t.client_auth
         && let Some(o) = &c.ocsp
     {
         if c.mode() == Mode::OptionalNoCa {

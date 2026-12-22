@@ -292,6 +292,62 @@ fn client_certificate_revoked_by_crl() {
     assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
 }
 
+/// With `reject` the handshake fails; nothing is answered.
+#[test]
+fn client_certificate_rejected_in_the_handshake() {
+    let listener = |mode: client_auth::Mode| {
+        tls_listener(
+            ListenerTls {
+                default_certificate: Some(0),
+                client_auth: Some(ClientAuth {
+                    mode: mode as i32,
+                    ca: CLIENT_CA.into(),
+                    depth: 2,
+                    crl: CLIENT_CRL.into(),
+                    reject: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            vec![],
+        )
+    };
+    // TLS 1.3 clients finish before the server has seen the certificate, so
+    // the failure may come from the first read.
+    let get = |addr: SocketAddr, name: Option<&str>| -> std::io::Result<String> {
+        let mut b = connector();
+        if let Some(name) = name {
+            let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+            b.set_certificate_file(format!("{dir}/client-{name}.crt"), SslFiletype::PEM)
+                .unwrap();
+            b.set_private_key_file(format!("{dir}/client-{name}.key"), SslFiletype::PEM)
+                .unwrap();
+        }
+        let tcp = TcpStream::connect(addr)?;
+        let mut s = ssl_for(&b.build(), Some("example.com"))
+            .connect(tcp)
+            .map_err(std::io::Error::other)?;
+        write!(
+            s,
+            "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut out = String::new();
+        s.read_to_string(&mut out)?;
+        Ok(out)
+    };
+    let require = listener(client_auth::Mode::Require);
+    assert!(
+        get(require, Some("good"))
+            .unwrap()
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(get(require, Some("bad")).is_err());
+    assert!(get(require, None).is_err());
+    let optional = listener(client_auth::Mode::Optional);
+    assert!(get(optional, Some("bad")).is_err());
+    assert!(get(optional, None).unwrap().starts_with("HTTP/1.1 200"));
+}
+
 #[test]
 fn bad_crl_fails_the_snapshot() {
     let snap = ir::Snapshot {

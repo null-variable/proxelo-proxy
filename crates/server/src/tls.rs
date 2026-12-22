@@ -215,9 +215,17 @@ fn settings(
         proxelo_ossl::set_ticket_keys(&mut b, &t.ticket_keys).map_err(|_| ErrorStack::get())?;
     }
     if let Some(ca) = &t.client_auth {
-        // The verdict is read after the handshake: a missing or bad
-        // certificate is answered with 400, as nginx does.
-        b.set_verify_callback(SslVerifyMode::PEER, |_, _| true);
+        if ca.reject {
+            let mut mode = SslVerifyMode::PEER;
+            if ca.mode == ClientAuthMode::Require {
+                mode |= SslVerifyMode::FAIL_IF_NO_PEER_CERT;
+            }
+            b.set_verify(mode);
+        } else {
+            // The verdict is read after the handshake: a missing or bad
+            // certificate is answered with 400, as nginx does.
+            b.set_verify_callback(SslVerifyMode::PEER, |_, _| true);
+        }
         b.set_verify_depth(ca.depth);
         if let Some(o) = &ca.ocsp {
             let check = crate::ocsp::ClientCheck::new(o, &ca.ca, &ca.trusted)?;

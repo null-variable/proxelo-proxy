@@ -333,6 +333,8 @@ pub struct ClientAuth {
     /// PEM CRLs; empty: none.
     pub crl: Box<str>,
     pub ocsp: Option<ClientOcsp>,
+    /// Fail the handshake instead of answering 400.
+    pub reject: bool,
 }
 
 /// proxy_ssl_* settings of an upstream.
@@ -1789,6 +1791,7 @@ pub(crate) fn listener_tls(t: &ir::ListenerTls) -> Result<ListenerTls, String> {
                     cache: o.cache.as_str().into(),
                     cache_size: o.cache_size,
                 }),
+                reject: c.reject,
             })
         }),
         default_certificate: t.default_certificate,
