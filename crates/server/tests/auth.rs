@@ -62,6 +62,10 @@ fn answer(text: &str, access: Access) -> Route {
 }
 
 fn start(route: Route) -> SocketAddr {
+    start_routes(vec![route])
+}
+
+fn start_routes(routes: Vec<Route>) -> SocketAddr {
     let addr = common::free_addr();
     let snap = ir::Snapshot {
         revision: 1,
@@ -75,7 +79,7 @@ fn start(route: Route) -> SocketAddr {
                 kind: host_match::Kind::Exact as i32,
                 value: "example.com".into(),
             }],
-            routes: vec![route],
+            routes,
             ..Default::default()
         }],
         ..Default::default()
@@ -287,4 +291,153 @@ fn oidc_policy() {
     assert!(head.starts_with("HTTP/1.1 302"), "{head}");
     assert!(header(&head, "location")[0].starts_with(&format!("{issuer}/logout?client_id=app")));
     assert!(header(&head, "set-cookie")[0].starts_with("proxelo_oidc=; "));
+}
+
+#[test]
+fn authorization_policy() {
+    let authorization = |deny: &str, allow: &str| ir::Authorization {
+        deny: vec![deny.into()],
+        allow: vec![allow.into()],
+    };
+    let access = Access {
+        jwt: Some(Jwt {
+            jwks: jwks().into(),
+            ..Default::default()
+        }),
+        authorizations: vec![
+            authorization(
+                r#"request.path.startsWith("/secret")"#,
+                r#""admin" in auth.claims.roles"#,
+            ),
+            authorization(r#"auth.claims.sub == "u3""#, "true"),
+        ],
+        ..Default::default()
+    };
+    let bearer = |claims: &str| format!("Authorization: Bearer {}\r\n", sign(claims));
+    let admin = bearer(r#"{"sub":"u1","roles":["admin"]}"#);
+    let cases = [
+        ("/", admin.clone(), "200"),
+        ("/secret/x", admin.clone(), "403"),
+        ("/%73ecret/x", admin.clone(), "403"),
+        ("/", bearer(r#"{"sub":"u2","roles":["dev"]}"#), "403"),
+        ("/", bearer(r#"{"sub":"u2"}"#), "403"),
+        // The second one denies, for its claim and for one it cannot read.
+        ("/", bearer(r#"{"sub":"u3","roles":["admin"]}"#), "403"),
+        ("/", bearer(r#"{"roles":["admin"]}"#), "403"),
+        ("/", String::new(), "401"),
+    ];
+    let addr = start(answer("ok", access.clone()));
+    for (path, headers, want) in &cases {
+        let (head, _) = get(addr, path, headers);
+        assert!(
+            head.starts_with(&format!("HTTP/1.1 {want}")),
+            "{path} {headers}: {head}"
+        );
+    }
+    // With satisfy any the address lets every client in, and the
+    // authorization still decides, without claims.
+    let addr = start(answer(
+        "ok",
+        Access {
+            satisfy_any: true,
+            rules: vec![ir::AccessRule {
+                allow: true,
+                cidr: "127.0.0.1".into(),
+            }],
+            ..access
+        },
+    ));
+    let (head, _) = get(addr, "/", &admin);
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+}
+
+#[test]
+fn authorization_by_basic_user() {
+    let addr = start(answer(
+        "ok",
+        Access {
+            basic_auth: Some(ir::BasicAuth {
+                realm: "r".into(),
+                users: ["alice", "bob"]
+                    .map(|name| ir::BasicUser {
+                        name: name.into(),
+                        hash: "{PLAIN}secret".into(),
+                    })
+                    .into(),
+            }),
+            authorizations: vec![ir::Authorization {
+                deny: vec![],
+                allow: vec![r#"auth.user == "alice""#.into()],
+            }],
+            ..Default::default()
+        },
+    ));
+    for (creds, want) in [
+        ("YWxpY2U6c2VjcmV0", "200"),
+        ("Ym9iOnNlY3JldA==", "403"),
+        ("YWxpY2U6d3Jvbmc=", "401"),
+    ] {
+        let (head, _) = get(addr, "/", &format!("Authorization: Basic {creds}\r\n"));
+        assert!(head.starts_with(&format!("HTTP/1.1 {want}")), "{head}");
+    }
+}
+
+/// Claims a route before an internal redirect verified do not count on a
+/// route that skips its own jwt check through satisfy any.
+#[test]
+fn authorization_after_a_redirect() {
+    let jwt = |issuer: &str| {
+        Some(Jwt {
+            jwks: jwks().into(),
+            issuer: issuer.into(),
+            ..Default::default()
+        })
+    };
+    let mut first = answer(
+        "",
+        Access {
+            jwt: jwt("one"),
+            ..Default::default()
+        },
+    );
+    first.action = Some(Action {
+        kind: Some(action::Kind::Return(ReturnAction {
+            status: 404,
+            text: String::new(),
+        })),
+    });
+    first.error_pages = vec![ir::ErrorPage {
+        codes: vec![404],
+        target: Some(ir::error_page::Target::Uri("/in/".into())),
+        status: Some(0),
+    }];
+    let inner = |allow: &str| {
+        let mut r = answer(
+            "inner",
+            Access {
+                jwt: jwt("two"),
+                satisfy_any: true,
+                rules: vec![ir::AccessRule {
+                    allow: true,
+                    cidr: "127.0.0.1".into(),
+                }],
+                authorizations: vec![ir::Authorization {
+                    deny: vec![],
+                    allow: vec![allow.into()],
+                }],
+                ..Default::default()
+            },
+        );
+        r.path.as_mut().unwrap().value = "/in/".into();
+        r
+    };
+    let token = format!(
+        "Authorization: Bearer {}\r\n",
+        sign(r#"{"iss":"one","sub":"admin"}"#)
+    );
+    for (allow, want) in [("true", true), (r#"auth.claims.sub == "admin""#, false)] {
+        let addr = start_routes(vec![first.clone(), inner(allow)]);
+        let (head, body) = get(addr, "/", &token);
+        assert_eq!(body == "inner", want, "{allow}: {head}");
+    }
 }

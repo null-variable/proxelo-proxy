@@ -176,6 +176,7 @@ pub struct Access {
     pub wasm: Box<[crate::wasm::WasmFilter]>,
     pub forward_auth: Option<ForwardAuth>,
     pub global_rate_limit: Option<GlobalRateLimit>,
+    pub authorizations: Box<[crate::cond::Authorization]>,
     /// nginx satisfy any: one allowing check is enough.
     pub satisfy_any: bool,
     /// nginx auth_delay before a 401.
@@ -212,6 +213,7 @@ impl Access {
             && self.wasm.is_empty()
             && self.forward_auth.is_none()
             && self.global_rate_limit.is_none()
+            && self.authorizations.is_empty()
             && self.limit_except.is_none()
     }
 
@@ -455,6 +457,15 @@ pub(crate) fn access(
             .collect::<Result<_, _>>()?,
         forward_auth,
         global_rate_limit,
+        authorizations: a
+            .authorizations
+            .iter()
+            .enumerate()
+            .map(|(i, z)| {
+                crate::cond::Authorization::build(z)
+                    .map_err(|(f, e)| (format!("authorizations[{i}].{f}"), e))
+            })
+            .collect::<Result<_, _>>()?,
         satisfy_any: a.satisfy_any,
         auth_delay: Duration::from_millis(a.auth_delay_ms.into()),
         limit_except: match &a.limit_except {

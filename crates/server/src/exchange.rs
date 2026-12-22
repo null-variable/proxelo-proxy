@@ -115,6 +115,8 @@ pub(crate) struct Exchange {
     pub denied: bool,
     /// The token a jwt policy verified.
     pub jwt: Option<Box<crate::jwt::Verified>>,
+    /// The user whose password a basic auth policy verified.
+    pub auth_user: Vec<u8>,
     /// The signed in user of an oidc policy.
     pub oidc_sub: Vec<u8>,
     pub oidc_email: Vec<u8>,
@@ -360,6 +362,7 @@ impl Exchange {
             auth_out_names: Vec::new(),
             denied: false,
             jwt: None,
+            auth_user: Vec::new(),
             oidc_sub: Vec::new(),
             oidc_email: Vec::new(),
             bandwidth: None,
@@ -492,6 +495,7 @@ impl Exchange {
         self.auth_resp.clear();
         self.auth_names.clear();
         self.jwt = None;
+        self.auth_user.clear();
         self.oidc_sub.clear();
         self.oidc_email.clear();
         self.waf_rules.clear();

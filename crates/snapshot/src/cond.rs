@@ -80,6 +80,95 @@ impl Expr {
     }
 }
 
+/// Who the earlier access checks found the client to be: the `auth`
+/// variable, with the fields of proxelo.expr.v1.Auth.
+#[derive(Default)]
+pub struct Auth<'a> {
+    pub user: &'a [u8],
+    pub claims: Option<&'a serde_json::Value>,
+    pub cert_subject: &'a str,
+    pub cert_issuer: &'a str,
+    pub oidc_subject: &'a [u8],
+    pub oidc_email: &'a [u8],
+}
+
+/// Allow and deny expressions over `request` and `auth`.
+#[derive(Debug)]
+pub struct Authorization {
+    deny: Box<[Expr]>,
+    allow: Box<[Expr]>,
+}
+
+impl Authorization {
+    /// Errors name the field below the authorization.
+    pub(crate) fn build(a: &ir::Authorization) -> Result<Self, (String, String)> {
+        if a.deny.is_empty() && a.allow.is_empty() {
+            return Err(("allow".into(), "needs allow or deny".into()));
+        }
+        let list = |field: &str, exprs: &[String]| {
+            exprs
+                .iter()
+                .enumerate()
+                .map(|(i, e)| Expr::compile(e).map_err(|e| (format!("{field}[{i}]"), e)))
+                .collect::<Result<Box<[_]>, _>>()
+        };
+        Ok(Self {
+            deny: list("deny", &a.deny)?,
+            allow: list("allow", &a.allow)?,
+        })
+    }
+
+    /// Whether every one of `list` lets the request pass. A deny expression
+    /// denies unless it is false, so also when it cannot be evaluated.
+    pub fn pass(list: &[Self], f: &dyn Facts, auth: &Auth<'_>) -> bool {
+        if list.is_empty() {
+            return true;
+        }
+        let mut ctx = Context::with_env(Arc::clone(&ENV));
+        ctx.add_variable_from_value("request", request(f));
+        ctx.add_variable_from_value("auth", auth.value());
+        let is = |e: &Expr, want: bool| matches!(e.program.execute(&ctx), Ok(Value::Bool(b)) if b == want);
+        list.iter().all(|a| {
+            a.deny.iter().all(|e| is(e, false))
+                && (a.allow.is_empty() || a.allow.iter().any(|e| is(e, true)))
+        })
+    }
+}
+
+impl Auth<'_> {
+    fn value(&self) -> HashMap<String, Value> {
+        HashMap::from([
+            ("user".to_string(), text(self.user)),
+            (
+                "claims".to_string(),
+                self.claims
+                    .map_or_else(|| HashMap::<String, Value>::new().into(), json),
+            ),
+            ("cert_subject".to_string(), self.cert_subject.into()),
+            ("cert_issuer".to_string(), self.cert_issuer.into()),
+            ("oidc_subject".to_string(), text(self.oidc_subject)),
+            ("oidc_email".to_string(), text(self.oidc_email)),
+        ])
+    }
+}
+
+/// JSON as CEL sees a google.protobuf.Struct: every number is a double.
+fn json(v: &serde_json::Value) -> Value {
+    use serde_json::Value as J;
+    match v {
+        J::Null => Value::Null,
+        J::Bool(b) => Value::Bool(*b),
+        J::Number(n) => Value::Float(n.as_f64().unwrap_or(f64::NAN)),
+        J::String(s) => s.as_str().into(),
+        J::Array(a) => a.iter().map(json).collect::<Vec<_>>().into(),
+        J::Object(o) => o
+            .iter()
+            .map(|(k, v)| (k.clone(), json(v)))
+            .collect::<HashMap<_, _>>()
+            .into(),
+    }
+}
+
 impl std::fmt::Debug for Expr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Expr({:?})", self.source)
@@ -334,6 +423,69 @@ mod tests {
             op: op as i32,
             value: value.into(),
         }
+    }
+
+    #[test]
+    fn authorizations() {
+        let req = Req {
+            method: "GET",
+            args: "",
+            headers: vec![("X-Team", "a")],
+        };
+        let claims = serde_json::json!({
+            "roles": ["dev", "admin"], "level": 3, "org": {"id": "o1"}, "ok": true, "none": null
+        });
+        let auth = Auth {
+            user: b"alice",
+            claims: Some(&claims),
+            cert_subject: "CN=a",
+            ..Default::default()
+        };
+        let pass = |deny: &[&str], allow: &[&str]| {
+            let list = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect();
+            let a = Authorization::build(&ir::Authorization {
+                deny: list(deny),
+                allow: list(allow),
+            })
+            .unwrap();
+            Authorization::pass(&[a], &req, &auth)
+        };
+        for e in [
+            r#""admin" in auth.claims.roles"#,
+            "auth.claims.level >= 3",
+            "auth.claims.level == 3",
+            "auth.claims.level == 3.0",
+            r#"auth.claims.org.id == "o1" && auth.claims.ok"#,
+            "auth.claims.none == null",
+            r#"has(auth.claims.org) && !has(auth.claims.nope)"#,
+            r#"auth.user == "alice" && auth.cert_subject == "CN=a" && size(auth.oidc_email) == 0"#,
+            r#"auth.claims.roles.exists(r, r.startsWith("adm"))"#,
+            r#"request.method == "GET" && request.headers["x-team"] == "a""#,
+        ] {
+            assert!(pass(&[], &[e]), "{e}");
+            assert!(!pass(&[e], &[]), "deny {e}");
+            assert!(!pass(&[e], &["true"]), "deny wins over allow: {e}");
+        }
+        // Any allow expression is enough, and a deny that is false passes.
+        assert!(pass(&["false"], &["false", "true"]));
+        assert!(pass(&["false"], &[]));
+        assert!(!pass(&["false"], &["false"]));
+        // What cannot be evaluated, or is no bool, never lets a request in.
+        for e in [r#"auth.claims.nope == "x""#, "auth.claims.level"] {
+            assert!(!pass(&[], &[e]), "{e}");
+            assert!(!pass(&[e], &["true"]), "deny {e}");
+        }
+        assert!(Authorization::pass(&[], &req, &auth));
+        let err = |deny: &[&str]| {
+            Authorization::build(&ir::Authorization {
+                deny: deny.iter().map(|s| (*s).to_string()).collect(),
+                allow: vec![],
+            })
+            .unwrap_err()
+            .0
+        };
+        assert_eq!(err(&["true", "auth.("]), "deny[1]");
+        assert_eq!(err(&[]), "allow");
     }
 
     fn cond(r: ir::Route) -> Cond {

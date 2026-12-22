@@ -137,6 +137,9 @@ pub fn simulate(rt: &Runtime, r: &HttpRequest) -> SimResult {
                     if a.global_rate_limit.is_some() {
                         t.push("global rate limit not simulated".into());
                     }
+                    if !a.authorizations.is_empty() {
+                        t.push("authorization not simulated".into());
+                    }
                     if a.jwt.is_some() || a.oidc.is_some() {
                         t.push("jwt and oidc not simulated".into());
                     }

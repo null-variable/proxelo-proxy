@@ -4,7 +4,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use proxelo_snapshot::{Access, BasicAuth, RealIp};
+use proxelo_snapshot::{Access, Auth, Authorization, BasicAuth, RealIp};
 
 use crate::Active;
 use crate::conn::Conn;
@@ -152,16 +152,19 @@ pub(crate) fn basic_credentials(x: &Exchange, out: &mut Vec<u8>) -> Option<usize
 /// nginx auth_basic. `Err(401)` carries the challenge in `x.auth_header`.
 fn basic(x: &mut Exchange, b: &BasicAuth) -> Result<(), u16> {
     let mut creds = std::mem::take(&mut x.scratch);
-    let ok = basic_credentials(x, &mut creds).is_some_and(|colon| {
+    let found = basic_credentials(x, &mut creds).filter(|&colon| {
         let (user, pass) = (&creds[..colon], &creds[colon + 1..]);
         b.users
             .iter()
             .find(|u| *u.name == *user)
             .is_some_and(|u| crate::passwd::verify(pass, &u.hash))
     });
+    if let Some(colon) = found {
+        x.auth_user.extend_from_slice(&creds[..colon]);
+    }
     creds.clear();
     x.scratch = creds;
-    if ok {
+    if found.is_some() {
         return Ok(());
     }
     x.auth_header.clear();
@@ -182,6 +185,32 @@ pub(crate) fn check(x: &mut Exchange, a: &Access) -> Result<(), u16> {
     Ok(())
 }
 
+/// The CEL allow and deny expressions, over what the checks before found.
+fn authorize(x: &Exchange, a: &Access) -> Result<(), u16> {
+    let cert = x
+        .tls
+        .as_ref()
+        .filter(|t| matches!(t.verify, crate::tls::ClientVerify::Success));
+    let auth = Auth {
+        user: &x.auth_user,
+        // Without the policy here they are an earlier route's.
+        claims: x
+            .jwt
+            .as_ref()
+            .filter(|_| a.jwt.is_some())
+            .map(|v| &v.claims),
+        cert_subject: cert.map_or("", |t| &t.client_subject),
+        cert_issuer: cert.map_or("", |t| &t.client_issuer),
+        oidc_subject: if a.oidc.is_some() { &x.oidc_sub } else { b"" },
+        oidc_email: if a.oidc.is_some() { &x.oidc_email } else { b"" },
+    };
+    if Authorization::pass(&a.authorizations, x, &auth) {
+        Ok(())
+    } else {
+        Err(403)
+    }
+}
+
 impl Conn {
     /// Runs the access phase of `route` in `site`. `Err` is the status to
     /// answer through the error pages.
@@ -200,6 +229,7 @@ impl Conn {
         self.x.auth_out.clear();
         self.x.auth_out_names.clear();
         self.x.denied = false;
+        self.x.auth_user.clear();
         let inner = a.limit_except.as_ref().map(|l| &l.access);
         for f in [Some(a), inner].into_iter().flatten() {
             for n in f.forward_auth.iter().flat_map(|f| f.copy_headers.iter()) {
@@ -213,6 +243,16 @@ impl Conn {
             && l.applies(self.x.req.method_span.get(&self.x.head))
         {
             a = &l.access;
+        }
+        // What a route before an internal redirect found may come from an
+        // issuer this route does not trust, and satisfy any can skip the
+        // check that would replace it.
+        if a.jwt.is_some() {
+            self.x.jwt = None;
+        }
+        if a.oidc.is_some() {
+            self.x.oidc_sub.clear();
+            self.x.oidc_email.clear();
         }
         let r = self.checks(active, site, route, a).await;
         if r == Err(401) && !a.auth_delay.is_zero() {
@@ -258,6 +298,7 @@ impl Conn {
         if let Some(o) = &a.oidc {
             Box::pin(crate::oidc::check(&mut self.x, o)).await?;
         }
+        authorize(&self.x, a)?;
         if !a.wasm.is_empty() {
             let plugins = &active.wasm[site as usize][route as usize];
             self.wasm_request(plugins).await?;
@@ -328,6 +369,7 @@ impl Conn {
         } else if denied != 0 {
             return Err(denied);
         }
+        authorize(&self.x, a)?;
         if !a.wasm.is_empty() {
             let plugins = &active.wasm[site as usize][route as usize];
             self.wasm_request(plugins).await?;
