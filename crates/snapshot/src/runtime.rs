@@ -701,7 +701,8 @@ struct Level {
 #[derive(Debug)]
 pub struct Site {
     pub id: Box<str>,
-    top: Level,
+    /// The top-level routes, one level per tier, lowest tier first.
+    tiers: Box<[Level]>,
     /// Every route: the tree in pre-order, then the named routes. Route
     /// numbers index this.
     pub routes: Box<[Route]>,
@@ -2114,7 +2115,16 @@ impl Runtime {
                 compressions: &mut compressions,
                 default_http: &default_http,
             };
-            let top = b.level(&site.routes, "routes")?;
+            let mut numbers: Vec<u32> = site.routes.iter().map(|r| r.tier).collect();
+            numbers.sort_unstable();
+            numbers.dedup();
+            let tiers = numbers
+                .into_iter()
+                .map(|t| {
+                    let routes = site.routes.iter().enumerate();
+                    b.level(routes.filter(|(_, r)| r.tier == t), "routes")
+                })
+                .collect::<Result<_, _>>()?;
             for (n, route) in site.named_routes.iter().enumerate() {
                 let r = b.route(route, &format!("named_routes[{n}]"))?;
                 b.routes.push(r);
@@ -2128,7 +2138,7 @@ impl Runtime {
                 .collect::<Result<_, _>>()?;
             sites.push(Site {
                 id: site.id.as_str().into(),
-                top,
+                tiers,
                 rewrites: b.rewrites(&site.rewrites, "rewrites")?,
                 ret: match &site.r#return {
                     Some(r) => Some(b.ret(r, "return")?),
@@ -2574,11 +2584,15 @@ impl SiteBuilder<'_> {
             .map_err(|(field, e)| self.err(format!("{at}.{field}"), e))
     }
 
-    fn level(&mut self, routes: &[ir::Route], field: &str) -> Result<Level, BuildError> {
+    fn level<'r>(
+        &mut self,
+        routes: impl Iterator<Item = (usize, &'r ir::Route)>,
+        field: &str,
+    ) -> Result<Level, BuildError> {
         let mut exact: Map<Vec<u32>> = Map::default();
         let mut prefixes: Vec<(Prefix, Vec<u32>)> = Vec::new();
         let mut regex = Vec::new();
-        for (i, route) in routes.iter().enumerate() {
+        for (i, route) in routes {
             let at = format!("{field}[{i}]");
             let r = self.routes.len() as u32;
             let path = route.path.as_ref().expect("validated");
@@ -2608,7 +2622,8 @@ impl SiteBuilder<'_> {
             let built = self.route(route, &at)?;
             self.routes.push(built);
             if !route.children.is_empty() {
-                let children = self.level(&route.children, &format!("{at}.children"))?;
+                let children =
+                    self.level(route.children.iter().enumerate(), &format!("{at}.children"))?;
                 self.routes[r as usize].children = Some(children);
             }
         }
@@ -3271,11 +3286,16 @@ impl Site {
     ///
     /// Route conditions are checked once the path selected a route; a route
     /// whose conditions fail is skipped as if its path did not match.
+    ///
+    /// Each tier is searched this way on its own, and the first with a match
+    /// wins.
     pub fn route(&self, f: &dyn Facts, caps: &mut Captures) -> Result<Option<u32>, MatchError> {
-        Ok(match self.find(&self.top, f, caps)? {
-            Found::None => None,
-            Found::Prefix(r) | Found::Final(r) => Some(r),
-        })
+        for level in &self.tiers {
+            if let Found::Prefix(r) | Found::Final(r) = self.find(level, f, caps)? {
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
     }
 
     /// The first route of `group` whose conditions hold.
@@ -3702,6 +3722,33 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn tiers() {
+        let tier = |mut r: IrRoute, t| {
+            r.tier = t;
+            r
+        };
+        let snap = snapshot(
+            vec![site(
+                vec![0],
+                &[],
+                vec![
+                    tier(route(path_match::Kind::Exact, "/a/b", 0), 1),
+                    tier(route(path_match::Kind::Prefix, "/", 0), 1),
+                    tier(route(path_match::Kind::Prefix, "/a", 0), 0),
+                ],
+            )],
+            None,
+        );
+        let rt = Runtime::build(&snap).unwrap();
+        // Numbered tier by tier: /a, /a/b, /.
+        let find = |path: &'static str| rt.sites[0].route(&Path(path), &mut Captures::default());
+        // A lower tier's prefix beats a higher tier's exact path.
+        assert_eq!(find("/a/b"), Ok(Some(0)));
+        // Nothing in the lower tier matches: the next one is searched.
+        assert_eq!(find("/c"), Ok(Some(2)));
     }
 
     #[test]

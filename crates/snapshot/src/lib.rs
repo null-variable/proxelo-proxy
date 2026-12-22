@@ -277,6 +277,12 @@ impl SiteCheck<'_> {
             return Err((format!("{at}.tracer"), "no such tracer"));
         }
         if matched {
+            if let Some(i) = route.children.iter().position(|r| r.tier != 0) {
+                return Err((
+                    format!("{at}.children[{i}].tier"),
+                    "only a site's top-level routes have tiers",
+                ));
+            }
             self.routes(&route.children, &format!("{at}.children"), true)?;
         }
         Ok(())
