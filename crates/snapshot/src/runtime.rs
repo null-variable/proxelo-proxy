@@ -359,6 +359,10 @@ pub struct UpstreamTls {
     pub alpn: Box<[u8]>,
     /// Applied last, in order (proxy_ssl_conf_command).
     pub conf_commands: Box<[ConfCommand]>,
+    /// Subject alternative names of which the certificate must have one, in
+    /// place of `server_name`; both empty: `server_name` is checked.
+    pub verify_dns_names: Box<[Box<str>]>,
+    pub verify_uris: Box<[Box<str>]>,
 }
 
 fn tls_version(v: listener_tls::Version, default: u16) -> u16 {
@@ -390,6 +394,12 @@ fn upstream_tls(t: &ir::UpstreamTls, at: &str) -> Result<UpstreamTls, BuildError
     Ok(UpstreamTls {
         server_name: t.server_name.as_str().into(),
         sni: t.sni,
+        verify_dns_names: t
+            .verify_dns_names
+            .iter()
+            .map(|n| n.to_ascii_lowercase().into())
+            .collect(),
+        verify_uris: t.verify_uris.iter().map(|u| u.as_str().into()).collect(),
         verify: t.verify,
         ca: t.ca.as_str().into(),
         depth: t.depth.max(1),

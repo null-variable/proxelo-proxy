@@ -1665,3 +1665,124 @@ fn misdirected_requests() {
     let addr = tls_listener(names(&[]), other());
     assert_eq!(status(addr, Some("example.com"), "a.wild.org"), "200");
 }
+
+/// A self-signed certificate for the names `san` and its key.
+fn cert_with(san: &[(&str, &str)]) -> (X509, PKey<openssl::pkey::Private>) {
+    use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
+    let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
+    let key = PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap()).unwrap();
+    let mut name = openssl::x509::X509Name::builder().unwrap();
+    name.append_entry_by_text("CN", "backend").unwrap();
+    let name = name.build();
+    let mut b = X509::builder().unwrap();
+    b.set_version(2).unwrap();
+    let serial = openssl::bn::BigNum::from_u32(1).unwrap();
+    b.set_serial_number(&serial.to_asn1_integer().unwrap())
+        .unwrap();
+    b.set_subject_name(&name).unwrap();
+    b.set_issuer_name(&name).unwrap();
+    b.set_pubkey(&key).unwrap();
+    b.set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    b.set_not_after(&openssl::asn1::Asn1Time::days_from_now(2).unwrap())
+        .unwrap();
+    b.append_extension(BasicConstraints::new().ca().build().unwrap())
+        .unwrap();
+    let mut ext = SubjectAlternativeName::new();
+    for (kind, v) in san {
+        match *kind {
+            "dns" => ext.dns(v),
+            "uri" => ext.uri(v),
+            _ => unreachable!(),
+        };
+    }
+    let ext = ext.build(&b.x509v3_context(None, None)).unwrap();
+    b.append_extension(ext).unwrap();
+    b.sign(&key, openssl::hash::MessageDigest::sha256())
+        .unwrap();
+    (b.build(), key)
+}
+
+#[test]
+fn upstream_alt_names() {
+    let id = "spiffe://abc.example.com/test-identity";
+    let (cert, key) = cert_with(&[
+        ("dns", "abc.example.com"),
+        ("dns", "*.wild.example.com"),
+        ("uri", id),
+    ]);
+    let ca = String::from_utf8(cert.to_pem().unwrap()).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap();
+    let mut a = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+    a.set_certificate(&cert).unwrap();
+    a.set_private_key(&key).unwrap();
+    let a = a.build();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            if let Ok(mut s) = a.accept(s.unwrap()) {
+                let _ = write!(s, "hi");
+                let _ = s.shutdown();
+            }
+        }
+    });
+    let read = |name: &str, dns: &[&str], uris: &[&str]| {
+        stream_read(stream_to(
+            up,
+            UpstreamTls {
+                server_name: name.into(),
+                sni: true,
+                verify: true,
+                ca: ca.clone(),
+                verify_dns_names: dns.iter().map(|n| (*n).into()).collect(),
+                verify_uris: uris.iter().map(|n| (*n).into()).collect(),
+                ..Default::default()
+            },
+        ))
+    };
+    // Without a list the server name is what counts.
+    assert_eq!(read("abc.example.com", &[], &[]), "hi");
+    assert_eq!(read("def.example.com", &[], &[]), "");
+    // With one it is only SNI.
+    assert_eq!(read("def.example.com", &["abc.example.com"], &[]), "hi");
+    assert_eq!(read("abc.example.com", &["def.example.com"], &[]), "");
+    assert_eq!(read("def.example.com", &[], &[id]), "hi");
+    assert_eq!(
+        read("abc.example.com", &[], &["spiffe://abc.example.com"]),
+        ""
+    );
+    // One of them is enough.
+    assert_eq!(read("x.org", &["def.example.com"], &[id]), "hi");
+    // A certificate's wildcard stands for one label.
+    assert_eq!(read("x.org", &["a.wild.example.com"], &[]), "hi");
+    assert_eq!(read("x.org", &["a.b.wild.example.com"], &[]), "");
+    assert_eq!(read("x.org", &["wild.example.com"], &[]), "");
+
+    // The chain is still checked.
+    let untrusted = stream_to(
+        up,
+        UpstreamTls {
+            server_name: "abc.example.com".into(),
+            verify: true,
+            ca: CERT.into(),
+            verify_dns_names: vec!["abc.example.com".into()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(stream_read(untrusted), "");
+
+    let err = proxelo_snapshot::validate(&ir::Snapshot {
+        revision: 1,
+        upstreams: vec![Upstream {
+            tls: Some(UpstreamTls {
+                verify_uris: vec![id.into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("upstreams[0].tls.verify"), "{err}");
+}

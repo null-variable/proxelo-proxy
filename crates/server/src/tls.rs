@@ -669,6 +669,49 @@ pub(crate) type SessionSlot = Arc<std::sync::Mutex<Option<Box<[u8]>>>>;
 pub(crate) static SESSION_SLOT: LazyLock<openssl::ex_data::Index<openssl::ssl::Ssl, SessionSlot>> =
     LazyLock::new(|| openssl::ssl::Ssl::new_ex_index().expect("SSL ex_data index"));
 
+/// The subject alternative names an upstream's certificate must have one of.
+#[derive(Debug, Clone)]
+pub(crate) struct AltNames {
+    dns: Box<[Box<str>]>,
+    uris: Box<[Box<str>]>,
+}
+
+impl AltNames {
+    /// None: the certificate is checked for the server name instead.
+    pub fn of(t: &UpstreamTls) -> Option<Self> {
+        let any = !t.verify_dns_names.is_empty() || !t.verify_uris.is_empty();
+        (t.verify && any).then(|| Self {
+            dns: t.verify_dns_names.clone(),
+            uris: t.verify_uris.clone(),
+        })
+    }
+
+    pub fn hold(&self, ssl: &SslRef) -> bool {
+        let Some(names) = ssl.peer_certificate().and_then(|c| c.subject_alt_names()) else {
+            return false;
+        };
+        names.iter().any(|n| {
+            n.dnsname()
+                .is_some_and(|c| self.dns.iter().any(|w| dns_covers(c, w)))
+                || n.uri().is_some_and(|c| self.uris.iter().any(|w| **w == *c))
+        })
+    }
+}
+
+/// Whether a certificate's DNS name covers `want` (lowercase): the same name,
+/// or a wildcard standing for exactly its first label.
+fn dns_covers(cert: &str, want: &str) -> bool {
+    if cert.eq_ignore_ascii_case(want) {
+        return true;
+    }
+    match (cert.strip_prefix("*."), want.split_once('.')) {
+        (Some(c), Some((label, rest))) => {
+            !label.is_empty() && label != "*" && c.eq_ignore_ascii_case(rest)
+        }
+        _ => false,
+    }
+}
+
 /// The connector of an upstream with TLS: its settings, trust store and
 /// client certificate, then its OpenSSL configuration commands, applied
 /// last as nginx proxy_ssl_conf_command.

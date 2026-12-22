@@ -202,6 +202,8 @@ pub(crate) struct State {
     /// TLS to the targets: the connector, the name for SNI and verification,
     /// and whether SNI is sent.
     tls: Option<(openssl::ssl::SslConnector, Box<str>, bool)>,
+    /// The names its certificate is checked for in place of that one.
+    alt_names: Option<crate::tls::AltNames>,
     /// Each target's last TLS session, resumed by the next connection
     /// (proxy_ssl_session_reuse); empty when reuse is off. Sessions belong
     /// to this upstream's connector, so they go with the snapshot.
@@ -710,6 +712,7 @@ impl State {
             queued: AtomicU32::new(0),
             freed: Notify::new(),
             tls,
+            alt_names: up.tls.as_ref().and_then(crate::tls::AltNames::of),
         })
     }
 
@@ -1641,6 +1644,9 @@ impl State {
             };
             let mut cfg = connector.configure().map_err(|_| ConnectError::Failed)?;
             cfg.set_use_server_name_indication(*sni);
+            if self.alt_names.is_some() {
+                cfg.set_verify_hostname(false);
+            }
             let name = if name.is_empty() {
                 addr.ip().to_string()
             } else {
@@ -1668,6 +1674,9 @@ impl State {
                 .connect()
                 .await
                 .map_err(|_| ConnectError::Failed)?;
+            if self.alt_names.as_ref().is_some_and(|n| !n.hold(tls.ssl())) {
+                return Err(ConnectError::Failed);
+            }
             Ok(UpStream::Tls(Box::new(tls)))
         };
         match tokio::time::timeout(limit, run).await {

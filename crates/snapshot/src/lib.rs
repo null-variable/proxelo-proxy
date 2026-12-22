@@ -532,6 +532,14 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
                 "no such certificate",
             );
         }
+        if u.tls.as_ref().is_some_and(|t| {
+            !t.verify && !(t.verify_dns_names.is_empty() && t.verify_uris.is_empty())
+        }) {
+            return field(
+                format!("upstreams[{i}].tls.verify"),
+                "required with verify_dns_names and verify_uris",
+            );
+        }
         if let Some(r) = &u.resolver {
             if r.servers.is_empty() {
                 return field(format!("upstreams[{i}].resolver.servers"), "required");
