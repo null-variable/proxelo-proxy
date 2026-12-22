@@ -348,6 +348,54 @@ fn client_certificate_rejected_in_the_handshake() {
     assert!(get(optional, None).unwrap().starts_with("HTTP/1.1 200"));
 }
 
+/// optional_no_ca lets a certificate in that does not verify, but
+/// `$ssl_client_verify` says so: nothing may take it for a verified one.
+#[test]
+fn optional_no_ca_reports_the_verification() {
+    let answer = ret("$ssl_client_verify");
+    let verify = |ca: &str, cert: bool| {
+        let addr = tls_listener(
+            ListenerTls {
+                default_certificate: Some(0),
+                client_auth: Some(ClientAuth {
+                    mode: client_auth::Mode::OptionalNoCa as i32,
+                    ca: ca.into(),
+                    depth: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            vec![Site {
+                listeners: vec![0],
+                hostnames: hosts(&["verify.example.com"]),
+                certificates: vec![0],
+                routes: vec![answer.clone()],
+                ..Default::default()
+            }],
+        );
+        let mut b = connector();
+        if cert {
+            let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+            b.set_certificate_file(format!("{dir}/client-good.crt"), SslFiletype::PEM)
+                .unwrap();
+            b.set_private_key_file(format!("{dir}/client-good.key"), SslFiletype::PEM)
+                .unwrap();
+        }
+        let c = b.build();
+        get(
+            addr,
+            ssl_for(&c, Some("verify.example.com")),
+            "verify.example.com",
+        )
+        .unwrap()
+    };
+    assert_eq!(verify(CLIENT_CA, true), "SUCCESS");
+    assert_eq!(verify(CLIENT_CA, false), "NONE");
+    let other = include_str!("data/example.com.crt");
+    let failed = verify(other, true);
+    assert!(failed.starts_with("FAILED:"), "{failed}");
+}
+
 #[test]
 fn bad_crl_fails_the_snapshot() {
     let snap = ir::Snapshot {

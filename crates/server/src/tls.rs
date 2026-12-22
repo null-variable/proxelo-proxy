@@ -623,10 +623,10 @@ impl TlsInfo {
                 .and_then(|epoch| epoch.diff(c.not_after()).ok())
                 .map(|d| i64::from(d.days) * 86_400 + i64::from(d.secs));
             let r = ssl.verify_result();
-            info.verify = match client_auth {
-                Some(ClientAuthMode::OptionalNoCa) => ClientVerify::Success,
-                _ if r == X509VerifyResult::OK => ClientVerify::Success,
-                _ => ClientVerify::Failed(r.error_string()),
+            info.verify = if r == X509VerifyResult::OK {
+                ClientVerify::Success
+            } else {
+                ClientVerify::Failed(r.error_string())
             };
             info.client_subject = rfc2253(c.subject_name()).into();
             info.client_issuer = rfc2253(c.issuer_name()).into();
@@ -660,9 +660,11 @@ impl TlsInfo {
 
     /// nginx answers a request on a connection whose client certificate
     /// failed with 400 ("495"), and one without a required certificate
-    /// with 400 ("496").
+    /// with 400 ("496"). optional_no_ca lets both in; the verdict stays in
+    /// `verify` for whatever relies on the certificate.
     pub fn client_error(&self) -> Option<u16> {
         match (self.client_auth, self.verify) {
+            (Some(ClientAuthMode::OptionalNoCa), _) => None,
             (Some(_), ClientVerify::Failed(_)) => Some(495),
             (Some(ClientAuthMode::Require), ClientVerify::None) => Some(496),
             _ => None,
