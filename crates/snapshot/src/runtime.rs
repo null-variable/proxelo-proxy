@@ -878,6 +878,9 @@ pub struct Proxy {
     pub pass_trailers: bool,
     /// gRPC-Web requests are translated (grpc actions).
     pub grpc_web: bool,
+    /// HTTP requests with JSON are answered from gRPC methods (grpc
+    /// actions).
+    pub transcoder: Option<Arc<crate::Transcoder>>,
     /// proxy_pass with variables: the expanded host[:port][/uri]; the
     /// upstream is dynamic.
     pub target: Option<Arc<Template>>,
@@ -1661,6 +1664,7 @@ fn proxy(p: &ir::ProxyAction, target: Option<Arc<Template>>) -> Proxy {
         unbuffered: p.no_buffering,
         pass_trailers: p.pass_trailers,
         grpc_web: false,
+        transcoder: None,
         target,
     }
 }
@@ -2718,6 +2722,13 @@ impl SiteBuilder<'_> {
                 let p = g.proxy.as_ref().expect("validated");
                 Proxy {
                     grpc_web: g.web,
+                    transcoder: g
+                        .transcoder
+                        .as_ref()
+                        .map(|t| crate::Transcoder::build(&t.descriptors, &t.services))
+                        .transpose()
+                        .map_err(|e| self.err(format!("{at}.action.grpc.transcoder"), e))?
+                        .map(Arc::new),
                     ..proxy(
                         p,
                         self.target(&p.target, &format!("{at}.action.grpc.proxy.target"))?,

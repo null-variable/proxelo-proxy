@@ -129,6 +129,7 @@ fn start_with(
                             ..Default::default()
                         }),
                         web: true,
+                        transcoder: None,
                     })),
                 }),
                 ..Default::default()
@@ -375,6 +376,7 @@ fn start_access(rt: &tokio::runtime::Handle, ups: &[SocketAddr], access: ir::Acc
                     kind: Some(action::Kind::Grpc(GrpcAction {
                         proxy: Some(ProxyAction::default()),
                         web: false,
+                        transcoder: None,
                     })),
                 }),
                 access: Some(access),

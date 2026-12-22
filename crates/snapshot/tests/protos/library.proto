@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+package library.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
+
+enum Genre {
+  GENRE_UNSPECIFIED = 0;
+  GENRE_NOVEL = 1;
+}
+
+message Book {
+  string name = 1;
+  string page_title = 2;
+  int64 pages = 3;
+  Genre genre = 4;
+}
+
+message GetBookRequest {
+  string name = 1;
+}
+
+message ListBooksRequest {
+  message Filter {
+    Genre genre = 1;
+    bool in_print = 2;
+  }
+  string parent = 1;
+  int32 page_size = 2;
+  repeated string tags = 3;
+  Filter filter = 4;
+  google.protobuf.Timestamp since = 5;
+  google.protobuf.BoolValue loaned = 6;
+}
+
+message ListBooksResponse {
+  repeated Book books = 1;
+}
+
+message UpdateBookRequest {
+  Book book = 1;
+  bool create = 2;
+}
+
+service Library {
+  rpc GetBook(GetBookRequest) returns (Book) {
+    option (google.api.http) = {
+      get: "/v1/{name=shelves/*/books/*}"
+      additional_bindings { get: "/v1/files/{name=**}" }
+    };
+  }
+  rpc GetSpecial(GetBookRequest) returns (Book) {
+    option (google.api.http) = { get: "/v1/shelves/{name}/books/special" };
+  }
+  rpc ListBooks(ListBooksRequest) returns (ListBooksResponse) {
+    option (google.api.http) = {
+      get: "/v1/{parent=shelves/*}/books"
+      response_body: "books"
+    };
+  }
+  rpc UpdateBook(UpdateBookRequest) returns (Book) {
+    option (google.api.http) = {
+      patch: "/v1/{book.name=shelves/*/books/*}"
+      body: "book"
+    };
+  }
+  rpc Archive(Book) returns (Book) {
+    option (google.api.http) = {
+      post: "/v1/{name=shelves/*/books/*}:archive"
+      body: "*"
+    };
+  }
+  rpc Watch(GetBookRequest) returns (stream Book) {
+    option (google.api.http) = { get: "/v1/watch/{name}" };
+  }
+  rpc Hidden(GetBookRequest) returns (Book);
+}

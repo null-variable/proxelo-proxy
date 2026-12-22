@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 proxelo-api.workspace = true
 prost.workspace = true
+prost-reflect.workspace = true
 foldhash.workspace = true
 pcre2.workspace = true
 cel.workspace = true
@@ -19,6 +20,9 @@ serde_json.workspace = true
 maxminddb.workspace = true
 serde.workspace = true
 proxelo-sockopt.workspace = true
+
+[dev-dependencies]
+protox = "0.10.0"
 
 [lints]
 workspace = true

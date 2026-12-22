@@ -88,6 +88,11 @@ impl Web {
     }
 }
 
+/// Whether a Content-Type is gRPC's or gRPC-Web's.
+pub(crate) fn is_grpc(t: &[u8]) -> bool {
+    parse(t).is_some() || after(t.trim_ascii(), GRPC).is_some_and(ends)
+}
+
 /// The gRPC Content-Type of a gRPC-Web one.
 pub(crate) fn upstream_type(t: &[u8]) -> Vec<u8> {
     match parse(t) {

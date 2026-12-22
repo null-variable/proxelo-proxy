@@ -266,7 +266,10 @@ impl Client {
 
     async fn session<A: Apply>(&self, target: &mut A, log: &impl Fn(&str)) -> Result<(), Session> {
         let channel = self.channel().await.map_err(Session::before)?;
-        let mut client = DistributionServiceClient::new(channel);
+        // Snapshots with descriptor sets or many certificates pass tonic's
+        // default of 4 MiB.
+        let mut client =
+            DistributionServiceClient::new(channel).max_decoding_message_size(usize::MAX);
 
         let (tx, rx) = mpsc::channel(4);
         let hello = SyncRequest {

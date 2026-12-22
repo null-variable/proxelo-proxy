@@ -87,7 +87,7 @@ enum Rw {
     /// The Location is in `tmpl`.
     Redirect(u16),
     /// A return step answered.
-    Return(Step),
+    Return(Box<Step>),
 }
 
 /// A phase either ends the request or moves it on.
@@ -228,7 +228,7 @@ impl<'s> Phases<'s> {
             // `last` in a server block acts like `break`.
             Ok(Rw::Last | Rw::Break) => Err(Next::Find),
             Ok(Rw::Redirect(s)) => Ok(Outcome::Redirect(s)),
-            Ok(Rw::Return(step)) => step,
+            Ok(Rw::Return(step)) => *step,
             Err(MatchError) => Err(Next::Error(500)),
         }
     }
@@ -309,7 +309,7 @@ impl<'s> Phases<'s> {
                 Err(Next::Find)
             }
             Ok(Rw::Redirect(s)) => Ok(Outcome::Redirect(s)),
-            Ok(Rw::Return(step)) => step,
+            Ok(Rw::Return(step)) => *step,
             Ok(_) if route.access.is_empty() => Err(Next::Content(r)),
             Ok(_) => Ok(Outcome::Access(r)),
             Err(MatchError) => Err(Next::Error(500)),
@@ -591,7 +591,7 @@ impl<'s> Phases<'s> {
                 }
                 Rewrite::Set { var, value } => crate::vars::set_var(x, *var, value),
                 Rewrite::Break => return Ok(Rw::Break),
-                Rewrite::Return(r) => return Ok(Rw::Return(self.ret(x, r))),
+                Rewrite::Return(r) => return Ok(Rw::Return(Box::new(self.ret(x, r)))),
             }
         }
         Ok(Rw::Continue)

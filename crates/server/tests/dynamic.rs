@@ -344,6 +344,7 @@ fn targets_need_a_dynamic_upstream() {
         kind: Some(action::Kind::Grpc(ir::GrpcAction {
             proxy: Some(p),
             web: false,
+            transcoder: None,
         })),
     });
     assert!(err(&grpc).contains("is only for proxy actions"));

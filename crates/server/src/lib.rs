@@ -61,6 +61,7 @@ mod symlinks;
 mod tap;
 mod tls;
 mod trace;
+mod transcode;
 mod tunnel;
 mod upstream;
 mod vars;

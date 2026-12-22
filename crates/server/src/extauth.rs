@@ -368,7 +368,7 @@ fn query(args: &[u8], set: &[Pair], remove: &[String]) -> Vec<u8> {
     out
 }
 
-fn percent_decoded(s: &[u8]) -> Vec<u8> {
+pub(crate) fn percent_decoded(s: &[u8]) -> Vec<u8> {
     let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;

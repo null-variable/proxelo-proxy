@@ -5,7 +5,8 @@
 //! response streams back as an HTTP/1.1 chunked message whose trailer
 //! section carries the gRPC trailers, so the HTTP/2 front end can send them
 //! as trailers again. gRPC-Web requests are translated on the way
-//! ([`crate::grpcweb`]).
+//! ([`crate::grpcweb`]), and so are HTTP requests with JSON
+//! ([`crate::transcode`]).
 
 use std::io;
 use std::pin::Pin;
@@ -17,18 +18,19 @@ use h2::RecvStream;
 use h2::client::SendRequest;
 use http::{HeaderMap, HeaderName, HeaderValue, Request};
 use proxelo_http1::{HeaderKind, Method, parse_response, push_hex, push_u64};
-use proxelo_snapshot::{Proxy, Route, TimeMetric};
+use proxelo_snapshot::{Proxy, Route, TimeMetric, TranscodeRule};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::time::timeout;
 
 use crate::conn::{Conn, KeepAlive};
 use crate::grpcweb::Web;
+use crate::transcode::{self, Lines};
 use crate::upstream::{Choice, ConnectError, Pool, State};
 use crate::{Active, headers, reply};
 
 /// Frames an HTTP/2 response body as HTTP/1.1 chunked data, ending with
 /// the trailers.
-struct Chunked {
+struct Chunked<'a> {
     body: RecvStream,
     pending: Vec<u8>,
     at: usize,
@@ -36,6 +38,8 @@ struct Chunked {
     done: bool,
     /// The response is gRPC-Web: the trailers are a frame of the body.
     web: Option<Web>,
+    /// The response is a stream of JSON lines.
+    lines: Option<Lines<'a>>,
 }
 
 fn push_chunk(out: &mut Vec<u8>, data: &[u8]) {
@@ -43,6 +47,11 @@ fn push_chunk(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(data);
     out.extend_from_slice(b"\r\n");
+}
+
+/// The upstream's stream is not gRPC of the rule's message.
+fn bad() -> io::Error {
+    io::ErrorKind::InvalidData.into()
 }
 
 fn push_fields(out: &mut Vec<u8>, map: &HeaderMap) {
@@ -54,7 +63,7 @@ fn push_fields(out: &mut Vec<u8>, map: &HeaderMap) {
     }
 }
 
-impl AsyncRead for Chunked {
+impl AsyncRead for Chunked<'_> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -75,6 +84,15 @@ impl AsyncRead for Chunked {
             me.at = 0;
             if me.trailers {
                 let t = ready!(me.body.poll_trailers(cx)).map_err(io::Error::other)?;
+                if let Some(l) = &me.lines {
+                    let last = l.end(&t.unwrap_or_default()).map_err(|()| bad())?;
+                    if !last.is_empty() {
+                        push_chunk(&mut me.pending, &last);
+                    }
+                    me.pending.extend_from_slice(b"0\r\n\r\n");
+                    me.done = true;
+                    continue;
+                }
                 match (me.web, t) {
                     (Some(web), t) => {
                         let frame = Web::trailers(&t.unwrap_or_default());
@@ -95,7 +113,12 @@ impl AsyncRead for Chunked {
             match ready!(me.body.poll_data(cx)) {
                 Some(Ok(data)) => {
                     let _ = me.body.flow_control().release_capacity(data.len());
-                    if !data.is_empty() {
+                    if let Some(l) = &mut me.lines {
+                        let lines = l.push(&data).map_err(|()| bad())?;
+                        if !lines.is_empty() {
+                            push_chunk(&mut me.pending, &lines);
+                        }
+                    } else if !data.is_empty() {
                         match me.web {
                             Some(web) => push_chunk(&mut me.pending, &web.encode(&data)),
                             None => push_chunk(&mut me.pending, &data),
@@ -253,6 +276,19 @@ impl Conn {
         if web.is_some_and(|w| w.text_body) {
             self.gw_body = crate::grpcweb::decode(&self.gw_body).ok_or(400u16)?;
         }
+        let mut rule = None;
+        if let Some(t) = &p.transcoder
+            && !self
+                .x
+                .request_header(b"content-type")
+                .is_some_and(crate::grpcweb::is_grpc)
+        {
+            let method = self.x.req.method_span.get(&self.x.head);
+            let m = t.find(method, &self.x.path).ok_or(404u16)?;
+            let message = m.request(&self.x.args, &self.gw_body).ok_or(400u16)?;
+            self.gw_body = transcode::framed(&message).ok_or(413u16)?;
+            rule = Some(m.rule);
+        }
         // nginx grpc_pass passes the upstream's trailers (grpc-status).
         self.x.pass_trailers = true;
         let ups = &active.upstreams[p.upstream as usize];
@@ -310,7 +346,7 @@ impl Conn {
             };
             self.x.sent.upstream_connect = Some(started.elapsed().as_secs_f64());
             let req = self
-                .grpc_request(&ups.host, pool, route, web.is_some())
+                .grpc_request(&ups.host, pool, route, web.is_some(), rule)
                 .map_err(|()| 500u16)?;
             // The body was read in full, so the request can go again; once it
             // went out only when the method allows (grpc_next_upstream
@@ -361,7 +397,7 @@ impl Conn {
                 ups.succeeded(i);
                 picked.reached(TimeMetric::Header);
             }
-            let (parts, body) = resp.into_parts();
+            let (parts, mut body) = resp.into_parts();
             self.x.sent.upstream_status = st;
             self.x.sent.upstream_header = Some(started.elapsed().as_secs_f64());
             self.sticky_cookie(active, p.upstream, i);
@@ -371,15 +407,39 @@ impl Conn {
             // balancer's error page, goes on as it is.
             let ctype = parts.headers.get(http::header::CONTENT_TYPE);
             let web = web.and_then(|w| Some((w, w.content_type(ctype?.as_bytes())?)));
+            let rule =
+                rule.filter(|_| ctype.is_some_and(|t| crate::grpcweb::is_grpc(t.as_bytes())));
+            // A stream that failed at once has an HTTP status too.
+            let stream = rule.filter(|r| r.server_streaming && !end);
+            let mut json = None;
+            if let Some(r) = rule
+                && stream.is_none()
+            {
+                let read = transcode::unary(r, &parts.headers, &mut body, p.read_timeout);
+                match crate::upstream::until(deadline, read)
+                    .await
+                    .unwrap_or(Err(504))
+                {
+                    Ok(answer) => json = Some(answer),
+                    Err(e) => {
+                        active.metrics.upstream_failure(p.upstream, i);
+                        return Err(e);
+                    }
+                }
+            }
+            // The client's status; `st` stays the upstream's.
+            let answer = json.as_ref().map_or(st, |(s, _)| *s);
             let head = &mut self.gw_body;
             head.clear();
             head.extend_from_slice(b"HTTP/1.1 ");
-            push_u64(head, u64::from(st));
+            push_u64(head, u64::from(answer));
             head.extend_from_slice(b" ");
-            head.extend_from_slice(proxelo_http1::reason(st).as_bytes());
+            head.extend_from_slice(proxelo_http1::reason(answer).as_bytes());
             head.extend_from_slice(b"\r\n");
             for (name, value) in &parts.headers {
-                if name == http::header::CONTENT_LENGTH && !end {
+                if name == http::header::CONTENT_LENGTH && !end
+                    || rule.is_some() && transcode::drops_response(name)
+                {
                     continue;
                 }
                 let value = match &web {
@@ -391,7 +451,14 @@ impl Conn {
                 head.extend_from_slice(value);
                 head.extend_from_slice(b"\r\n");
             }
-            if end {
+            if rule.is_some() {
+                head.extend_from_slice(b"Content-Type: application/json\r\n");
+            }
+            if let Some((_, json)) = &json {
+                head.extend_from_slice(b"Content-Length: ");
+                push_u64(head, json.len() as u64);
+                head.extend_from_slice(b"\r\n\r\n");
+            } else if end {
                 head.extend_from_slice(b"Content-Length: 0\r\n\r\n");
             } else {
                 head.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
@@ -407,20 +474,21 @@ impl Conn {
             }
             self.keep_up_head();
             self.sticky_learn(active, p.upstream, i, true);
-            if self.intercepts(p, route, st) {
+            if self.intercepts(p, route, answer) {
                 self.sticky_learn(active, p.upstream, i, false);
                 active
                     .metrics
                     .upstream_response(p.upstream, i, st, started.elapsed());
-                return Err(st);
+                return Err(answer);
             }
             let mut rd = Chunked {
                 body,
-                pending: Vec::new(),
+                done: end || json.is_some(),
+                pending: json.map(|(_, json)| json).unwrap_or_default(),
                 at: 0,
                 trailers: false,
-                done: end,
                 web: web.map(|(w, _)| w),
+                lines: stream.map(Lines::new),
             };
             let relayed =
                 crate::upstream::until(deadline, self.relay(&mut rd, route, p.read_timeout)).await;
@@ -448,17 +516,21 @@ impl Conn {
     /// The request for the upstream: the client's headers without
     /// connection-specific ones, the route's request headers, and TE:
     /// trailers, as nginx's grpc module sends. With `web` the client's
-    /// Content-Type is gRPC-Web's and becomes gRPC's.
+    /// Content-Type is gRPC-Web's and becomes gRPC's; with `rule` the request
+    /// is a call of its method.
     fn grpc_request(
         &mut self,
         host: &str,
         pool: &Pool,
         route: &Route,
         web: bool,
+        rule: Option<&TranscodeRule>,
     ) -> Result<Request<()>, ()> {
         let mut path = std::mem::take(&mut self.x.scratch);
         path.clear();
-        if self.x.uri_changed {
+        if let Some(r) = rule {
+            path.extend_from_slice(r.path.as_bytes());
+        } else if self.x.uri_changed {
             reply::push_uri_path(&mut path, &self.x.path);
             if !self.x.args.is_empty() {
                 path.push(b'?');
@@ -481,8 +553,11 @@ impl Conn {
             .path_and_query(path.as_slice())
             .build();
         self.x.scratch = path;
-        let method =
-            http::Method::from_bytes(self.x.req.method_span.get(&self.x.head)).map_err(|_| ())?;
+        let method = match rule {
+            Some(_) => http::Method::POST,
+            None => http::Method::from_bytes(self.x.req.method_span.get(&self.x.head))
+                .map_err(|_| ())?,
+        };
         let mut req = Request::builder()
             .method(method)
             .uri(uri.map_err(|_| ())?)
@@ -499,6 +574,7 @@ impl Conn {
                 )
                 || (!ops.is_empty() && ops.drops(name))
                 || self.x.auth_owns(name)
+                || rule.is_some() && transcode::drops_request(name)
             {
                 continue;
             }
@@ -519,6 +595,12 @@ impl Conn {
                 continue;
             };
             map.append(n, v);
+        }
+        if rule.is_some() {
+            map.insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/grpc"),
+            );
         }
         if !ops.is_empty() || !self.x.auth_resp.is_empty() {
             let mut lines = std::mem::take(&mut self.out);

@@ -19,6 +19,7 @@ mod lookup;
 mod mail;
 mod runtime;
 mod template;
+mod transcode;
 mod wasm;
 
 use std::fmt;
@@ -57,6 +58,7 @@ pub use runtime::{
 pub use template::{
     Part, Template, Var, uses_sent_headers, uses_tcpinfo, uses_tls_details, variable,
 };
+pub use transcode::{Matched, Rule as TranscodeRule, Transcoder};
 pub use wasm::{WasmFilter, WasmModule, hex};
 
 use prost::Message;

@@ -2657,6 +2657,7 @@ mod tests {
             unbuffered: false,
             pass_trailers: false,
             grpc_web: false,
+            transcoder: None,
             target: None,
         }
     }
