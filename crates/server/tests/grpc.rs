@@ -103,7 +103,24 @@ fn start_with(
     bind: &str,
 ) -> SocketAddr {
     let addr = common::free_addr();
-    let snap = ir::Snapshot {
+    let snap = snapshot(addr, ups, next, tls, bind);
+    proxelo_snapshot::validate(&snap).unwrap();
+    let built = Runtime::build(&snap).unwrap();
+    let server = Server::new(Runtime::empty(), 2);
+    let mut listeners = Listeners::new(vec![rt.clone()], false);
+    listeners.apply(&server, built).unwrap();
+    std::mem::forget(listeners);
+    addr
+}
+
+fn snapshot(
+    addr: SocketAddr,
+    ups: &[SocketAddr],
+    next: &[NextUpstream],
+    tls: Option<ir::UpstreamTls>,
+    bind: &str,
+) -> ir::Snapshot {
+    ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {
             address: addr.to_string(),
@@ -149,14 +166,7 @@ fn start_with(
             ..Default::default()
         }],
         ..Default::default()
-    };
-    proxelo_snapshot::validate(&snap).unwrap();
-    let built = Runtime::build(&snap).unwrap();
-    let server = Server::new(Runtime::empty(), 2);
-    let mut listeners = Listeners::new(vec![rt.clone()], false);
-    listeners.apply(&server, built).unwrap();
-    std::mem::forget(listeners);
-    addr
+    }
 }
 
 async fn request(addr: SocketAddr, method: &str) -> String {
@@ -264,6 +274,65 @@ fn grpcs_upstream() {
 
 /// grpc_bind: the upstream connection comes from the bound address, and
 /// the connection is kept for the requests after it.
+/// A connection made under other TLS settings carries no request after a
+/// reload: the new settings may not accept the target.
+#[test]
+fn reload_with_other_tls_settings() {
+    use openssl::pkey::PKey;
+    use openssl::ssl::{AlpnError, SslAcceptor, SslMethod, select_next_proto};
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt = workers.handle().clone();
+    let cert = include_str!("data/example.com.crt");
+    let key = include_bytes!("data/example.com.key");
+    let mut a = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+    a.set_certificate(&openssl::x509::X509::from_pem(cert.as_bytes()).unwrap())
+        .unwrap();
+    a.set_private_key(&PKey::private_key_from_pem(key).unwrap())
+        .unwrap();
+    a.set_alpn_select_callback(|_, client| {
+        select_next_proto(b"\x02h2", client).ok_or(AlpnError::ALERT_FATAL)
+    });
+    let (up, _) = serve(&rt, 200, Some(a.build()));
+
+    let addr = common::free_addr();
+    let server = Server::new(Runtime::empty(), 2);
+    let mut listeners = Listeners::new(vec![rt.clone()], false);
+    let mut apply = |tls: ir::UpstreamTls| {
+        let snap = snapshot(addr, &[up], &[], Some(tls), "");
+        proxelo_snapshot::validate(&snap).unwrap();
+        listeners
+            .apply(&server, Runtime::build(&snap).unwrap())
+            .unwrap();
+    };
+    // The answer names the peer address of the connection it came over.
+    let ask = || workers.block_on(request(addr, "POST"));
+    let peer = |r: &str| r.rsplit(" by ").next().unwrap().to_owned();
+    let unchecked = ir::UpstreamTls {
+        server_name: "example.com".into(),
+        ..Default::default()
+    };
+    apply(unchecked.clone());
+    let first = ask();
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    // The same settings keep the connection.
+    apply(unchecked.clone());
+    assert_eq!(peer(&ask()), peer(&first));
+    // Checked for a name the certificate does not have.
+    apply(ir::UpstreamTls {
+        server_name: "other.example".into(),
+        verify: true,
+        ca: cert.into(),
+        ..Default::default()
+    });
+    let r = ask();
+    assert!(r.starts_with("HTTP/1.1 502"), "{r}");
+    std::mem::forget(listeners);
+}
+
 #[test]
 fn bind_local_address() {
     let rt = tokio::runtime::Runtime::new().unwrap();

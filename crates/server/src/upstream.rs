@@ -210,10 +210,34 @@ pub(crate) struct State {
 
 /// State from the previous snapshot, so warm connections and health survive
 /// a swap.
+/// What a pool's connections have in common: the target address, the idle
+/// limit and timeout, and how TLS was set up (`tls_key`; `None`: plain).
+pub(crate) type PoolKey = (TargetAddr, u32, Duration, Option<[u8; 32]>);
+
+/// A digest of all that decides whom a TLS connection was made to and as
+/// whom. A connection checked under other settings must not carry requests
+/// after a reload.
+fn tls_key(
+    t: &proxelo_snapshot::UpstreamTls,
+    name: &str,
+    cert: Option<&proxelo_snapshot::Certificate>,
+) -> [u8; 32] {
+    // The certificate goes in by content: its index moves between snapshots.
+    let settings = proxelo_snapshot::UpstreamTls {
+        certificate: None,
+        ..t.clone()
+    };
+    let mut h = openssl::sha::Sha256::new();
+    h.update(format!("{name:?} {settings:?}").as_bytes());
+    for c in cert.iter().flat_map(|c| c.chain.iter()) {
+        h.update(&c.to_der().unwrap_or_default());
+    }
+    h.finish()
+}
+
 #[derive(Default)]
 pub(crate) struct Reuse {
-    /// By target address, idle limit and idle timeout.
-    pub pools: HashMap<(TargetAddr, u32, Duration), Arc<Pool>>,
+    pub pools: HashMap<PoolKey, Arc<Pool>>,
     /// By upstream ID and target address.
     pub peers: HashMap<(Box<str>, TargetAddr), Arc<Peer>>,
     /// Learned sticky sessions by upstream ID.
@@ -550,6 +574,7 @@ impl State {
         reuse: &Reuse,
         certs: &[proxelo_snapshot::Certificate],
     ) -> Result<Self, String> {
+        let mut secured = None;
         let tls = match &up.tls {
             None => None,
             Some(t) => {
@@ -561,6 +586,7 @@ impl State {
                 } else {
                     t.server_name.clone()
                 };
+                secured = Some(tls_key(t, &name, cert));
                 Some((c, name, t.sni))
             }
         };
@@ -571,12 +597,18 @@ impl State {
         let pools = targets
             .iter()
             .map(|t| {
-                let key = (t.addr.clone(), up.keepalive_idle, up.keepalive_timeout);
+                let key = (
+                    t.addr.clone(),
+                    up.keepalive_idle,
+                    up.keepalive_timeout,
+                    secured,
+                );
                 reuse.pools.get(&key).cloned().unwrap_or_else(|| {
                     Arc::new(Pool::new(
                         t.addr.clone(),
                         up.keepalive_idle,
                         up.keepalive_timeout,
+                        secured,
                         shards,
                     ))
                 })
@@ -1403,25 +1435,38 @@ pub(crate) struct Pool {
     pub h2: tokio::sync::Mutex<Option<h2::client::SendRequest<bytes::Bytes>>>,
     max_idle: usize,
     timeout: Duration,
+    tls: Option<[u8; 32]>,
     shards: Box<[Mutex<Vec<Idle>>]>,
 }
 
 impl Pool {
-    fn new(addr: TargetAddr, max_idle: u32, timeout: Duration, shards: usize) -> Self {
+    fn new(
+        addr: TargetAddr,
+        max_idle: u32,
+        timeout: Duration,
+        tls: Option<[u8; 32]>,
+        shards: usize,
+    ) -> Self {
         let max_idle = max_idle as usize;
         Self {
             addr,
             h2: tokio::sync::Mutex::new(None),
             max_idle,
             timeout,
+            tls,
             shards: (0..shards)
                 .map(|_| Mutex::new(Vec::with_capacity(max_idle)))
                 .collect(),
         }
     }
 
-    pub fn key(&self) -> (TargetAddr, u32, Duration) {
-        (self.addr.clone(), self.max_idle as u32, self.timeout)
+    pub fn key(&self) -> PoolKey {
+        (
+            self.addr.clone(),
+            self.max_idle as u32,
+            self.timeout,
+            self.tls,
+        )
     }
 
     fn shard(&self) -> std::sync::MutexGuard<'_, Vec<Idle>> {
