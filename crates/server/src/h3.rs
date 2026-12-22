@@ -293,9 +293,17 @@ impl Server {
             .handshake_data()
             .and_then(|d| d.downcast::<Handshake>().ok());
         let cipher = hs.as_ref().map_or("", |d| suite_name(d.suite));
+        // QUIC asks for no client certificate: a listener that requires one
+        // refuses these requests as it does any without one.
+        let client_auth = self
+            .active()
+            .quic_listener(addr)
+            .and_then(|l| l.tls.as_ref()?.client_auth.as_ref())
+            .map(|c| c.mode);
         let mut info = TlsInfo {
             protocol: "TLSv1.3",
             cipher,
+            client_auth,
             ..TlsInfo::default()
         };
         if let Some(h) = &hs

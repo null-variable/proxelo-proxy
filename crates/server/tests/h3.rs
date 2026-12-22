@@ -105,15 +105,15 @@ fn start_quic(upstream: SocketAddr, quic: Option<ir::Quic>) -> SocketAddr {
 
 /// `start_quic`, answering every request with `text` when it is set.
 fn start_with(upstream: SocketAddr, quic: Option<ir::Quic>, text: Option<&str>) -> SocketAddr {
-    start_groups(upstream, quic, text, "", None)
+    start_tls(upstream, quic, text, ListenerTls::default(), None)
 }
 
-/// `start_with` with the listener's key exchange groups (ssl_ecdh_curve).
-fn start_groups(
+/// `start_with` with the listener's TLS settings.
+fn start_tls(
     upstream: SocketAddr,
     quic: Option<ir::Quic>,
     text: Option<&str>,
-    groups: &str,
+    tls: ListenerTls,
     response_headers: Option<ir::HeaderOps>,
 ) -> SocketAddr {
     let addr = common::free_addr();
@@ -123,8 +123,7 @@ fn start_groups(
             address: addr.to_string(),
             tls: Some(ListenerTls {
                 default_certificate: Some(0),
-                groups: groups.into(),
-                ..Default::default()
+                ..tls
             }),
             http2: true,
             http3: true,
@@ -370,7 +369,14 @@ async fn tls_responses_advertise_h3() {
         }],
         ..Default::default()
     };
-    let out = over_tls(start_groups(echo(), None, None, "", Some(own))).await;
+    let out = over_tls(start_tls(
+        echo(),
+        None,
+        None,
+        ListenerTls::default(),
+        Some(own),
+    ))
+    .await;
     let got: Vec<&str> = out
         .lines()
         .filter(|l| l.to_ascii_lowercase().starts_with("alt-svc:"))
@@ -576,8 +582,42 @@ async fn http3_key_exchange_is_post_quantum_by_default() {
     let (status, body, _) = get_with(addr, "GET", b"", pq_only()).await;
     assert_eq!((status, &body[..]), (200, &b"ok"[..]));
 
-    let classic = start_groups(echo(), None, Some("ok"), "X25519:prime256v1", None);
+    let classic = start_tls(
+        echo(),
+        None,
+        Some("ok"),
+        ListenerTls {
+            groups: "X25519:prime256v1".into(),
+            ..Default::default()
+        },
+        None,
+    );
     assert!(!handshake(classic, pq_only()).await);
     let (status, _, _) = get(classic, "GET", b"").await;
     assert_eq!(status, 200);
+}
+
+/// QUIC asks for no client certificate, so a listener that requires one
+/// refuses HTTP/3 requests instead of serving them unchecked.
+#[tokio::test]
+async fn required_client_certificate_refuses_http3() {
+    use ir::client_auth::Mode;
+    for (mode, reject, want) in [
+        (Mode::Require, false, 400),
+        (Mode::Require, true, 400),
+        (Mode::Optional, false, 200),
+    ] {
+        let tls = ListenerTls {
+            client_auth: Some(ir::ClientAuth {
+                mode: mode as i32,
+                ca: include_str!("data/example.com.crt").into(),
+                reject,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let addr = start_tls(echo(), None, Some("ok"), tls, None);
+        let (status, _, _) = get(addr, "GET", b"").await;
+        assert_eq!(status, want, "{mode:?} {reject}");
+    }
 }
