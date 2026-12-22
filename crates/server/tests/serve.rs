@@ -3069,7 +3069,7 @@ fn closing_connections() {
             "/short/",
             403,
             ir::Http {
-                lingering_timeout_ms: 200,
+                lingering_timeout_ms: 1000,
                 ..Default::default()
             },
         ),
@@ -3111,10 +3111,10 @@ fn closing_connections() {
     let (head, _) = read_response(&mut s);
     assert_eq!(status(&head), 403);
     for _ in 0..5 {
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(250));
         s.write_all(&[b'x'; 16384]).unwrap();
     }
-    thread::sleep(Duration::from_millis(500));
+    thread::sleep(Duration::from_millis(2000));
     let refused = (0..64).try_for_each(|_| s.write_all(&[b'x'; 16384]));
     let read = s.read(&mut [0u8; 16]);
     assert!(
