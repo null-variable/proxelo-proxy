@@ -4,7 +4,6 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytes::{BufMut, BytesMut};
 use prost::Message;
 use proxelo_snapshot::GlobalRateLimit;
 
@@ -84,23 +83,6 @@ fn descriptors(x: &mut Exchange, g: &GlobalRateLimit) -> Vec<RateLimitDescriptor
     out
 }
 
-/// The gRPC frame of `m`: uncompressed, with its length.
-fn frame(m: &impl Message) -> bytes::Bytes {
-    let mut b = BytesMut::with_capacity(5 + m.encoded_len());
-    b.put_u8(0);
-    b.put_u32(m.encoded_len() as u32);
-    m.encode(&mut b).expect("BytesMut grows");
-    b.freeze()
-}
-
-/// The message in a gRPC response body of one uncompressed frame.
-fn unframe(data: &[u8]) -> Option<&[u8]> {
-    let (&flag, rest) = data.split_first()?;
-    let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
-    (flag == 0).then_some(())?;
-    rest.get(4..4 + len)
-}
-
 /// One ShouldRateLimit call to a target of the service's upstream.
 async fn call(
     active: &Active,
@@ -110,60 +92,12 @@ async fn call(
     let ups = &active.upstreams[g.upstream as usize];
     let picked = ups.pick(&mut Choice::default(), b"")?;
     let i = picked.index;
-    let r = exchange(ups, i, g, req).await;
+    let r = crate::grpc::unary(ups, i, g.timeout, PATH, req, MAX_MESSAGE).await;
     match r {
         Some(_) => ups.succeeded(i),
         None => ups.errored(i),
     }
     r
-}
-
-async fn exchange(
-    ups: &crate::upstream::State,
-    i: usize,
-    g: &GlobalRateLimit,
-    req: &RateLimitRequest,
-) -> Option<RateLimitResponse> {
-    let mut send = crate::grpc::connection(ups, i, g.timeout, None, false, Default::default())
-        .await
-        .ok()?;
-    let authority = if ups.host.is_empty() {
-        ups.pools()[i].addr.to_string()
-    } else {
-        ups.host.to_string()
-    };
-    let scheme = if ups.has_tls() { "https" } else { "http" };
-    let head = http::Request::builder()
-        .method(http::Method::POST)
-        .uri(format!("{scheme}://{authority}{PATH}"))
-        .header("content-type", "application/grpc")
-        .header("te", "trailers")
-        .body(())
-        .ok()?;
-    let (resp, mut stream) = send.send_request(head, false).ok()?;
-    stream.send_data(frame(req), true).ok()?;
-    let resp = resp.await.ok()?;
-    if resp.status() != 200 {
-        return None;
-    }
-    // A Trailers-Only answer carries grpc-status in the head.
-    let head_status = resp.headers().get("grpc-status").cloned();
-    let mut body = resp.into_body();
-    let mut data = BytesMut::new();
-    while let Some(chunk) = body.data().await {
-        let chunk = chunk.ok()?;
-        let _ = body.flow_control().release_capacity(chunk.len());
-        data.extend_from_slice(&chunk);
-        if data.len() > 5 + MAX_MESSAGE {
-            return None;
-        }
-    }
-    let trailers = body.trailers().await.ok()?;
-    let status = head_status.or_else(|| trailers.and_then(|t| t.get("grpc-status").cloned()));
-    if status.as_ref().map(|s| s.as_bytes()) != Some(b"0") {
-        return None;
-    }
-    RateLimitResponse::decode(unframe(&data)?).ok()
 }
 
 impl Conn {
@@ -223,6 +157,7 @@ impl Conn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grpc::{frame, unframe};
 
     #[test]
     fn frames_round_trip() {

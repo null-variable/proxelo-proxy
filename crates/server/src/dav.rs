@@ -229,7 +229,7 @@ impl Conn {
             self.x.req.expect_continue = false;
         }
         let mut body = Vec::new();
-        match self.pump_body(Sink::Collect(&mut body)).await {
+        match self.pump_body(Sink::Collect(&mut body, u64::MAX)).await {
             Ok(()) => {}
             Err(Fail::TooLarge) => {
                 self.x.req.keep_alive = false;

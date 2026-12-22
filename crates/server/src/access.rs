@@ -1,23 +1,14 @@
 //! nginx post_read and access phases: realip, allow/deny, auth_basic,
-//! auth_jwt, OpenID Connect and auth_request (forward auth). Limits are in
-//! `limits`.
+//! auth_jwt and OpenID Connect. Limits are in `limits`, auth_request (forward
+//! auth) in `extauth`.
 
 use std::net::{IpAddr, SocketAddr};
 
-use proxelo_http1::{Body, HeaderKind, parse_response};
-use proxelo_snapshot::{Access, BasicAuth, ForwardAuth, RealIp};
-use tokio::time::timeout;
+use proxelo_snapshot::{Access, BasicAuth, RealIp};
 
 use crate::Active;
 use crate::conn::Conn;
 use crate::exchange::Exchange;
-use crate::io::write_timeout;
-use crate::upstream::{Choice, Conn as UpConn};
-use crate::vars::expand;
-
-/// Forward auth responses larger than this are not read for reuse; the
-/// connection is closed instead.
-const AUTH_BODY_MAX: u64 = 64 * 1024;
 
 /// Parses an address as nginx ngx_parse_addr_port: `ip`, `ip:port` or
 /// `[ip]:port`.
@@ -206,6 +197,9 @@ impl Conn {
         // request in and the forward auth is not asked.
         self.x.auth_names.clear();
         self.x.auth_resp.clear();
+        self.x.auth_out.clear();
+        self.x.auth_out_names.clear();
+        self.x.denied = false;
         let inner = a.limit_except.as_ref().map(|l| &l.access);
         for f in [Some(a), inner].into_iter().flatten() {
             for n in f.forward_auth.iter().flat_map(|f| f.copy_headers.iter()) {
@@ -320,7 +314,13 @@ impl Conn {
             )?;
         }
         if !allowed && let Some(f) = &a.forward_auth {
-            allowed = tally(self.forward_auth(active, f).await, &mut denied)?;
+            let r = self.forward_auth(active, f).await;
+            allowed = tally(r, &mut denied)?;
+            // An earlier check's 401 is answered over the service's 403.
+            if self.x.denied && r != Err(denied) {
+                self.x.denied = false;
+                self.wasm_local = None;
+            }
         }
         if allowed {
             // nginx drops the challenge of a module that asked before.
@@ -333,180 +333,6 @@ impl Conn {
             self.wasm_request(plugins).await?;
         }
         Ok(())
-    }
-
-    /// nginx auth_request against the forward auth upstream.
-    async fn forward_auth(&mut self, active: &Active, f: &ForwardAuth) -> Result<(), u16> {
-        let ups = &active.upstreams[f.upstream as usize];
-        let mut choice = Choice::default();
-        self.balancing_key(active, f.upstream);
-        let key = std::mem::take(&mut self.x.tmpl);
-        let picked = ups.pick(&mut choice, &key);
-        self.x.tmpl = key;
-        let Some(picked) = picked else {
-            return Err(500);
-        };
-        let i = picked.index;
-        let pool = &ups.pools()[i];
-        let mut up = match pool.take() {
-            Some(c) => c,
-            None => match ups
-                .connect(i, f.timeout, None, false, Default::default())
-                .await
-            {
-                Ok(s) => UpConn {
-                    stream: s,
-                    used: 0,
-                    opened: std::time::Instant::now(),
-                },
-                Err(_) => {
-                    ups.errored(i);
-                    active.metrics.upstream_failure(f.upstream, i);
-                    return Err(500);
-                }
-            },
-        };
-        self.auth_head(f, &ups.host, ups.keepalive, &pool.addr);
-        if write_timeout(&mut up.stream, &self.out, f.timeout)
-            .await
-            .is_err()
-        {
-            ups.failed(i);
-            return Err(500);
-        }
-        self.ubuf.end = 0;
-        let head = loop {
-            match parse_response(self.ubuf.filled(), false, &mut self.resp) {
-                Ok(true) if self.resp.status >= 200 => break true,
-                Ok(true) => {
-                    self.ubuf.consume(self.resp.head_len);
-                    continue;
-                }
-                Ok(false) if self.ubuf.end < 16 * 1024 => {}
-                _ => break false,
-            }
-            match timeout(f.timeout, self.ubuf.fill(&mut up.stream, 4096, 16 * 1024)).await {
-                Ok(Ok(n)) if n > 0 => {}
-                _ => break false,
-            }
-        };
-        if !head {
-            ups.errored(i);
-            active.metrics.upstream_failure(f.upstream, i);
-            return Err(500);
-        }
-        ups.succeeded(i);
-        let status = self.resp.status;
-        self.x.auth_resp.clear();
-        self.x.auth_header.clear();
-        for h in self.resp.headers.iter() {
-            let name = h.name.get(&self.ubuf.data);
-            let value = h.value.get(&self.ubuf.data);
-            if (200..300).contains(&status)
-                && f.copy_headers.iter().any(|c| c.eq_ignore_ascii_case(name))
-            {
-                self.x.auth_resp.extend_from_slice(name);
-                self.x.auth_resp.extend_from_slice(b": ");
-                self.x.auth_resp.extend_from_slice(value);
-                self.x.auth_resp.extend_from_slice(b"\r\n");
-            }
-            if status == 401 && name.eq_ignore_ascii_case(b"www-authenticate") {
-                self.x.auth_header.extend_from_slice(b"WWW-Authenticate: ");
-                self.x.auth_header.extend_from_slice(value);
-                self.x.auth_header.extend_from_slice(b"\r\n");
-            }
-        }
-        // Drain a small body so the connection can be reused.
-        let reusable = self.resp.keep_alive
-            && ups.keepalive
-            && match self.resp.body {
-                Body::None => true,
-                Body::Length(n) if n <= AUTH_BODY_MAX => {
-                    let mut left = n as usize;
-                    self.ubuf.consume(self.resp.head_len);
-                    loop {
-                        let take = left.min(self.ubuf.end);
-                        self.ubuf.consume(take);
-                        left -= take;
-                        if left == 0 {
-                            break self.ubuf.end == 0;
-                        }
-                        match timeout(f.timeout, self.ubuf.fill(&mut up.stream, 4096, 16 * 1024))
-                            .await
-                        {
-                            Ok(Ok(n)) if n > 0 => {}
-                            _ => break false,
-                        }
-                    }
-                }
-                _ => false,
-            };
-        if reusable {
-            up.used += 1;
-            if up.used < ups.keepalive_requests && up.opened.elapsed() < ups.keepalive_time {
-                pool.put(up);
-            }
-        }
-        self.ubuf.end = 0;
-        match status {
-            200..=299 => Ok(()),
-            401 | 403 => Err(status),
-            _ => Err(500),
-        }
-    }
-
-    /// The forward auth request: GET of the expanded URI with the client's
-    /// headers and where the request was going.
-    fn auth_head(
-        &mut self,
-        f: &ForwardAuth,
-        host: &str,
-        keepalive: bool,
-        target: &proxelo_snapshot::TargetAddr,
-    ) {
-        expand(&mut self.x, &f.uri);
-        let mut out = std::mem::take(&mut self.out);
-        out.clear();
-        out.extend_from_slice(b"GET ");
-        crate::reply::push_header_value(&mut out, &self.x.tmpl);
-        out.extend_from_slice(b" HTTP/1.1\r\n");
-        for h in self.x.req.headers.iter() {
-            if h.kind.is_hop_by_hop()
-                || matches!(
-                    h.kind,
-                    HeaderKind::Host | HeaderKind::Expect | HeaderKind::ContentLength
-                )
-            {
-                continue;
-            }
-            out.extend_from_slice(h.name.get(&self.x.head));
-            out.extend_from_slice(b": ");
-            out.extend_from_slice(h.value.get(&self.x.head));
-            out.extend_from_slice(b"\r\n");
-        }
-        if host.is_empty() {
-            crate::upstream::push_host(&mut out, target);
-        } else {
-            out.extend_from_slice(b"Host: ");
-            out.extend_from_slice(host.as_bytes());
-            out.extend_from_slice(b"\r\n");
-        }
-        out.extend_from_slice(b"X-Forwarded-Method: ");
-        out.extend_from_slice(self.x.req.method_span.get(&self.x.head));
-        out.extend_from_slice(if self.x.https() {
-            b"\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: "
-        } else {
-            b"\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: "
-        });
-        out.extend_from_slice(&self.x.host);
-        out.extend_from_slice(b"\r\nX-Forwarded-Uri: ");
-        out.extend_from_slice(self.x.req.target.get(&self.x.head));
-        out.extend_from_slice(b"\r\n");
-        if !keepalive {
-            out.extend_from_slice(b"Connection: close\r\n");
-        }
-        out.extend_from_slice(b"\r\n");
-        self.out = out;
     }
 }
 

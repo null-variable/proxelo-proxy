@@ -20,6 +20,7 @@ pub mod drain;
 mod dynamic;
 mod edits;
 mod exchange;
+mod extauth;
 mod fetch;
 mod filter;
 mod gateway;

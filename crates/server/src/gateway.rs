@@ -320,7 +320,7 @@ impl Conn {
             self.x.req.expect_continue = false;
         }
         let mut body = std::mem::take(&mut self.gw_body);
-        let r = self.pump_body(Sink::Collect(&mut body)).await;
+        let r = self.pump_body(Sink::Collect(&mut body, u64::MAX)).await;
         // nginx sets $content_length for a chunked body once it is read;
         // without a body it stays empty.
         if matches!(self.x.req.body, proxelo_http1::Body::Chunked) {

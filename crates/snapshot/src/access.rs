@@ -150,6 +150,18 @@ pub struct ForwardAuth {
     pub timeout: Duration,
     /// Lowercase names.
     pub copy_headers: Box<[Box<[u8]>]>,
+    /// The upstream is an Envoy ext_authz service, spoken to in gRPC.
+    pub grpc: bool,
+    /// Lowercase names of the only client headers sent. `None`: all.
+    pub request_headers: Option<Box<[Box<[u8]>]>>,
+    /// The request body goes along, up to this size. 0: it does not.
+    pub max_body: u64,
+    /// A failed check lets the request through.
+    pub failure_mode_allow: bool,
+    /// The check has the client's method and Host.
+    pub original: bool,
+    /// Any answer but 2xx is the client's as it is.
+    pub pass_denial: bool,
 }
 
 /// The access settings of one route, in nginx phase order.
@@ -281,6 +293,13 @@ pub(crate) fn real_ip(r: &ir::RealIp) -> Result<RealIp, Invalid> {
     })
 }
 
+fn lowercase(names: &[String]) -> Box<[Box<[u8]>]> {
+    names
+        .iter()
+        .map(|h| h.to_ascii_lowercase().into_bytes().into())
+        .collect()
+}
+
 /// nginx allow and deny rules, in order.
 pub(crate) fn rules(rules: &[ir::AccessRule]) -> Result<Box<[AccessRule]>, Invalid> {
     rules
@@ -361,11 +380,13 @@ pub(crate) fn access(
                 } else {
                     f.timeout_ms.into()
                 }),
-                copy_headers: f
-                    .copy_headers
-                    .iter()
-                    .map(|h| h.to_ascii_lowercase().into_bytes().into())
-                    .collect(),
+                copy_headers: lowercase(&f.copy_headers),
+                grpc: f.grpc,
+                request_headers: f.limit_headers.then(|| lowercase(&f.request_headers)),
+                max_body: f.max_body,
+                failure_mode_allow: f.failure_mode_allow,
+                original: f.original,
+                pass_denial: f.pass_denial,
             })
         }
     };

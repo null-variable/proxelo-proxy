@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use h2::RecvStream;
 use h2::client::SendRequest;
 use http::{HeaderMap, HeaderName, HeaderValue, Request};
@@ -146,6 +146,75 @@ pub(crate) async fn connection(
     });
     *slot = Some(send.clone());
     Ok(send)
+}
+
+/// The gRPC frame of `m`: uncompressed, with its length.
+pub(crate) fn frame(m: &impl prost::Message) -> Bytes {
+    let mut b = BytesMut::with_capacity(5 + m.encoded_len());
+    b.put_u8(0);
+    b.put_u32(m.encoded_len() as u32);
+    m.encode(&mut b).expect("BytesMut grows");
+    b.freeze()
+}
+
+/// The message in a gRPC response body of one uncompressed frame.
+pub(crate) fn unframe(data: &[u8]) -> Option<&[u8]> {
+    let (&flag, rest) = data.split_first()?;
+    let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+    (flag == 0).then_some(())?;
+    rest.get(4..4 + len)
+}
+
+/// One unary call of `path` on target `i`: the response message, at most
+/// `max` bytes. `None` for a failed call or a status other than OK.
+pub(crate) async fn unary<R: prost::Message + Default>(
+    ups: &State,
+    i: usize,
+    connect_timeout: std::time::Duration,
+    path: &str,
+    req: &impl prost::Message,
+    max: usize,
+) -> Option<R> {
+    let mut send = connection(ups, i, connect_timeout, None, false, Default::default())
+        .await
+        .ok()?;
+    let authority = if ups.host.is_empty() {
+        ups.pools()[i].addr.to_string()
+    } else {
+        ups.host.to_string()
+    };
+    let scheme = if ups.has_tls() { "https" } else { "http" };
+    let head = Request::builder()
+        .method(http::Method::POST)
+        .uri(format!("{scheme}://{authority}{path}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .ok()?;
+    let (resp, mut stream) = send.send_request(head, false).ok()?;
+    stream.send_data(frame(req), true).ok()?;
+    let resp = resp.await.ok()?;
+    if resp.status() != 200 {
+        return None;
+    }
+    // A Trailers-Only answer carries grpc-status in the head.
+    let head_status = resp.headers().get("grpc-status").cloned();
+    let mut body = resp.into_body();
+    let mut data = BytesMut::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.ok()?;
+        let _ = body.flow_control().release_capacity(chunk.len());
+        data.extend_from_slice(&chunk);
+        if data.len() > 5 + max {
+            return None;
+        }
+    }
+    let trailers = body.trailers().await.ok()?;
+    let status = head_status.or_else(|| trailers.and_then(|t| t.get("grpc-status").cloned()));
+    if status.as_ref().map(|s| s.as_bytes()) != Some(b"0") {
+        return None;
+    }
+    R::decode(unframe(&data)?).ok()
 }
 
 impl Conn {

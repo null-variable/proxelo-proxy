@@ -52,7 +52,8 @@ pub(crate) enum Sink<'a> {
     Drop,
     Upstream(&'a mut crate::upstream::UpStream, Duration),
     /// The body without framing, at most `client_max_body_size` bytes.
-    Collect(&'a mut Vec<u8>),
+    /// Past the given size it is too large as well.
+    Collect(&'a mut Vec<u8>, u64),
     /// The body without framing, into the exchange's spool.
     Spool,
     /// The body without framing to an application server as it arrives,
@@ -1030,8 +1031,16 @@ impl Conn {
                 }
                 Outcome::Access(r) => {
                     let result = self.access(active, site_index, r).await;
-                    phases.accessed(r, result);
-                    continue;
+                    match result {
+                        Err(status) if self.x.denied => {
+                            self.extra(ops, status, None);
+                            self.page(status).await
+                        }
+                        _ => {
+                            phases.accessed(r, result);
+                            continue;
+                        }
+                    }
                 }
             };
             if let Some(p) = xslt.take() {
@@ -1213,7 +1222,7 @@ impl Conn {
                         .advance_with(filled, |r| {
                             data += r.len() as u64;
                             match &mut sink {
-                                Sink::Collect(v) => v.extend_from_slice(&filled[r]),
+                                Sink::Collect(v, _) => v.extend_from_slice(&filled[r]),
                                 Sink::Spool => spool.push(&filled[r]),
                                 Sink::Gateway(..) => self.gw_buf.extend_from_slice(&filled[r]),
                                 _ => {}
@@ -1221,7 +1230,12 @@ impl Conn {
                         })
                         .map_err(|_| Fail::BadBody)?;
                     *total += data;
-                    if !matches!(sink, Sink::Drop) && *total > self.x.http.max_body {
+                    let max = match sink {
+                        Sink::Drop => u64::MAX,
+                        Sink::Collect(_, max) => max.min(self.x.http.max_body),
+                        _ => self.x.http.max_body,
+                    };
+                    if *total > max {
                         return Err(Fail::TooLarge);
                     }
                     (take, dec.is_done())
@@ -1234,7 +1248,7 @@ impl Conn {
                         .await
                         .map_err(upstream_fail)?;
                 }
-                Sink::Collect(v) => {
+                Sink::Collect(v, _) => {
                     if matches!(self.body, BodyLeft::Length(_)) {
                         v.extend_from_slice(&self.buf.data[..take]);
                     }
@@ -1330,11 +1344,15 @@ impl Conn {
         // A filter's response; without a body it gets the default page.
         if self.wasm_local.is_some()
             && let Some(body) = self.wasm_local_head(wire)
-            && !body.is_empty()
+            && (!body.is_empty() || self.x.denied)
         {
-            self.out.extend_from_slice(b"Content-Length: ");
-            push_u64(&mut self.out, body.len() as u64);
-            self.out.extend_from_slice(b"\r\n");
+            // These have no body, and a 204 no length either.
+            let head = head || matches!(wire, 204 | 304);
+            if !matches!(wire, 204 | 304) {
+                self.out.extend_from_slice(b"Content-Length: ");
+                push_u64(&mut self.out, body.len() as u64);
+                self.out.extend_from_slice(b"\r\n");
+            }
             reply::connection(
                 &mut self.out,
                 keep,

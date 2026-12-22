@@ -1244,7 +1244,7 @@ pub(crate) fn push_added(out: &mut Vec<u8>, pairs: &Pairs, from: &Pairs) {
     for (n, v) in added(pairs, from) {
         out.extend_from_slice(n);
         out.extend_from_slice(b": ");
-        crate::reply::push_header_value(out, v);
+        crate::reply::push_header_value_lenient(out, v);
         out.extend_from_slice(b"\r\n");
     }
 }
@@ -1399,6 +1399,22 @@ impl Conn {
     /// in front of what follows on the connection, framed as it came, so the
     /// request goes on as if unread. `None` without a body or past `max`.
     pub(crate) async fn peek_body(&mut self, max: u64) -> Result<Option<Vec<u8>>, u16> {
+        self.peek(max, u64::MAX).await
+    }
+
+    /// [`peek_body`](Self::peek_body), with 413 for a body past `max`.
+    pub(crate) async fn peek_within(&mut self, max: u64) -> Result<Option<Vec<u8>>, u16> {
+        if let Body::Length(n) = self.x.req.body
+            && n > max
+        {
+            self.x.req.keep_alive = false;
+            return Err(413);
+        }
+        self.peek(max, max).await
+    }
+
+    /// Reads at most `limit` bytes, past which a chunked body is 413.
+    async fn peek(&mut self, max: u64, limit: u64) -> Result<Option<Vec<u8>>, u16> {
         if matches!(self.body, BodyLeft::None) {
             return Ok(None);
         }
@@ -1421,7 +1437,7 @@ impl Conn {
         }
         let chunked = matches!(self.body, BodyLeft::Chunked(..));
         let mut body = Vec::new();
-        match self.pump_body(Sink::Collect(&mut body)).await {
+        match self.pump_body(Sink::Collect(&mut body, limit)).await {
             Ok(()) => {}
             Err(Fail::TooLarge) => {
                 self.x.req.keep_alive = false;
@@ -1522,7 +1538,7 @@ impl Conn {
             }
             self.out.extend_from_slice(n);
             self.out.extend_from_slice(b": ");
-            crate::reply::push_header_value(&mut self.out, v);
+            crate::reply::push_header_value_lenient(&mut self.out, v);
             self.out.extend_from_slice(b"\r\n");
         }
         Some(local.body)

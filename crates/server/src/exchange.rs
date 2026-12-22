@@ -107,6 +107,12 @@ pub(crate) struct Exchange {
     /// Names of the headers only the forward auth may give the upstream, a
     /// line each: the client's own are not sent on.
     pub auth_names: Vec<u8>,
+    /// Header lines the forward auth adds to the response, and the names, a
+    /// line each, of those that replace the upstream's.
+    pub auth_out: Vec<u8>,
+    pub auth_out_names: Vec<u8>,
+    /// The forward auth's own answer is the client's, past the error pages.
+    pub denied: bool,
     /// The token a jwt policy verified.
     pub jwt: Option<Box<crate::jwt::Verified>>,
     /// The signed in user of an oidc policy.
@@ -350,6 +356,9 @@ impl Exchange {
             auth_header: Vec::new(),
             auth_resp: Vec::new(),
             auth_names: Vec::new(),
+            auth_out: Vec::new(),
+            auth_out_names: Vec::new(),
+            denied: false,
             jwt: None,
             oidc_sub: Vec::new(),
             oidc_email: Vec::new(),
@@ -454,6 +463,7 @@ impl Exchange {
         self.resp_extra.extend_from_slice(&self.alt_svc);
         self.resp_extra.extend_from_slice(&self.uid_lines);
         self.resp_extra.extend_from_slice(&self.cors_lines);
+        self.resp_extra.extend_from_slice(&self.auth_out);
         self.resp_extra.extend_from_slice(&self.err_lines);
     }
 
@@ -464,6 +474,9 @@ impl Exchange {
         self.sent = Sent::default();
         self.cors = false;
         self.cors_lines.clear();
+        self.auth_out.clear();
+        self.auth_out_names.clear();
+        self.denied = false;
         self.reset_extra();
         self.sticky_cookie.clear();
         self.up_head.clear();
@@ -603,6 +616,17 @@ impl Exchange {
                 .auth_names
                 .split(|&c| c == b'\n')
                 .any(|n| n.len() == name.len() && n.iter().zip(name).all(|(&a, &b)| same(a, b)))
+    }
+
+    /// Whether the CORS policy or the forward auth replaces the response's
+    /// header `name`.
+    pub fn replaces(&self, name: &[u8]) -> bool {
+        (self.cors && crate::cors::owns(name))
+            || (!self.auth_out_names.is_empty()
+                && self
+                    .auth_out_names
+                    .split(|&c| c == b'\n')
+                    .any(|n| n.eq_ignore_ascii_case(name)))
     }
 
     /// Header lines of the upstream response named `name`.
