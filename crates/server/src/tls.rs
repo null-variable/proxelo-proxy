@@ -512,6 +512,29 @@ pub(crate) struct TlsInfo {
     pub ech_outer_name: Box<str>,
     /// The request came in TLS early data ($ssl_early_data).
     pub early_data: bool,
+    /// $ssl_client_fingerprint (SHA-1, hex), $ssl_client_v_start and
+    /// $ssl_client_v_end, and the end as seconds since the epoch for
+    /// $ssl_client_v_remain.
+    pub client_fingerprint: Box<str>,
+    pub client_v_start: Box<str>,
+    pub client_v_end: Box<str>,
+    pub client_not_after: Option<i64>,
+    /// Kept only when a template reads them
+    /// ([`proxelo_snapshot::uses_tls_details`]): $ssl_curve, $ssl_curves,
+    /// $ssl_ciphers, $ssl_alpn_protocol and $ssl_session_id (hex).
+    pub group: Box<[u8]>,
+    pub peer_groups: Box<[u8]>,
+    pub peer_ciphers: Box<[u8]>,
+    pub alpn: Box<[u8]>,
+    pub session_id: Box<[u8]>,
+}
+
+/// Lowercase hex, as nginx's ngx_hex_dump.
+fn hex(b: &[u8]) -> Vec<u8> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    b.iter()
+        .flat_map(|&c| [DIGITS[usize::from(c >> 4)], DIGITS[usize::from(c & 15)]])
+        .collect()
 }
 
 fn rfc2253(name: &openssl::x509::X509NameRef) -> String {
@@ -545,7 +568,28 @@ impl TlsInfo {
         let (status, outer) = proxelo_ossl::ech_status(ssl);
         info.ech_status = status;
         info.ech_outer_name = outer.unwrap_or_default().into();
+        if proxelo_snapshot::uses_tls_details() {
+            info.group = proxelo_ossl::negotiated_group(ssl);
+            info.peer_groups = proxelo_ossl::peer_groups(ssl);
+            info.peer_ciphers = proxelo_ossl::peer_ciphers(ssl);
+            info.alpn = ssl.selected_alpn_protocol().unwrap_or_default().into();
+            info.session_id = ssl
+                .session()
+                .map(|s| hex(s.id()).into())
+                .unwrap_or_default();
+        }
         if let Some(c) = ssl.peer_certificate() {
+            info.client_fingerprint = c
+                .digest(openssl::hash::MessageDigest::sha1())
+                .map(|d| String::from_utf8(hex(&d)).unwrap_or_default())
+                .unwrap_or_default()
+                .into();
+            info.client_v_start = c.not_before().to_string().into();
+            info.client_v_end = c.not_after().to_string().into();
+            info.client_not_after = openssl::asn1::Asn1Time::from_unix(0)
+                .ok()
+                .and_then(|epoch| epoch.diff(c.not_after()).ok())
+                .map(|d| i64::from(d.days) * 86_400 + i64::from(d.secs));
             let r = ssl.verify_result();
             info.verify = match client_auth {
                 Some(ClientAuthMode::OptionalNoCa) => ClientVerify::Success,

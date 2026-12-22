@@ -400,12 +400,14 @@ impl Conn {
                     // Past the deadline: a 504 while nothing went to the
                     // client, else the response is cut off.
                     let Some((keep, complete)) = relayed else {
+                        self.x.cut_short = true;
                         if self.x.sent.bytes == 0 {
                             self.x.req.keep_alive = false;
                             return Err(504);
                         }
                         return Ok(false);
                     };
+                    self.x.cut_short = !complete;
                     if complete && self.resp.keep_alive && keep_up && self.ubuf.end == 0 {
                         pool.put(up);
                     }

@@ -1404,3 +1404,100 @@ fn chacha20_poly1305_by_default() {
         "{got}"
     );
 }
+
+/// What a diagnostic page shows of the handshake: the group and what the
+/// client offered, the ALPN protocol, the session ID and the client
+/// certificate's fingerprint and validity.
+#[test]
+fn handshake_variables() {
+    let addr = tls_listener(
+        ListenerTls {
+            default_certificate: Some(0),
+            client_auth: Some(ClientAuth {
+                mode: client_auth::Mode::Optional as i32,
+                ca: CLIENT_CA.into(),
+                depth: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![Site {
+            listeners: vec![0],
+            hostnames: hosts(&["vars.example.com"]),
+            certificates: vec![0],
+            routes: vec![ret(
+                "curve=$ssl_curve|curves=$ssl_curves|ciphers=$ssl_ciphers|\
+                 alpn=$ssl_alpn_protocol|sid=$ssl_session_id|fp=$ssl_client_fingerprint|\
+                 start=$ssl_client_v_start|end=$ssl_client_v_end|remain=$ssl_client_v_remain",
+            )],
+            ..Default::default()
+        }],
+    );
+    let field = |body: &str, k: &str| {
+        body.split('|')
+            .find_map(|f| f.strip_prefix(&format!("{k}=")))
+            .unwrap_or_else(|| panic!("{k} in {body}"))
+            .to_owned()
+    };
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+    let mut b = connector();
+    b.set_groups_list("X25519:prime256v1").unwrap();
+    b.set_ciphersuites("TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256")
+        .unwrap();
+    b.set_alpn_protos(b"\x08http/1.1").unwrap();
+    b.set_certificate_file(format!("{dir}/client-good.crt"), SslFiletype::PEM)
+        .unwrap();
+    b.set_private_key_file(format!("{dir}/client-good.key"), SslFiletype::PEM)
+        .unwrap();
+    let c = b.build();
+    let body = get(
+        addr,
+        ssl_for(&c, Some("vars.example.com")),
+        "vars.example.com",
+    )
+    .unwrap();
+    assert_eq!(field(&body, "curve"), "X25519", "{body}");
+    assert_eq!(field(&body, "curves"), "X25519:prime256v1", "{body}");
+    let ciphers = field(&body, "ciphers");
+    assert!(
+        ciphers.starts_with("TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:"),
+        "{ciphers}"
+    );
+    assert_eq!(field(&body, "alpn"), "http/1.1");
+    let sid = field(&body, "sid");
+    assert!(
+        sid.len() == 64
+            && sid
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "{sid}"
+    );
+    let cert = X509::from_pem(&std::fs::read(format!("{dir}/client-good.crt")).unwrap()).unwrap();
+    let fp: String = cert
+        .digest(openssl::hash::MessageDigest::sha1())
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(field(&body, "fp"), fp);
+    assert_eq!(field(&body, "start"), cert.not_before().to_string());
+    assert_eq!(field(&body, "end"), cert.not_after().to_string());
+    let remain: i64 = field(&body, "remain").parse().unwrap();
+    let days = openssl::asn1::Asn1Time::days_from_now(0)
+        .unwrap()
+        .diff(cert.not_after())
+        .unwrap()
+        .days;
+    assert!((i64::from(days) - remain).abs() <= 1, "{remain} vs {days}");
+
+    // Without a client certificate those are empty.
+    let body = get(
+        addr,
+        ssl_for(&connector().build(), Some("vars.example.com")),
+        "vars.example.com",
+    )
+    .unwrap();
+    for k in ["fp", "start", "end", "remain"] {
+        assert_eq!(field(&body, k), "", "{k}: {body}");
+    }
+}

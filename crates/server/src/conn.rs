@@ -409,6 +409,8 @@ impl Conn {
             } else {
                 Phase::Waiting
             });
+            // nginx $pipe: bytes of this request came with the previous one.
+            self.x.pipelined = self.served && self.buf.end > 0;
             let head = self.read_head().await;
             if !matches!(head, Ok(false)) {
                 self.stat.enter(Phase::Writing);
@@ -432,6 +434,17 @@ impl Conn {
             }
             let active = active();
             self.x.requests += 1;
+            if proxelo_snapshot::uses_tcpinfo()
+                && self.x.tcp_sock.is_none()
+                && let Some(s) = self.client.tcp_ref()
+            {
+                self.x.tcp_sock = socket2::SockRef::from(s)
+                    .try_clone()
+                    .ok()
+                    .map(|s| std::sync::Arc::new(std::net::TcpStream::from(s)));
+            }
+            self.client.tap_head();
+            self.client.failed = false;
             if drain::draining() {
                 self.x.req.keep_alive = false;
             }
@@ -616,6 +629,14 @@ impl Conn {
         };
         let keep = self.handle_in(active, &mut done).await;
         self.holds.clear();
+        // What the log phase knows of the response: its head as sent, and
+        // whether it went out whole (nginx $request_completion).
+        if self.client.tap_done
+            && let Some(h) = &self.client.head_tap
+        {
+            self.x.sent_head.extend_from_slice(h);
+        }
+        self.x.complete = !self.client.failed && !self.client.timed_out && !self.x.cut_short;
         // The filters' log phase first: what they matched goes to the tap.
         if !self.wasm.is_empty() || self.wasm_local.is_some() {
             self.wasm_done();

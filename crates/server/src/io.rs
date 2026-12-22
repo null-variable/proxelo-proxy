@@ -23,6 +23,13 @@ pub(crate) struct Stream {
     /// The number of bytes of the head's ending "\r\n\r\n" seen so far;
     /// 4 passes everything.
     pub strip_head: Option<u8>,
+    /// The response head written to the client is copied here, final
+    /// head only, for `$sent_http_*`; `None` when no template reads them.
+    pub head_tap: Option<Vec<u8>>,
+    /// The head in `head_tap` is complete.
+    pub tap_done: bool,
+    /// A write to the client failed.
+    pub failed: bool,
 }
 
 /// A response held back whole, up to `limit` bytes; a write past it fails.
@@ -71,6 +78,45 @@ impl Stream {
             timed_out: false,
             capture: None,
             strip_head: None,
+            head_tap: None,
+            tap_done: false,
+            failed: false,
+        }
+    }
+
+    /// Starts copying the next response head when a template reads
+    /// `$sent_http_*`, reusing the buffer.
+    pub fn tap_head(&mut self) {
+        if proxelo_snapshot::uses_sent_headers() {
+            let mut v = self.head_tap.take().unwrap_or_default();
+            v.clear();
+            self.head_tap = Some(v);
+            self.tap_done = false;
+        }
+    }
+
+    /// Copies what went out of the head being sent: up to the blank line
+    /// that ends it. An interim (1xx other than 101) head starts over.
+    fn tap(&mut self, written: &[u8]) {
+        let Some(head) = &mut self.head_tap else {
+            return;
+        };
+        let mut rest = written;
+        while !self.tap_done && !rest.is_empty() {
+            let from = head.len().saturating_sub(3);
+            head.extend_from_slice(rest);
+            let Some(end) = head[from..].windows(4).position(|w| w == b"\r\n\r\n") else {
+                return;
+            };
+            let end = from + end + 4;
+            rest = &rest[rest.len() - (head.len() - end)..];
+            head.truncate(end);
+            let interim = head.get(9) == Some(&b'1') && !head[9..].starts_with(b"101");
+            if interim {
+                head.clear();
+            } else {
+                self.tap_done = true;
+            }
         }
     }
 
@@ -118,6 +164,9 @@ impl Stream {
         // nginx's sendfile_max_chunk: one connection does not hold the
         // worker for a whole large file.
         const MAX_CHUNK: u64 = 2 * 1024 * 1024;
+        if !self.tap_done && self.capture.is_none() {
+            self.tap(head);
+        }
         let Io::Tcp(s) = &self.io else {
             return Err(io::ErrorKind::Unsupported.into());
         };
@@ -191,47 +240,19 @@ impl AsyncWrite for Stream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if let Some(c) = &mut this.capture {
-            let room = c.limit - c.data.len();
-            if room == 0 && !buf.is_empty() {
-                c.over = true;
-                return Poll::Ready(Err(io::Error::other("response held back too long")));
+        let r = this.write_out(cx, buf);
+        match &r {
+            // A response held back is sent again later, as it is or
+            // filtered; that later write is the one tapped.
+            Poll::Ready(Ok(n))
+                if this.head_tap.is_some() && !this.tap_done && this.capture.is_none() =>
+            {
+                this.tap(&buf[..*n]);
             }
-            let n = buf.len().min(room);
-            c.data.extend_from_slice(&buf[..n]);
-            return Poll::Ready(Ok(n));
+            Poll::Ready(Err(_)) => this.failed = true,
+            _ => {}
         }
-        if let Some(seen) = &mut this.strip_head
-            && *seen < 4
-        {
-            for (i, &c) in buf.iter().enumerate() {
-                *seen = match (*seen, c) {
-                    (0 | 2, b'\r') => *seen + 1,
-                    (1 | 3, b'\n') => *seen + 1,
-                    (_, b'\r') => 1,
-                    _ => 0,
-                };
-                if *seen == 4 {
-                    // The rest of this write is body; the head counts as
-                    // written.
-                    return match Pin::new(&mut *this).poll_write(cx, &buf[i + 1..]) {
-                        Poll::Ready(Ok(n)) => Poll::Ready(Ok(i + 1 + n)),
-                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                        Poll::Pending => Poll::Ready(Ok(i + 1)),
-                    };
-                }
-            }
-            return Poll::Ready(Ok(buf.len()));
-        }
-        match &mut this.io {
-            Io::Tcp(s) => Pin::new(s).poll_write(cx, buf),
-            Io::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
-            Io::H2(s) => Pin::new(&mut **s).poll_write(cx, buf),
-            Io::Pipe(s) => Pin::new(s).poll_write(cx, buf),
-            Io::Quic(s) => Pin::new(&mut s.0)
-                .poll_write(cx, buf)
-                .map_err(io::Error::from),
-        }
+        r
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -255,6 +276,53 @@ impl AsyncWrite for Stream {
             Io::H2(s) => Pin::new(&mut **s).poll_shutdown(cx),
             Io::Pipe(s) => Pin::new(s).poll_shutdown(cx),
             Io::Quic(s) => Pin::new(&mut s.0).poll_shutdown(cx),
+        }
+    }
+}
+
+impl Stream {
+    fn write_out(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self;
+        if let Some(c) = &mut this.capture {
+            let room = c.limit - c.data.len();
+            if room == 0 && !buf.is_empty() {
+                c.over = true;
+                return Poll::Ready(Err(io::Error::other("response held back too long")));
+            }
+            let n = buf.len().min(room);
+            c.data.extend_from_slice(&buf[..n]);
+            return Poll::Ready(Ok(n));
+        }
+        if let Some(seen) = &mut this.strip_head
+            && *seen < 4
+        {
+            for (i, &c) in buf.iter().enumerate() {
+                *seen = match (*seen, c) {
+                    (0 | 2, b'\r') => *seen + 1,
+                    (1 | 3, b'\n') => *seen + 1,
+                    (_, b'\r') => 1,
+                    _ => 0,
+                };
+                if *seen == 4 {
+                    // The rest of this write is body; the head counts as
+                    // written.
+                    return match this.write_out(cx, &buf[i + 1..]) {
+                        Poll::Ready(Ok(n)) => Poll::Ready(Ok(i + 1 + n)),
+                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                        Poll::Pending => Poll::Ready(Ok(i + 1)),
+                    };
+                }
+            }
+            return Poll::Ready(Ok(buf.len()));
+        }
+        match &mut this.io {
+            Io::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Io::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
+            Io::H2(s) => Pin::new(&mut **s).poll_write(cx, buf),
+            Io::Pipe(s) => Pin::new(s).poll_write(cx, buf),
+            Io::Quic(s) => Pin::new(&mut s.0)
+                .poll_write(cx, buf)
+                .map_err(io::Error::from),
         }
     }
 }

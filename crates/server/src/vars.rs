@@ -96,6 +96,7 @@ pub(crate) fn part(x: &mut Exchange, p: &Part, out: &mut Vec<u8>) -> bool {
         Part::Cookie(name) => x.cookie(name),
         Part::AuthResp(name) => x.auth_resp(name),
         Part::UpstreamHeader(name) => return x.upstream_header(name, out),
+        Part::SentHeader(name) => return x.sent_header(name, out),
         Part::UpstreamCookie(name) => x.upstream_cookie(name),
         Part::JwtClaim(name) | Part::JwtHeader(name) => {
             let Some(j) = &x.jwt else { return false };
@@ -609,8 +610,69 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
                 out.extend_from_slice(c);
             }
         }
+        Var::Hostname => out.extend_from_slice(HOSTNAME.as_bytes()),
+        Var::NginxVersion => out.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes()),
+        Var::Pid => push_u64(out, u64::from(std::process::id())),
+        Var::Pipe => out.push(if x.pipelined { b'p' } else { b'.' }),
+        Var::RequestCompletion => {
+            if x.complete {
+                out.extend_from_slice(b"OK");
+            }
+        }
+        Var::TcpinfoRtt | Var::TcpinfoRttvar | Var::TcpinfoSndCwnd | Var::TcpinfoRcvSpace => {
+            let Some(ti) = x
+                .tcp_sock
+                .as_deref()
+                .and_then(|s| proxelo_sockopt::tcp_info(s).ok())
+            else {
+                return;
+            };
+            push_u64(
+                out,
+                u64::from(match v {
+                    Var::TcpinfoRtt => ti.rtt,
+                    Var::TcpinfoRttvar => ti.rttvar,
+                    Var::TcpinfoSndCwnd => ti.snd_cwnd,
+                    _ => ti.rcv_space,
+                }),
+            );
+        }
+        Var::SslCurve
+        | Var::SslCurves
+        | Var::SslCiphers
+        | Var::SslAlpnProtocol
+        | Var::SslSessionId
+        | Var::SslClientFingerprint
+        | Var::SslClientVStart
+        | Var::SslClientVEnd => {
+            if let Some(t) = &x.tls {
+                out.extend_from_slice(match v {
+                    Var::SslCurve => &t.group,
+                    Var::SslCurves => &t.peer_groups,
+                    Var::SslCiphers => &t.peer_ciphers,
+                    Var::SslAlpnProtocol => &t.alpn,
+                    Var::SslSessionId => &t.session_id,
+                    Var::SslClientFingerprint => t.client_fingerprint.as_bytes(),
+                    Var::SslClientVStart => t.client_v_start.as_bytes(),
+                    _ => t.client_v_end.as_bytes(),
+                });
+            }
+        }
+        // nginx: whole days left, 0 within the last day or past the end.
+        Var::SslClientVRemain => {
+            if let Some(end) = x.tls.as_ref().and_then(|t| t.client_not_after) {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                push_u64(out, u64::try_from((end - now) / 86_400).unwrap_or(0));
+            }
+        }
     }
 }
+
+/// $hostname, read once.
+static HOSTNAME: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| proxelo_sockopt::hostname().unwrap_or_default());
 
 #[cfg(test)]
 mod tests {

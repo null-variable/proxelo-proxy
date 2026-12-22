@@ -103,6 +103,10 @@ pub(crate) async fn serve<T: Transport>(
     // h2 writes each frame head and payload separately; buffered, the frames
     // h2 has ready go out as one TLS record and one send until it flushes,
     // as nginx's ssl_buffer_size does.
+    let tcp = proxelo_snapshot::uses_tcpinfo()
+        .then(|| socket2::SockRef::from(tls.tcp()).try_clone().ok())
+        .flatten()
+        .map(|s| Arc::new(std::net::TcpStream::from(s)));
     let tls = tokio::io::BufWriter::with_capacity(TLS_RECORD, tls);
     let Ok(mut conn) = builder.handshake::<_, Bytes>(tls).await else {
         return;
@@ -112,7 +116,7 @@ pub(crate) async fn serve<T: Transport>(
         &server,
         &info,
         (listener, local, peer),
-        proxy,
+        (proxy, tcp),
         max_streams,
         keepalive_requests,
     )
@@ -136,7 +140,8 @@ async fn accept<T: Transport>(
     server: &Arc<Server>,
     info: &Option<TlsInfo>,
     addrs: (SocketAddr, SocketAddr, SocketAddr),
-    proxy: Option<crate::pp::Header>,
+    // The PROXY protocol header and the socket, for `$tcpinfo_*`.
+    (proxy, tcp): (Option<crate::pp::Header>, Option<Arc<std::net::TcpStream>>),
     max_streams: u32,
     keepalive_requests: u64,
 ) {
@@ -190,6 +195,7 @@ async fn accept<T: Transport>(
         let done = InFlight(in_flight.clone());
         let server = server.clone();
         let info = info.clone();
+        let tcp = tcp.clone();
         tokio::spawn(async move {
             let from = From {
                 listener,
@@ -197,6 +203,7 @@ async fn accept<T: Transport>(
                 peer,
                 info,
                 proxy,
+                tcp,
             };
             // Boxed: the task then stays small, and tokio's moves of it on
             // spawn and completion do not copy the stream's whole state.
@@ -314,6 +321,8 @@ struct From {
     peer: SocketAddr,
     info: Option<TlsInfo>,
     proxy: Option<crate::pp::Header>,
+    /// The connection's socket, for `$tcpinfo_*`.
+    tcp: Option<Arc<std::net::TcpStream>>,
 }
 
 async fn stream(
@@ -335,6 +344,7 @@ async fn stream(
     SPARE.with_borrow_mut(|s| s.lend(&mut c));
     c.x.tls = from.info;
     c.x.proxy = from.proxy;
+    c.x.tcp_sock = from.tcp;
     c.x.h2 = true;
     // Each stream is a new connection: room for a typical head and small
     // body at once, rather than regrowing per stream.

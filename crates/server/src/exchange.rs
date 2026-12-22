@@ -237,6 +237,18 @@ pub(crate) struct Exchange {
     /// ssi variables and blocks of the main request, shared with its
     /// subrequests.
     pub ssi: Option<crate::ssi::SharedRef>,
+    /// $pipe: the request's head was already read with the previous one.
+    pub pipelined: bool,
+    /// $request_completion: the response went out whole.
+    pub complete: bool,
+    /// The upstream response ended before its body did.
+    pub cut_short: bool,
+    /// The response head sent to the client, for `$sent_http_*`; empty
+    /// until it went out, or when no template reads them.
+    pub sent_head: Vec<u8>,
+    /// The client's TCP socket, for `$tcpinfo_*`; set only when a template
+    /// reads them. An HTTP/2 stream shares its connection's.
+    pub tcp_sock: Option<std::sync::Arc<std::net::TcpStream>>,
 }
 
 /// Lowercases `raw` into `out` without the port and a trailing dot.
@@ -389,6 +401,11 @@ impl Exchange {
             active: None,
             paged: false,
             ssi: None,
+            pipelined: false,
+            complete: false,
+            cut_short: false,
+            sent_head: Vec::new(),
+            tcp_sock: None,
         }
     }
 
@@ -437,6 +454,9 @@ impl Exchange {
         self.reset_extra();
         self.sticky_cookie.clear();
         self.up_head.clear();
+        self.complete = false;
+        self.cut_short = false;
+        self.sent_head.clear();
         self.sticky_id.clear();
         self.peer = self.conn_peer;
         self.limited = false;
@@ -576,6 +596,27 @@ impl Exchange {
                 out.extend_from_slice(b", ");
             }
             out.extend_from_slice(v);
+            found = true;
+        }
+        found
+    }
+
+    /// `$sent_http_<name>`: the `name` headers of the response sent to the
+    /// client, joined as [`Exchange::upstream_header`] joins them.
+    pub fn sent_header(&self, name: &[u8], out: &mut Vec<u8>) -> bool {
+        let mut found = false;
+        // The status line first, then "name: value\r\n" lines.
+        for l in self.sent_head.split(|&c| c == b'\n').skip(1) {
+            let Some(colon) = l.iter().position(|&c| c == b':') else {
+                continue;
+            };
+            if !l[..colon].eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if found {
+                out.extend_from_slice(b", ");
+            }
+            out.extend_from_slice(l[colon + 1..].trim_ascii());
             found = true;
         }
         found

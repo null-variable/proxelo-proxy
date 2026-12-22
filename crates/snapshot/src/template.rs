@@ -4,6 +4,51 @@
 //! the parts.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Variables whose values cost work on every connection or response even
+/// when unused: kept only once a template that reads them was parsed. The
+/// flags stay set for the life of the process.
+static USES: AtomicU8 = AtomicU8::new(0);
+const USES_SENT_HEADERS: u8 = 1;
+const USES_TCPINFO: u8 = 2;
+const USES_TLS_DETAILS: u8 = 4;
+
+/// Whether some template reads `$sent_http_*`: the response head sent to
+/// the client is then kept for it.
+pub fn uses_sent_headers() -> bool {
+    USES.load(Ordering::Relaxed) & USES_SENT_HEADERS != 0
+}
+
+/// Whether some template reads `$tcpinfo_*`: the client socket's TCP_INFO
+/// is then read for each request.
+pub fn uses_tcpinfo() -> bool {
+    USES.load(Ordering::Relaxed) & USES_TCPINFO != 0
+}
+
+/// Whether some template reads `$ssl_curve`, `$ssl_curves`, `$ssl_ciphers`,
+/// `$ssl_alpn_protocol` or `$ssl_session_id`: the handshake keeps them.
+pub fn uses_tls_details() -> bool {
+    USES.load(Ordering::Relaxed) & USES_TLS_DETAILS != 0
+}
+
+fn note_use(p: &Part) {
+    let bit = match p {
+        Part::SentHeader(_) => USES_SENT_HEADERS,
+        Part::Var(
+            Var::TcpinfoRtt | Var::TcpinfoRttvar | Var::TcpinfoSndCwnd | Var::TcpinfoRcvSpace,
+        ) => USES_TCPINFO,
+        Part::Var(
+            Var::SslCurve
+            | Var::SslCurves
+            | Var::SslCiphers
+            | Var::SslAlpnProtocol
+            | Var::SslSessionId,
+        ) => USES_TLS_DETAILS,
+        _ => return,
+    };
+    USES.fetch_or(bit, Ordering::Relaxed);
+}
 
 /// A variable whose value comes from the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +189,36 @@ pub enum Var {
     /// one the response sets, as the name, `=` and 32 hex digits.
     UidGot,
     UidSet,
+    /// `$hostname`, `$nginx_version` (the proxy's version) and `$pid`.
+    Hostname,
+    NginxVersion,
+    Pid,
+    /// `$pipe`: "p" for a request read after the previous one's bytes
+    /// already arrived, "." otherwise.
+    Pipe,
+    /// `$request_completion`: "OK" once the response went out whole.
+    RequestCompletion,
+    /// `$tcpinfo_rtt`, `$tcpinfo_rttvar` (microseconds), `$tcpinfo_snd_cwnd`
+    /// (segments) and `$tcpinfo_rcv_space` (bytes) of the client socket;
+    /// empty over QUIC.
+    TcpinfoRtt,
+    TcpinfoRttvar,
+    TcpinfoSndCwnd,
+    TcpinfoRcvSpace,
+    /// `$ssl_curve`: the key exchange group; `$ssl_curves` and
+    /// `$ssl_ciphers`: what the client offered, colon separated.
+    SslCurve,
+    SslCurves,
+    SslCiphers,
+    SslAlpnProtocol,
+    SslSessionId,
+    /// `$ssl_client_fingerprint`: SHA-1 of the client certificate, in hex.
+    SslClientFingerprint,
+    SslClientVStart,
+    SslClientVEnd,
+    /// `$ssl_client_v_remain`: whole days until the client certificate
+    /// expires, 0 within the last day.
+    SslClientVRemain,
     /// `$0`..`$9`: groups of the last regex that matched.
     Capture(u8),
 }
@@ -159,6 +234,9 @@ pub enum Part {
     /// `$upstream_http_<name>`: a header of the upstream response, with the
     /// lowercase name using `-`.
     UpstreamHeader(Box<[u8]>),
+    /// `$sent_http_<name>`: a header of the response sent to the client,
+    /// with the lowercase name using `-`; empty before the head went out.
+    SentHeader(Box<[u8]>),
     /// `$upstream_cookie_<name>`: a cookie the upstream response sets.
     UpstreamCookie(Box<[u8]>),
     /// `$cookie_<name>`.
@@ -257,6 +335,7 @@ impl Template {
             if !lit.is_empty() {
                 parts.push(Part::Lit(std::mem::take(&mut lit).into()));
             }
+            note_use(&var);
             parts.push(var);
         }
         if !lit.is_empty() {
@@ -289,10 +368,12 @@ pub fn variable(name: &str, lookups: &[crate::Lookup]) -> Option<Part> {
     if let [d @ b'0'..=b'9'] = name.as_bytes() {
         return Some(Part::Var(Var::Capture(d - b'0')));
     }
-    var(name).or_else(|| {
+    let p = var(name).or_else(|| {
         let i = lookups.iter().position(|l| &*l.name == name)?;
         Some(Part::Lookup(i as u32))
-    })
+    })?;
+    note_use(&p);
+    Some(p)
 }
 
 /// Whether `name` is a built-in variable, which a lookup cannot redefine.
@@ -392,6 +473,24 @@ fn var(name: &str) -> Option<Part> {
         "oidc_email" => Var::OidcEmail,
         "uid_got" => Var::UidGot,
         "uid_set" => Var::UidSet,
+        "hostname" => Var::Hostname,
+        "nginx_version" => Var::NginxVersion,
+        "pid" => Var::Pid,
+        "pipe" => Var::Pipe,
+        "request_completion" => Var::RequestCompletion,
+        "tcpinfo_rtt" => Var::TcpinfoRtt,
+        "tcpinfo_rttvar" => Var::TcpinfoRttvar,
+        "tcpinfo_snd_cwnd" => Var::TcpinfoSndCwnd,
+        "tcpinfo_rcv_space" => Var::TcpinfoRcvSpace,
+        "ssl_curve" => Var::SslCurve,
+        "ssl_curves" => Var::SslCurves,
+        "ssl_ciphers" => Var::SslCiphers,
+        "ssl_alpn_protocol" => Var::SslAlpnProtocol,
+        "ssl_session_id" => Var::SslSessionId,
+        "ssl_client_fingerprint" => Var::SslClientFingerprint,
+        "ssl_client_v_start" => Var::SslClientVStart,
+        "ssl_client_v_end" => Var::SslClientVEnd,
+        "ssl_client_v_remain" => Var::SslClientVRemain,
         _ => {
             let header = |h: &str| -> Box<[u8]> {
                 h.bytes()
@@ -409,6 +508,9 @@ fn var(name: &str) -> Option<Part> {
                 .filter(|h| !h.is_empty())
             {
                 return Some(Part::UpstreamHeader(header(h)));
+            }
+            if let Some(h) = name.strip_prefix("sent_http_").filter(|h| !h.is_empty()) {
+                return Some(Part::SentHeader(header(h)));
             }
             if let Some(c) = name
                 .strip_prefix("upstream_cookie_")

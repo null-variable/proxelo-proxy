@@ -1,7 +1,8 @@
 //! The few OpenSSL calls the `openssl` crate has no safe API for: session
 //! lifetime, session ticket keys, revocation lists, client session
 //! resumption, configuration commands, certificate compression, OCSP
-//! times, early data, server session caches and ECH. Everything else uses
+//! times, early data, server session caches, ECH and what the client
+//! offered (groups and cipher suites). Everything else uses
 //! the `openssl` crate directly.
 
 use std::ffi::{CString, c_char, c_int, c_long, c_uchar, c_uint, c_void};
@@ -55,6 +56,8 @@ unsafe extern "C" {
         buf: *mut libc::c_char,
         bsize: libc::size_t,
     ) -> ffi::OSSL_PARAM;
+    fn SSL_group_to_name(s: *mut ffi::SSL, id: c_int) -> *const c_char;
+    fn SSL_CIPHER_find(s: *mut ffi::SSL, ptr: *const c_uchar) -> *const ffi::SSL_CIPHER;
 }
 
 // SSL_OP_NO_ANTI_REPLAY.
@@ -492,6 +495,122 @@ mod ech {
             (status, name)
         }
     }
+}
+
+// SSL_ctrl commands: SSL_get1_groups, SSL_get0_raw_cipherlist and
+// SSL_get_negotiated_group.
+const CTRL_GET_GROUPS: c_int = 90;
+const CTRL_GET_RAW_CIPHERLIST: c_int = 110;
+const CTRL_GET_NEGOTIATED_GROUP: c_int = 134;
+// A group OpenSSL has no NID for, by its TLS ID in the low 16 bits.
+const NID_UNKNOWN: c_int = 0x0100_0000;
+
+/// The name of group `nid` as nginx gives it: OpenSSL's short name, the
+/// TLS name of a group without a NID (X25519MLKEM768), or the TLS ID in
+/// hex.
+///
+/// # Safety
+/// `ssl` is a live connection.
+unsafe fn push_group(ssl: *mut ffi::SSL, nid: c_int, out: &mut Vec<u8>) {
+    // SAFETY: both return static strings or null.
+    let name = unsafe {
+        if nid & NID_UNKNOWN == 0 {
+            ffi::OBJ_nid2sn(nid)
+        } else {
+            SSL_group_to_name(ssl, nid)
+        }
+    };
+    if name.is_null() {
+        push_hex_id(out, (nid & 0xffff) as u16);
+    } else {
+        // SAFETY: a NUL-terminated static string.
+        out.extend_from_slice(unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes());
+    }
+}
+
+fn push_hex_id(out: &mut Vec<u8>, id: u16) {
+    use std::io::Write as _;
+    _ = write!(out, "0x{id:04x}");
+}
+
+/// nginx $ssl_curve: the key exchange group of the handshake; empty
+/// without one.
+pub fn negotiated_group(ssl: &SslRef) -> Box<[u8]> {
+    let mut out = Vec::new();
+    // SAFETY: SSL_get_negotiated_group reads the connection's state.
+    unsafe {
+        let nid = ffi::SSL_ctrl(
+            ssl.as_ptr(),
+            CTRL_GET_NEGOTIATED_GROUP,
+            0,
+            std::ptr::null_mut(),
+        );
+        if nid > 0 {
+            push_group(ssl.as_ptr(), nid as c_int, &mut out);
+        }
+    }
+    out.into()
+}
+
+/// nginx $ssl_curves: the groups the client offered, colon separated.
+pub fn peer_groups(ssl: &SslRef) -> Box<[u8]> {
+    let mut out = Vec::new();
+    // SAFETY: SSL_get1_groups with a null list returns the count, then
+    // fills `nids`, which has room for that many.
+    unsafe {
+        let n = ffi::SSL_ctrl(ssl.as_ptr(), CTRL_GET_GROUPS, 0, std::ptr::null_mut());
+        if n <= 0 {
+            return out.into();
+        }
+        let mut nids = vec![0 as c_int; n as usize];
+        let got = ffi::SSL_ctrl(ssl.as_ptr(), CTRL_GET_GROUPS, 0, nids.as_mut_ptr().cast());
+        for (i, &nid) in nids.iter().take(got.max(0) as usize).enumerate() {
+            if i > 0 {
+                out.push(b':');
+            }
+            push_group(ssl.as_ptr(), nid, &mut out);
+        }
+    }
+    out.into()
+}
+
+/// nginx $ssl_ciphers: the cipher suites the client offered, colon
+/// separated, with those OpenSSL does not know in hex.
+pub fn peer_ciphers(ssl: &SslRef) -> Box<[u8]> {
+    let mut out = Vec::new();
+    // SAFETY: SSL_get0_raw_cipherlist points `raw` at the ClientHello's
+    // list, kept by the connection, and returns its length; SSL_CIPHER_find
+    // reads two bytes of it and returns a static cipher or null.
+    unsafe {
+        let mut raw: *const c_uchar = std::ptr::null();
+        let len = ffi::SSL_ctrl(
+            ssl.as_ptr(),
+            CTRL_GET_RAW_CIPHERLIST,
+            0,
+            (&raw mut raw).cast(),
+        );
+        if len <= 0 || raw.is_null() {
+            return out.into();
+        }
+        let list = std::slice::from_raw_parts(raw, len as usize);
+        for (i, id) in list.as_chunks::<2>().0.iter().enumerate() {
+            if i > 0 {
+                out.push(b':');
+            }
+            let c = SSL_CIPHER_find(ssl.as_ptr(), id.as_ptr());
+            let name = if c.is_null() {
+                std::ptr::null()
+            } else {
+                ffi::SSL_CIPHER_get_name(c)
+            };
+            if name.is_null() {
+                push_hex_id(&mut out, u16::from_be_bytes([id[0], id[1]]));
+            } else {
+                out.extend_from_slice(std::ffi::CStr::from_ptr(name).to_bytes());
+            }
+        }
+    }
+    out.into()
 }
 
 /// Whether this OpenSSL has ECH (4.0 and newer).

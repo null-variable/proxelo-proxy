@@ -293,18 +293,22 @@ impl Server {
             .handshake_data()
             .and_then(|d| d.downcast::<Handshake>().ok());
         let cipher = hs.as_ref().map_or("", |d| suite_name(d.suite));
+        let mut info = TlsInfo {
+            protocol: "TLSv1.3",
+            cipher,
+            ..TlsInfo::default()
+        };
+        if let Some(h) = &hs
+            && proxelo_snapshot::uses_tls_details()
+        {
+            h.details(&mut info);
+        }
         let hs = hs.map(|d| d.data);
         let hq = hs.as_ref().and_then(|d| d.protocol.as_deref()) == Some(HQ);
-        let server_name: Box<[u8]> = hs
+        info.server_name = hs
             .and_then(|d| d.server_name)
             .map(|n| n.to_ascii_lowercase().into_bytes().into())
             .unwrap_or_default();
-        let info = TlsInfo {
-            protocol: "TLSv1.3",
-            cipher,
-            server_name,
-            ..TlsInfo::default()
-        };
         let local = conn
             .local_ip()
             .map_or(addr, |ip| SocketAddr::new(ip, addr.port()));
@@ -745,20 +749,168 @@ impl quinn::crypto::ServerConfig for SuiteConfig {
         Box::new(SuiteSession {
             inner: Arc::clone(&self.0).start_session(version, params),
             suite: 0,
+            group: 0,
+            hello: None,
         })
     }
 }
 
-/// A connection's handshake data with its cipher suite.
+/// A connection's handshake data with its cipher suite, key exchange
+/// group and what the client offered.
 struct Handshake {
     data: Box<quinn::crypto::rustls::HandshakeData>,
     suite: u16,
+    group: u16,
+    hello: Option<Arc<Offered>>,
+}
+
+/// The cipher suites and groups of a ClientHello, as TLS IDs.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Offered {
+    suites: Vec<u16>,
+    groups: Vec<u16>,
 }
 
 struct SuiteSession {
     inner: Box<dyn quinn::crypto::Session>,
-    /// The ServerHello's cipher suite; 0 before it is written.
+    /// The ServerHello's cipher suite and key share group; 0 before it is
+    /// written.
     suite: u16,
+    group: u16,
+    /// What the ClientHello offered, kept when a template reads it.
+    hello: Option<Arc<Offered>>,
+}
+
+/// The cipher suites and supported groups of a ClientHello at the start of
+/// `hs`: type 1, a 3-byte length, the legacy version, 32 bytes of random,
+/// the session ID, the suites, compression methods and extensions.
+fn client_hello_offers(hs: &[u8]) -> Option<Offered> {
+    let u16_at = |b: &[u8], i: usize| Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]));
+    if *hs.first()? != 1 {
+        return None;
+    }
+    let mut at = 38;
+    at += 1 + usize::from(*hs.get(at)?);
+    let n = usize::from(u16_at(hs, at)?);
+    let suites = hs.get(at + 2..at + 2 + n)?;
+    at += 2 + n;
+    at += 1 + usize::from(*hs.get(at)?);
+    let ext_len = usize::from(u16_at(hs, at)?);
+    let mut ext = hs.get(at + 2..at + 2 + ext_len)?;
+    let mut offered = Offered {
+        suites: suites
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect(),
+        groups: Vec::new(),
+    };
+    while ext.len() >= 4 {
+        let kind = u16_at(ext, 0)?;
+        let len = usize::from(u16_at(ext, 2)?);
+        let data = ext.get(4..4 + len)?;
+        // supported_groups: a 2-byte length, then the groups.
+        if kind == 10 {
+            let n = usize::from(u16_at(data, 0)?);
+            offered.groups = data
+                .get(2..2 + n)?
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_be_bytes(c))
+                .collect();
+        }
+        ext = &ext[4 + len..];
+    }
+    Some(offered)
+}
+
+/// The key share group of a ServerHello at the start of `hs`: its
+/// key_share extension (51) holds the group first.
+fn server_hello_group(hs: &[u8]) -> Option<u16> {
+    let u16_at = |i: usize| Some(u16::from_be_bytes([*hs.get(i)?, *hs.get(i + 1)?]));
+    if *hs.first()? != 2 {
+        return None;
+    }
+    let mut at = 38;
+    at += 1 + usize::from(*hs.get(at)?);
+    // The suite and the compression method.
+    at += 3;
+    let end = at + 2 + usize::from(u16_at(at)?);
+    at += 2;
+    while at + 4 <= end {
+        let kind = u16_at(at)?;
+        let len = usize::from(u16_at(at + 2)?);
+        if kind == 51 {
+            return u16_at(at + 4);
+        }
+        at += 4 + len;
+    }
+    None
+}
+
+/// The OpenSSL name of a TLS group, as $ssl_curve and $ssl_curves give
+/// them for TCP connections; others in hex.
+fn push_group_name(out: &mut Vec<u8>, id: u16) {
+    let name: &[u8] = match id {
+        0x0017 => b"prime256v1",
+        0x0018 => b"secp384r1",
+        0x0019 => b"secp521r1",
+        0x001d => b"X25519",
+        0x001e => b"X448",
+        0x0100 => b"ffdhe2048",
+        0x0101 => b"ffdhe3072",
+        0x0102 => b"ffdhe4096",
+        0x0103 => b"ffdhe6144",
+        0x0104 => b"ffdhe8192",
+        0x0200 => b"MLKEM512",
+        0x0201 => b"MLKEM768",
+        0x0202 => b"MLKEM1024",
+        0x11eb => b"SecP256r1MLKEM768",
+        0x11ec => b"X25519MLKEM768",
+        0x11ed => b"SecP384r1MLKEM1024",
+        _ => {
+            _ = std::io::Write::write_fmt(out, format_args!("0x{id:04x}"));
+            return;
+        }
+    };
+    out.extend_from_slice(name);
+}
+
+/// The OpenSSL name of a cipher suite a QUIC client may offer; others in
+/// hex, as $ssl_ciphers gives suites OpenSSL does not know.
+fn push_suite_name(out: &mut Vec<u8>, id: u16) {
+    match suite_name(id) {
+        "" => _ = std::io::Write::write_fmt(out, format_args!("0x{id:04x}")),
+        n => out.extend_from_slice(n.as_bytes()),
+    }
+}
+
+impl Handshake {
+    /// Fills what a template may read of the handshake into `info`.
+    fn details(&self, info: &mut TlsInfo) {
+        let mut g = Vec::new();
+        if self.group != 0 {
+            push_group_name(&mut g, self.group);
+        }
+        info.group = g.into();
+        info.alpn = self.data.protocol.clone().unwrap_or_default().into();
+        if let Some(h) = &self.hello {
+            let list = |ids: &[u16], push: fn(&mut Vec<u8>, u16)| -> Box<[u8]> {
+                let mut out = Vec::new();
+                for (i, &id) in ids.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b':');
+                    }
+                    push(&mut out, id);
+                }
+                out.into()
+            };
+            info.peer_groups = list(&h.groups, push_group_name);
+            info.peer_ciphers = list(&h.suites, push_suite_name);
+        }
+    }
 }
 
 /// The cipher suite of a ServerHello at the start of `hs`: type 2, a
@@ -798,6 +950,8 @@ impl quinn::crypto::Session for SuiteSession {
         Some(Box::new(Handshake {
             data,
             suite: self.suite,
+            group: self.group,
+            hello: self.hello.clone(),
         }))
     }
 
@@ -823,6 +977,15 @@ impl quinn::crypto::Session for SuiteSession {
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, quinn_proto::TransportError> {
+        // The ClientHello is the first handshake data; quinn hands it over
+        // whole.
+        if self.hello.is_none()
+            && self.suite == 0
+            && proxelo_snapshot::uses_tls_details()
+            && let Some(o) = client_hello_offers(buf)
+        {
+            self.hello = Some(Arc::new(o));
+        }
         self.inner.read_handshake(buf)
     }
 
@@ -842,6 +1005,7 @@ impl quinn::crypto::Session for SuiteSession {
             && let Some(s) = server_hello_suite(&buf[from..])
         {
             self.suite = s;
+            self.group = server_hello_group(&buf[from..]).unwrap_or(0);
         }
         keys
     }
@@ -874,6 +1038,57 @@ impl quinn::crypto::Session for SuiteSession {
 #[cfg(test)]
 mod suite_tests {
     use super::*;
+
+    /// A ClientHello offering two suites and two groups, then ALPN.
+    #[test]
+    fn client_hello_offers_reads_suites_and_groups() {
+        let mut hs = vec![1, 0, 0, 0, 3, 3];
+        hs.extend_from_slice(&[0; 32]);
+        hs.push(0);
+        hs.extend_from_slice(&[0, 4, 0x13, 0x01, 0x0a, 0x0a]);
+        hs.extend_from_slice(&[1, 0]);
+        let groups = [0, 10, 0, 6, 0, 4, 0x11, 0xec, 0, 0x1d];
+        let alpn = [0, 16, 0, 5, 0, 3, 2, b'h', b'3'];
+        hs.extend_from_slice(&[0, (groups.len() + alpn.len()) as u8]);
+        hs.extend_from_slice(&groups);
+        hs.extend_from_slice(&alpn);
+        let o = client_hello_offers(&hs).unwrap();
+        assert_eq!(o.suites, [0x1301, 0x0a0a]);
+        assert_eq!(o.groups, [0x11ec, 0x001d]);
+        let h = Handshake {
+            data: Box::new(quinn::crypto::rustls::HandshakeData {
+                protocol: Some(b"h3".to_vec()),
+                server_name: None,
+            }),
+            suite: 0x1301,
+            group: 0x11ec,
+            hello: Some(Arc::new(o)),
+        };
+        let mut info = TlsInfo::default();
+        h.details(&mut info);
+        assert_eq!(&*info.group, b"X25519MLKEM768");
+        assert_eq!(&*info.peer_groups, b"X25519MLKEM768:X25519");
+        assert_eq!(&*info.peer_ciphers, b"TLS_AES_128_GCM_SHA256:0x0a0a");
+        assert_eq!(&*info.alpn, b"h3");
+        // Cut short anywhere: nothing.
+        for n in 0..hs.len() - alpn.len() - 1 {
+            assert!(client_hello_offers(&hs[..n]).is_none(), "{n}");
+        }
+    }
+
+    #[test]
+    fn server_hello_group_reads_the_key_share() {
+        let mut hs = vec![2, 0, 0, 0, 3, 3];
+        hs.extend_from_slice(&[0; 32]);
+        hs.push(0);
+        hs.extend_from_slice(&[0x13, 0x01, 0]);
+        // supported_versions, then key_share with group X25519.
+        let ext = [0, 43, 0, 2, 3, 4, 0, 51, 0, 4, 0, 0x1d, 0, 0];
+        hs.extend_from_slice(&[0, ext.len() as u8]);
+        hs.extend_from_slice(&ext);
+        assert_eq!(server_hello_group(&hs), Some(0x1d));
+        assert_eq!(server_hello_group(&hs[..hs.len() - 4]), None);
+    }
 
     #[test]
     fn server_hello_suite_reads_past_the_session_id() {

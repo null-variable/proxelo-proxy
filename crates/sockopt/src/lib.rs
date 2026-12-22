@@ -1,6 +1,7 @@
 //! The listening socket options socket2 has no API for: TCP Fast Open
 //! (nginx listen fastopen=) and Linux deferred accept (listen deferred);
-//! and the host name, as nginx reads it for $hostname and mail greetings.
+//! and the host name, as nginx reads it for $hostname and mail greetings;
+//! and a connection's TCP_INFO, for $tcpinfo_*.
 
 use std::io;
 use std::os::fd::AsRawFd;
@@ -90,6 +91,80 @@ pub fn deferred(fd: &impl AsRawFd) -> io::Result<u32> {
     get_int(fd, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT).map(|v| u32::try_from(v).unwrap_or(0))
 }
 
+/// What nginx's $tcpinfo_* variables give of a TCP connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcpInfo {
+    /// Smoothed round trip time and its variation, in microseconds.
+    pub rtt: u32,
+    pub rttvar: u32,
+    /// The congestion window, in segments.
+    pub snd_cwnd: u32,
+    /// The receive space (Linux) or window (macOS), in bytes.
+    pub rcv_space: u32,
+}
+
+/// Linux: TCP_INFO of a connected socket.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn tcp_info(fd: &impl AsRawFd) -> io::Result<TcpInfo> {
+    // SAFETY: tcp_info is plain data; zeroed is a valid value.
+    let mut ti: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::tcp_info>() as libc::socklen_t;
+    // SAFETY: the buffer is a tcp_info and `len` its size; the kernel
+    // writes at most `len` bytes.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&raw mut ti).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(TcpInfo {
+        rtt: ti.tcpi_rtt,
+        rttvar: ti.tcpi_rttvar,
+        snd_cwnd: ti.tcpi_snd_cwnd,
+        rcv_space: ti.tcpi_rcv_space,
+    })
+}
+
+/// macOS: TCP_CONNECTION_INFO, whose times are in milliseconds and whose
+/// window is in bytes, converted to TCP_INFO's units.
+#[cfg(target_os = "macos")]
+pub fn tcp_info(fd: &impl AsRawFd) -> io::Result<TcpInfo> {
+    // SAFETY: tcp_connection_info is plain data; zeroed is a valid value.
+    let mut ti: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::tcp_connection_info>() as libc::socklen_t;
+    // SAFETY: as for TCP_INFO above.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONNECTION_INFO,
+            (&raw mut ti).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(TcpInfo {
+        rtt: ti.tcpi_srtt.saturating_mul(1000),
+        rttvar: ti.tcpi_rttvar.saturating_mul(1000),
+        snd_cwnd: ti.tcpi_snd_cwnd / ti.tcpi_maxseg.max(1),
+        rcv_space: ti.tcpi_rcv_wnd,
+    })
+}
+
+/// Elsewhere there is no TCP_INFO, as in nginx without NGX_HAVE_TCP_INFO.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+pub fn tcp_info(_fd: &impl AsRawFd) -> io::Result<TcpInfo> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// The host name, lowercased as nginx stores it.
 pub fn hostname() -> io::Result<String> {
     let mut buf = [0u8; 256];
@@ -125,6 +200,16 @@ mod tests {
         assert!(deferred(&l).unwrap() >= 1);
         set_deferred(&l, false).unwrap();
         assert_eq!(deferred(&l).unwrap(), 0);
+    }
+
+    #[test]
+    fn tcp_info_of_a_connection() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (_s, _) = l.accept().unwrap();
+        let ti = tcp_info(&c).unwrap();
+        assert!(ti.snd_cwnd > 0, "{ti:?}");
+        assert!(ti.rcv_space > 0, "{ti:?}");
     }
 
     #[test]

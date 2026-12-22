@@ -4767,7 +4767,14 @@ fn proxy_deadlines() {
         }
         r
     };
-    let (_, addr) = start(&snapshot(
+    let dir = std::env::temp_dir().join(format!("pxdeadline-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let logged = |mut r: Route| {
+        r.access_log = Some(0);
+        r
+    };
+    let mut snap = snapshot(
         vec![
             timed("/head/", 0, 150, 0),
             timed("/request/", 0, 0, 150),
@@ -4780,9 +4787,9 @@ fn proxy_deadlines() {
                 {
                     p.no_buffering = true;
                 }
-                r
+                logged(r)
             },
-            timed("/roomy/", 0, 2000, 2000),
+            logged(timed("/roomy/", 0, 2000, 2000)),
         ],
         // Two targets that one failure takes down, were it counted.
         vec![
@@ -4793,7 +4800,14 @@ fn proxy_deadlines() {
             },
             upstream(&[body_late], 0),
         ],
-    ));
+    );
+    // $request_completion: the response cut off is not complete.
+    snap.access_logs = vec![ir::AccessLog {
+        path: dir.join("a.log").to_string_lossy().into_owned(),
+        format: "$uri [$request_completion]".into(),
+        ..Default::default()
+    }];
+    let (_, addr) = start(&snap);
     let host = "Host: example.com\r\n";
     // A deadline is no failure of the targets, which stay up, and no
     // other target is tried.
@@ -4823,6 +4837,19 @@ fn proxy_deadlines() {
     let (h, b) = get(addr, &format!("GET /roomy/ HTTP/1.1\r\n{host}\r\n"));
     assert_eq!(status(&h), 200, "{h}");
     assert_eq!(b, b"ok");
+    let mut lines = Vec::new();
+    for _ in 0..100 {
+        if let Ok(s) = std::fs::read_to_string(dir.join("a.log"))
+            && s.lines().count() >= 2
+        {
+            lines = s.lines().map(String::from).collect();
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    lines.sort();
+    assert_eq!(lines, ["/roomy/ [OK]", "/streamed/ [-]"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Mirror copies that start in a route keep the original's URI; a share
@@ -4870,4 +4897,109 @@ fn mirror_routes() {
     let mut bad = snap.clone();
     bad.sites[0].routes[0].mirror.as_mut().unwrap().routes[0].named = 5;
     assert!(proxelo_snapshot::validate(&bad).is_err());
+}
+
+/// The connection and process variables a diagnostic page shows, and the
+/// response ones an access log reads: $sent_http_* of the head that went
+/// out, $request_completion and $pipe.
+#[test]
+fn diagnostic_variables() {
+    use path_match::Kind::Prefix;
+    let dir = std::env::temp_dir().join(format!("pxdiag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = echo("app");
+    let mut wtf = route(
+        Prefix,
+        "/wtf",
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: "host=$hostname v=$nginx_version pid=$pid pipe=$pipe \
+                   rtt=$tcpinfo_rtt cwnd=$tcpinfo_snd_cwnd space=$tcpinfo_rcv_space \
+                   var=$tcpinfo_rttvar done=[$request_completion] \
+                   curve=[$ssl_curve$ssl_curves$ssl_ciphers$ssl_alpn_protocol$ssl_session_id] \
+                   cert=[$ssl_client_fingerprint$ssl_client_v_start$ssl_client_v_end$ssl_client_v_remain]"
+                .into(),
+        }),
+    );
+    wtf.access_log = Some(0);
+    let mut app_route = route(Prefix, "/app/", proxy(0));
+    app_route.access_log = Some(0);
+    let mut snap = snapshot(vec![wtf, app_route], vec![upstream(&[app.addr], 0)]);
+    snap.access_logs = vec![ir::AccessLog {
+        path: dir.join("a.log").to_string_lossy().into_owned(),
+        format: "$uri|$sent_http_content_type|$sent_http_content_length|$sent_http_x_none|\
+                 $request_completion|$pipe|${status}"
+            .into(),
+        ..Default::default()
+    }];
+    let (_server, addr) = start(&snap);
+
+    let (h, b) = get(
+        addr,
+        "GET /wtf HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status(&h), 200, "{h}");
+    let b = String::from_utf8(b).unwrap();
+    let field = |k: &str| {
+        b.split(' ')
+            .find_map(|f| f.strip_prefix(&format!("{k}=")))
+            .unwrap_or_else(|| panic!("{k} in {b}"))
+            .to_owned()
+    };
+    assert_eq!(field("host"), proxelo_sockopt::hostname().unwrap(), "{b}");
+    assert_eq!(field("v"), env!("CARGO_PKG_VERSION"));
+    assert_eq!(field("pid"), std::process::id().to_string());
+    assert_eq!(field("pipe"), ".");
+    // TCP_INFO of the client connection: a congestion window and receive
+    // space; the round trip may round to 0 on loopback.
+    for k in ["cwnd", "space"] {
+        assert!(field(k).parse::<u32>().unwrap() > 0, "{k}: {b}");
+    }
+    for k in ["rtt", "var"] {
+        field(k).parse::<u32>().unwrap();
+    }
+    // Not complete while the response is still being made; no TLS.
+    assert_eq!(field("done"), "[]");
+    assert_eq!(field("curve"), "[]");
+    assert_eq!(field("cert"), "[]");
+
+    // Two requests in one write: the second is pipelined.
+    let mut c = client(addr);
+    c.write_all(
+        b"GET /app/1 HTTP/1.1\r\nHost: example.com\r\n\r\n\
+          GET /app/2 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let (h, _) = read_response(&mut c);
+        assert_eq!(status(&h), 200, "{h}");
+    }
+
+    let log = dir.join("a.log");
+    let mut lines = Vec::new();
+    for _ in 0..100 {
+        if let Ok(s) = std::fs::read_to_string(&log)
+            && s.lines().count() >= 3
+        {
+            lines = s.lines().map(String::from).collect();
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    lines.sort();
+    // The upstream sends no Content-Type: none went out.
+    // nginx sends $proxy_host as the Host.
+    let echo_len = |p: &str| format!("app GET {p} HTTP/1.1 host={} body=", app.addr).len();
+    assert_eq!(
+        lines,
+        [
+            format!("/app/1|-|{}|-|OK|.|200", echo_len("/app/1")),
+            format!("/app/2|-|{}|-|OK|p|200", echo_len("/app/2")),
+            // A return's text is typed default_type.
+            format!("/wtf|application/octet-stream|{}|-|OK|.|200", b.len()),
+        ],
+        "{lines:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

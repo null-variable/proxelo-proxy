@@ -52,7 +52,9 @@ pub use runtime::{
     Stream, StreamContent, StreamRoute, SuccessRate, Target, TargetAddr, TimeMetric, Tracer,
     TryFiles, Upstream, UpstreamTls, Zones, alias_rest, discovered_key, parse_size, resolve_key,
 };
-pub use template::{Part, Template, Var, variable};
+pub use template::{
+    Part, Template, Var, uses_sent_headers, uses_tcpinfo, uses_tls_details, variable,
+};
 pub use wasm::{WasmFilter, WasmModule, hex};
 
 use prost::Message;
