@@ -214,6 +214,41 @@ pub struct ListenerTls {
     pub ech_keys: Box<[Box<str>]>,
     /// ssl_session_cache shared:NAME; empty: a cache per listener.
     pub session_cache_name: Box<str>,
+    /// Lowercase names served apart from each other: exact, `*.name` or ""
+    /// for every other name.
+    pub separate_names: Box<[Box<str>]>,
+}
+
+impl ListenerTls {
+    /// Whether `host` belongs to another of the separate names than the
+    /// connection's `sni` does. `host` must be lowercase with any port and
+    /// trailing dot removed, `sni` lowercase.
+    pub fn misdirected(&self, sni: &[u8], host: &[u8]) -> bool {
+        if self.separate_names.is_empty() || sni.is_empty() {
+            return false;
+        }
+        let sni = sni.strip_suffix(b".").unwrap_or(sni);
+        match self.separate_name(host) {
+            Some(n) => self.separate_name(sni) != Some(n),
+            // Nothing here serves the host: that is a 404.
+            None => false,
+        }
+    }
+
+    /// The most specific separate name covering `host`.
+    fn separate_name(&self, host: &[u8]) -> Option<usize> {
+        let rank = |name: &str| match name.strip_prefix('*') {
+            _ if name.is_empty() => Some(0),
+            Some(suffix) => (host.len() > suffix.len() && host.ends_with(suffix.as_bytes()))
+                .then_some(name.len()),
+            None => (name.as_bytes() == host).then_some(usize::MAX),
+        };
+        let names = self.separate_names.iter().enumerate();
+        names
+            .filter_map(|(i, n)| Some((rank(n)?, i)))
+            .max()
+            .map(|(_, i)| i)
+    }
 }
 
 /// ssl_stapling: fetch OCSP responses to staple.
@@ -1763,6 +1798,11 @@ pub(crate) fn listener_tls(t: &ir::ListenerTls) -> Result<ListenerTls, String> {
         early_data: t.early_data,
         ech_keys: t.ech_keys.iter().map(|k| k.as_str().into()).collect(),
         session_cache_name: t.session_cache_name.as_str().into(),
+        separate_names: t
+            .separate_names
+            .iter()
+            .map(|n| n.to_ascii_lowercase().into())
+            .collect(),
     })
 }
 

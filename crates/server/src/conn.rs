@@ -792,6 +792,11 @@ impl Conn {
             self.x.alt_svc.extend_from_slice(b"\"; ma=86400\r\n");
             self.x.reset_extra();
         }
+        if let (Some(t), Some(tls), Some(host)) = (&listener.tls, &self.x.tls, self.x.host())
+            && t.misdirected(&tls.server_name, host)
+        {
+            return self.page(421).await;
+        }
         let site_index = match listener.request_site(self.x.host()) {
             Ok(Some(site)) => site,
             Ok(None) => return self.page(404).await,

@@ -1606,3 +1606,62 @@ fn handshake_variables() {
         assert_eq!(field(&body, k), "", "{k}: {body}");
     }
 }
+
+#[test]
+fn misdirected_requests() {
+    let names = |names: &[&str]| ListenerTls {
+        default_certificate: Some(0),
+        separate_names: names.iter().map(|n| (*n).into()).collect(),
+        ..Default::default()
+    };
+    let other = || {
+        vec![Site {
+            listeners: vec![0],
+            hostnames: hosts(&["a.wild.org", "b.wild.org", "c.wild.org", "other.org"]),
+            certificates: vec![0],
+            routes: vec![ret("other")],
+            ..Default::default()
+        }]
+    };
+    let status = |addr, sni: Option<&str>, host: &str| {
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut s = ssl_for(&connector().build(), sni).connect(tcp).unwrap();
+        write!(
+            s,
+            "GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out.split(' ').nth(1).unwrap_or_default().to_owned()
+    };
+
+    let addr = tls_listener(
+        names(&["", "Example.com", "*.wild.org", "c.wild.org"]),
+        other(),
+    );
+    for (sni, host, want) in [
+        (Some("example.com"), "example.com", "200"),
+        (Some("example.com"), "EXAMPLE.com:443", "200"),
+        // Another name's, and one only "" covers.
+        (Some("example.com"), "a.wild.org", "421"),
+        (Some("example.com"), "other.org", "421"),
+        // The same wildcard, then a more specific name inside it.
+        (Some("a.wild.org"), "b.wild.org", "200"),
+        (Some("a.wild.org"), "c.wild.org", "421"),
+        (Some("c.wild.org"), "a.wild.org", "421"),
+        (Some("unknown.org"), "other.org", "200"),
+        (Some("unknown.org"), "example.com", "421"),
+        // Without SNI there is nothing to compare.
+        (None, "a.wild.org", "200"),
+    ] {
+        assert_eq!(status(addr, sni, host), want, "{sni:?} {host}");
+    }
+
+    // A host none of the names covers goes on to the sites.
+    let addr = tls_listener(names(&["example.com", "*.wild.org"]), other());
+    assert_eq!(status(addr, Some("example.com"), "other.org"), "200");
+    // No names, no check.
+    let addr = tls_listener(names(&[]), other());
+    assert_eq!(status(addr, Some("example.com"), "a.wild.org"), "200");
+}

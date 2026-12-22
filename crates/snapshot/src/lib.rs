@@ -593,6 +593,9 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
                 if t.early_data {
                     return field(format!("{at}.early_data"), "is only for HTTP listeners");
                 }
+                if !t.separate_names.is_empty() {
+                    return field(format!("{at}.separate_names"), "is only for HTTP listeners");
+                }
                 if t.default_certificate.is_none_or(|c| c as usize >= certs) {
                     return field(format!("{at}.default_certificate"), "no such certificate");
                 }
@@ -637,6 +640,16 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
         }
         if st.tls.as_ref().is_some_and(|t| t.early_data) {
             return field(format!("{at}.tls.early_data"), "is only for HTTP listeners");
+        }
+        if st
+            .tls
+            .as_ref()
+            .is_some_and(|t| !t.separate_names.is_empty())
+        {
+            return field(
+                format!("{at}.tls.separate_names"),
+                "is only for HTTP listeners",
+            );
         }
         // A stream rejecting every handshake needs no certificate.
         if let Some(t) = &st.tls
