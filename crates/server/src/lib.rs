@@ -25,6 +25,7 @@ mod fetch;
 mod filter;
 mod gateway;
 mod grpc;
+mod grpcweb;
 mod h2;
 mod h3;
 mod handoff;

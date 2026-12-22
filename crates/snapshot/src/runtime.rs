@@ -876,6 +876,8 @@ pub struct Proxy {
     pub unbuffered: bool,
     /// proxy_pass_trailers.
     pub pass_trailers: bool,
+    /// gRPC-Web requests are translated (grpc actions).
+    pub grpc_web: bool,
     /// proxy_pass with variables: the expanded host[:port][/uri]; the
     /// upstream is dynamic.
     pub target: Option<Arc<Template>>,
@@ -1658,6 +1660,7 @@ fn proxy(p: &ir::ProxyAction, target: Option<Arc<Template>>) -> Proxy {
         stream_body: p.no_request_buffering,
         unbuffered: p.no_buffering,
         pass_trailers: p.pass_trailers,
+        grpc_web: false,
         target,
     }
 }
@@ -2713,10 +2716,13 @@ impl SiteBuilder<'_> {
             }),
             Some(action::Kind::Grpc(g)) => Action::Grpc({
                 let p = g.proxy.as_ref().expect("validated");
-                proxy(
-                    p,
-                    self.target(&p.target, &format!("{at}.action.grpc.proxy.target"))?,
-                )
+                Proxy {
+                    grpc_web: g.web,
+                    ..proxy(
+                        p,
+                        self.target(&p.target, &format!("{at}.action.grpc.proxy.target"))?,
+                    )
+                }
             }),
             Some(action::Kind::Tunnel(t)) => Action::Tunnel({
                 let p = t.proxy.as_ref().expect("validated");

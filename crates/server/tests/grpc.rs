@@ -128,6 +128,7 @@ fn start_with(
                             bind: bind.into(),
                             ..Default::default()
                         }),
+                        web: true,
                     })),
                 }),
                 ..Default::default()
@@ -373,6 +374,7 @@ fn start_access(rt: &tokio::runtime::Handle, ups: &[SocketAddr], access: ir::Acc
                 action: Some(Action {
                     kind: Some(action::Kind::Grpc(GrpcAction {
                         proxy: Some(ProxyAction::default()),
+                        web: false,
                     })),
                 }),
                 access: Some(access),
@@ -400,4 +402,158 @@ fn start_access(rt: &tokio::runtime::Handle, ups: &[SocketAddr], access: ir::Acc
     listeners.apply(&server, built).unwrap();
     std::mem::forget(listeners);
     addr
+}
+
+/// An h2c upstream answering with its request's content type and body, then
+/// trailers; `/html` answers a page instead, `/only` trailers only.
+fn echo(rt: &tokio::runtime::Handle) -> SocketAddr {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let up = l.local_addr().unwrap();
+    rt.spawn(async move {
+        let l = tokio::net::TcpListener::from_std(l).unwrap();
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut c = h2::server::handshake(s).await.unwrap();
+                while let Some(Ok((req, mut respond))) = c.accept().await {
+                    tokio::spawn(async move {
+                        let path = req.uri().path().to_owned();
+                        let ct = req.headers()["content-type"].clone();
+                        let mut body = req.into_body();
+                        let mut got = Vec::new();
+                        while let Some(d) = body.data().await {
+                            got.extend_from_slice(&d.unwrap());
+                        }
+                        let resp = http::Response::builder().status(200);
+                        match path.as_str() {
+                            "/html" => {
+                                let r = resp.header("content-type", "text/html");
+                                let mut send =
+                                    respond.send_response(r.body(()).unwrap(), false).unwrap();
+                                send.send_data(Bytes::from_static(b"<p>"), true).unwrap();
+                            }
+                            "/only" => {
+                                let r = resp
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "12");
+                                respond.send_response(r.body(()).unwrap(), true).unwrap();
+                            }
+                            _ => {
+                                let r = resp
+                                    .header("content-type", "application/grpc+proto")
+                                    .header("x-got", ct);
+                                let mut send =
+                                    respond.send_response(r.body(()).unwrap(), false).unwrap();
+                                send.send_data(Bytes::from(got), false).unwrap();
+                                let mut t = http::HeaderMap::new();
+                                t.insert("grpc-status", "0".parse().unwrap());
+                                send.send_trailers(t).unwrap();
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    });
+    up
+}
+
+/// The head and the unchunked body of the answer to a POST.
+async fn post(addr: SocketAddr, path: &str, headers: &str, body: &[u8]) -> (String, Vec<u8>) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: example.com\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(body);
+    s.write_all(&req).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let i = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8(out[..i].to_vec()).unwrap().to_lowercase();
+    let mut rest = &out[i..];
+    if !head.contains("transfer-encoding: chunked") {
+        return (head, rest.to_vec());
+    }
+    let mut body = Vec::new();
+    loop {
+        let n = rest.windows(2).position(|w| w == b"\r\n").unwrap();
+        let len = usize::from_str_radix(std::str::from_utf8(&rest[..n]).unwrap(), 16).unwrap();
+        rest = &rest[n + 2..];
+        if len == 0 {
+            // What is left is the trailer section.
+            assert_eq!(rest, b"\r\n", "{:?}", String::from_utf8_lossy(rest));
+            return (head, body);
+        }
+        body.extend_from_slice(&rest[..len]);
+        rest = &rest[len + 2..];
+    }
+}
+
+/// gRPC-Web, binary and text: gRPC upstream, the trailers in the body.
+#[test]
+fn grpc_web() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt = workers.handle().clone();
+    let addr = start(&rt, &[echo(&rt)], &[]);
+    let message = b"\0\0\0\0\x02hi";
+    let trailers = b"\x80\0\0\0\x10grpc-status: 0\r\n";
+    let whole = [&message[..], &trailers[..]].concat();
+    let text = [STANDARD.encode(message), STANDARD.encode(trailers)].concat();
+    workers.block_on(async {
+        let ct = "Content-Type: application/grpc-web+proto\r\n";
+        let (head, body) = post(addr, "/s/m", ct, message).await;
+        assert!(
+            head.contains("content-type: application/grpc-web+proto\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("x-got: application/grpc+proto\r\n"), "{head}");
+        assert_eq!(body, whole);
+
+        // Text, the request in pieces padded on their own.
+        let sent = [
+            STANDARD.encode(&message[..5]),
+            STANDARD.encode(&message[5..]),
+        ]
+        .concat();
+        let ct = "Content-Type: application/grpc-web-text\r\n";
+        let (head, body) = post(addr, "/s/m", ct, sent.as_bytes()).await;
+        assert!(
+            head.contains("content-type: application/grpc-web-text+proto\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("x-got: application/grpc\r\n"), "{head}");
+        assert_eq!(String::from_utf8(body).unwrap(), text);
+
+        // Accept picks the response's format.
+        let both = "Content-Type: application/grpc-web\r\nAccept: application/grpc-web-text\r\n";
+        let (_, body) = post(addr, "/s/m", both, message).await;
+        assert_eq!(String::from_utf8(body).unwrap(), text);
+
+        let (head, _) = post(addr, "/s/m", ct, b"not base64!").await;
+        assert!(head.starts_with("http/1.1 400"), "{head}");
+
+        // An answer without gRPC is not touched; one of trailers only has
+        // them in its head.
+        let (head, body) = post(addr, "/html", ct, b"").await;
+        assert!(head.contains("content-type: text/html\r\n"), "{head}");
+        assert_eq!(body, b"<p>");
+        let (head, body) = post(addr, "/only", ct, b"").await;
+        assert!(
+            head.contains("content-type: application/grpc-web-text\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.contains("grpc-status: 12\r\n") && body.is_empty(),
+            "{head}"
+        );
+    });
 }

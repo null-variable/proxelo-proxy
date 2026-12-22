@@ -4,7 +4,8 @@
 //! read first (as nginx limits it with client_max_body_size), then the
 //! response streams back as an HTTP/1.1 chunked message whose trailer
 //! section carries the gRPC trailers, so the HTTP/2 front end can send them
-//! as trailers again.
+//! as trailers again. gRPC-Web requests are translated on the way
+//! ([`crate::grpcweb`]).
 
 use std::io;
 use std::pin::Pin;
@@ -21,6 +22,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::time::timeout;
 
 use crate::conn::{Conn, KeepAlive};
+use crate::grpcweb::Web;
 use crate::upstream::{Choice, ConnectError, Pool, State};
 use crate::{Active, headers, reply};
 
@@ -32,6 +34,15 @@ struct Chunked {
     at: usize,
     trailers: bool,
     done: bool,
+    /// The response is gRPC-Web: the trailers are a frame of the body.
+    web: Option<Web>,
+}
+
+fn push_chunk(out: &mut Vec<u8>, data: &[u8]) {
+    push_hex(out, data.len() as u64);
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
 }
 
 fn push_fields(out: &mut Vec<u8>, map: &HeaderMap) {
@@ -64,9 +75,18 @@ impl AsyncRead for Chunked {
             me.at = 0;
             if me.trailers {
                 let t = ready!(me.body.poll_trailers(cx)).map_err(io::Error::other)?;
-                me.pending.extend_from_slice(b"0\r\n");
-                if let Some(t) = t {
-                    push_fields(&mut me.pending, &t);
+                match (me.web, t) {
+                    (Some(web), t) => {
+                        let frame = Web::trailers(&t.unwrap_or_default());
+                        push_chunk(&mut me.pending, &web.encode(&frame));
+                        me.pending.extend_from_slice(b"0\r\n");
+                    }
+                    (None, t) => {
+                        me.pending.extend_from_slice(b"0\r\n");
+                        if let Some(t) = t {
+                            push_fields(&mut me.pending, &t);
+                        }
+                    }
                 }
                 me.pending.extend_from_slice(b"\r\n");
                 me.done = true;
@@ -76,10 +96,10 @@ impl AsyncRead for Chunked {
                 Some(Ok(data)) => {
                     let _ = me.body.flow_control().release_capacity(data.len());
                     if !data.is_empty() {
-                        push_hex(&mut me.pending, data.len() as u64);
-                        me.pending.extend_from_slice(b"\r\n");
-                        me.pending.extend_from_slice(&data);
-                        me.pending.extend_from_slice(b"\r\n");
+                        match me.web {
+                            Some(web) => push_chunk(&mut me.pending, &web.encode(&data)),
+                            None => push_chunk(&mut me.pending, &data),
+                        }
                     }
                 }
                 Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
@@ -229,6 +249,10 @@ impl Conn {
         if let Some(keep) = self.read_body().await {
             return Ok(keep);
         }
+        let web = p.grpc_web.then(|| Web::of(&self.x)).flatten();
+        if web.is_some_and(|w| w.text_body) {
+            self.gw_body = crate::grpcweb::decode(&self.gw_body).ok_or(400u16)?;
+        }
         // nginx grpc_pass passes the upstream's trailers (grpc-status).
         self.x.pass_trailers = true;
         let ups = &active.upstreams[p.upstream as usize];
@@ -286,7 +310,7 @@ impl Conn {
             };
             self.x.sent.upstream_connect = Some(started.elapsed().as_secs_f64());
             let req = self
-                .grpc_request(&ups.host, pool, route)
+                .grpc_request(&ups.host, pool, route, web.is_some())
                 .map_err(|()| 500u16)?;
             // The body was read in full, so the request can go again; once it
             // went out only when the method allows (grpc_next_upstream
@@ -343,6 +367,10 @@ impl Conn {
             self.sticky_cookie(active, p.upstream, i);
             // The response as an HTTP/1.1 head in `ubuf`.
             let end = body.is_end_stream();
+            // Only a gRPC answer is translated: another one, such as a load
+            // balancer's error page, goes on as it is.
+            let ctype = parts.headers.get(http::header::CONTENT_TYPE);
+            let web = web.and_then(|w| Some((w, w.content_type(ctype?.as_bytes())?)));
             let head = &mut self.gw_body;
             head.clear();
             head.extend_from_slice(b"HTTP/1.1 ");
@@ -354,9 +382,13 @@ impl Conn {
                 if name == http::header::CONTENT_LENGTH && !end {
                     continue;
                 }
+                let value = match &web {
+                    Some((_, t)) if name == http::header::CONTENT_TYPE => t,
+                    _ => value.as_bytes(),
+                };
                 head.extend_from_slice(name.as_str().as_bytes());
                 head.extend_from_slice(b": ");
-                head.extend_from_slice(value.as_bytes());
+                head.extend_from_slice(value);
                 head.extend_from_slice(b"\r\n");
             }
             if end {
@@ -388,6 +420,7 @@ impl Conn {
                 at: 0,
                 trailers: false,
                 done: end,
+                web: web.map(|(w, _)| w),
             };
             let relayed =
                 crate::upstream::until(deadline, self.relay(&mut rd, route, p.read_timeout)).await;
@@ -414,8 +447,15 @@ impl Conn {
 
     /// The request for the upstream: the client's headers without
     /// connection-specific ones, the route's request headers, and TE:
-    /// trailers, as nginx's grpc module sends.
-    fn grpc_request(&mut self, host: &str, pool: &Pool, route: &Route) -> Result<Request<()>, ()> {
+    /// trailers, as nginx's grpc module sends. With `web` the client's
+    /// Content-Type is gRPC-Web's and becomes gRPC's.
+    fn grpc_request(
+        &mut self,
+        host: &str,
+        pool: &Pool,
+        route: &Route,
+        web: bool,
+    ) -> Result<Request<()>, ()> {
         let mut path = std::mem::take(&mut self.x.scratch);
         path.clear();
         if self.x.uri_changed {
@@ -462,9 +502,19 @@ impl Conn {
             {
                 continue;
             }
+            let mut value = std::borrow::Cow::Borrowed(h.value.get(&self.x.head));
+            if web {
+                // Accept names a format only this hop speaks.
+                if name.eq_ignore_ascii_case(b"accept") {
+                    continue;
+                }
+                if name.eq_ignore_ascii_case(b"content-type") {
+                    value = crate::grpcweb::upstream_type(&value).into();
+                }
+            }
             let (Ok(n), Ok(v)) = (
                 HeaderName::from_bytes(name),
-                HeaderValue::from_bytes(h.value.get(&self.x.head)),
+                HeaderValue::from_bytes(&value),
             ) else {
                 continue;
             };
