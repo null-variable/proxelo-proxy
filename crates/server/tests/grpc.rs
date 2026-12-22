@@ -275,3 +275,129 @@ fn bind_local_address() {
     }
     assert_eq!(seen.load(Ordering::SeqCst), 2);
 }
+
+/// The forward auth's headers reach a gRPC upstream in place of the
+/// client's.
+#[test]
+fn forward_auth_headers() {
+    use std::io::{Read as _, Write as _};
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt = workers.handle().clone();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let auth = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-User: alice\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    // Answers with the x-user and x-role values it got.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let up = l.local_addr().unwrap();
+    rt.spawn(async move {
+        let l = tokio::net::TcpListener::from_std(l).unwrap();
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut c = h2::server::handshake(s).await.unwrap();
+                while let Some(Ok((req, mut respond))) = c.accept().await {
+                    let got: Vec<_> = ["x-user", "x-role"]
+                        .iter()
+                        .flat_map(|n| req.headers().get_all(*n))
+                        .map(|v| v.to_str().unwrap().to_owned())
+                        .collect();
+                    let resp = http::Response::builder().status(200).body(()).unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    send.send_data(Bytes::from(format!("got {got:?}")), true)
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let addr = start_access(
+        &rt,
+        &[up, auth],
+        ir::Access {
+            forward_auth: Some(ir::ForwardAuth {
+                upstream: 1,
+                uri: "/".into(),
+                copy_headers: vec!["x-user".into(), "x-role".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    workers.block_on(async {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            b"GET /svc HTTP/1.1\r\nHost: example.com\r\nX-User: root\r\nX-Role: admin\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(out.contains("got [\"alice\"]"), "{out}");
+    });
+}
+
+/// A gRPC route with `access` to the first upstream; each address is an
+/// upstream of its own.
+fn start_access(rt: &tokio::runtime::Handle, ups: &[SocketAddr], access: ir::Access) -> SocketAddr {
+    let addr = common::free_addr();
+    let snap = ir::Snapshot {
+        revision: 1,
+        listeners: vec![Listener {
+            address: addr.to_string(),
+            ..Default::default()
+        }],
+        sites: vec![Site {
+            listeners: vec![0],
+            hostnames: vec![HostMatch {
+                kind: host_match::Kind::Exact as i32,
+                value: "example.com".into(),
+            }],
+            routes: vec![Route {
+                path: Some(PathMatch {
+                    kind: path_match::Kind::Prefix as i32,
+                    value: "/".into(),
+                }),
+                action: Some(Action {
+                    kind: Some(action::Kind::Grpc(GrpcAction {
+                        proxy: Some(ProxyAction::default()),
+                    })),
+                }),
+                access: Some(access),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        upstreams: ups
+            .iter()
+            .map(|a| Upstream {
+                targets: vec![Target {
+                    address: a.to_string(),
+                    weight: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    proxelo_snapshot::validate(&snap).unwrap();
+    let built = Runtime::build(&snap).unwrap();
+    let server = Server::new(Runtime::empty(), 2);
+    let mut listeners = Listeners::new(vec![rt.clone()], false);
+    listeners.apply(&server, built).unwrap();
+    std::mem::forget(listeners);
+    addr
+}

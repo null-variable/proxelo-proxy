@@ -498,6 +498,7 @@ impl Conn {
                 // A response being stored is the whole one, unconditional
                 // but for the revalidation below (nginx's cache params).
                 if g.params.iter().any(|p| *p.name == *name)
+                    || self.x.auth_owns(raw)
                     || (self.fill.is_some() && crate::cache_serve::dropped_on_fill(raw))
                 {
                     continue;
@@ -522,9 +523,11 @@ impl Conn {
             self.x.scratch = name;
             self.x.tmpl = value;
         }
-        // Revalidation of a stale entry: "Name: value\r\n" lines.
+        // Revalidation of a stale entry and the forward auth's headers:
+        // "Name: value\r\n" lines.
         let mut name = std::mem::take(&mut self.x.scratch);
-        for line in self.x.cache_cond.split(|&c| c == b'\n') {
+        let lines = [&self.x.cache_cond, &self.x.auth_resp];
+        for line in lines.into_iter().flat_map(|l| l.split(|&c| c == b'\n')) {
             let Some(i) = line.iter().position(|&c| c == b':') else {
                 continue;
             };

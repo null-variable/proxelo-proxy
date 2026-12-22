@@ -5119,3 +5119,74 @@ fn cors() {
     let (_, l, _) = ask("GET", "/plain/", foo);
     assert_eq!(l, "Allow-Origin: http://upstream");
 }
+
+/// A header the forward auth answer sets replaces the client's own, and one
+/// the answer leaves out does not reach the upstream from the client.
+#[test]
+fn forward_auth_headers_not_spoofed() {
+    use path_match::Kind::Prefix;
+    // Answers with the request head it got as the body.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut buf = Vec::new();
+            let mut b = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                    _ => break,
+                }
+            }
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                buf.len()
+            );
+            let _ = s.write_all(&buf);
+        }
+    });
+    let auth = canned(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-User: alice\r\nConnection: close\r\n\r\n",
+    );
+    let mut r = route(Prefix, "/", proxy(0));
+    r.access = Some(ir::Access {
+        forward_auth: Some(ir::ForwardAuth {
+            upstream: 1,
+            uri: "/check".into(),
+            copy_headers: vec!["x-user".into(), "x-role".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    // An allowed address is enough here, so the service is not asked.
+    let mut any = r.clone();
+    any.path.as_mut().unwrap().value = "/any/".into();
+    let access = any.access.as_mut().unwrap();
+    access.satisfy_any = true;
+    access.rules = vec![ir::AccessRule {
+        allow: true,
+        cidr: String::new(),
+    }];
+    let (_, addr) = start(&snapshot(
+        vec![r, any],
+        vec![upstream(&[up], 0), upstream(&[auth], 0)],
+    ));
+    let (h, b) = get(
+        addr,
+        "GET /any/ HTTP/1.1\r\nHost: example.com\r\nX-User: root\r\n\r\n",
+    );
+    assert_eq!(status(&h), 200, "{h}");
+    let seen = String::from_utf8(b).unwrap().to_ascii_lowercase();
+    assert!(!seen.contains("x-user:"), "{seen}");
+    let (h, b) = get(
+        addr,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nX-User: root\r\nX-Role: admin\r\n\r\n",
+    );
+    assert_eq!(status(&h), 200, "{h}");
+    let seen = String::from_utf8(b).unwrap().to_ascii_lowercase();
+    let users: Vec<&str> = seen.lines().filter(|l| l.starts_with("x-user:")).collect();
+    assert_eq!(users, ["x-user: alice"], "{seen}");
+    assert!(!seen.contains("x-role:"), "{seen}");
+}

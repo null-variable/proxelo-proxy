@@ -485,3 +485,63 @@ fn uwsgi_over_tls() {
     let (head, _) = get(addr, "GET", "/app");
     assert!(head.starts_with("HTTP/1.1 502"), "{head}");
 }
+
+/// The forward auth's headers reach a FastCGI upstream as HTTP_ parameters,
+/// and the client cannot give them, with "-" or "_".
+#[test]
+fn forward_auth_params() {
+    let (up, seen) = fcgi();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let auth = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut b = [0u8; 4096];
+            let _ = s.read(&mut b);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-User: alice\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let mut r = route(
+        "/",
+        GatewayAction {
+            pass_request_headers: true,
+            ..gateway(ProxyAction::default())
+        },
+        None,
+    );
+    r.access = Some(ir::Access {
+        forward_auth: Some(ir::ForwardAuth {
+            upstream: 1,
+            uri: "/".into(),
+            copy_headers: vec!["x-user".into(), "x-role".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut snap = snapshot(up, "/tmp", vec![r]);
+    snap.listeners[0].head = Some(ir::RequestHead {
+        underscores: true,
+        ..Default::default()
+    });
+    let mut a = snap.upstreams[0].clone();
+    a.targets[0].address = auth.to_string();
+    snap.upstreams.push(a);
+    let (addr, _server) = start(&snap);
+    let (head, _) = send(
+        addr,
+        b"GET /a HTTP/1.1\r\nHost: example.com\r\nX-User: root\r\nX_Role: admin\r\nX-Other: 1\r\nConnection: close\r\n\r\n",
+        None,
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let seen = seen.recv().unwrap();
+    let users: Vec<_> = seen
+        .params
+        .iter()
+        .filter(|(n, _)| n == "HTTP_X_USER")
+        .collect();
+    assert_eq!(users, [&("HTTP_X_USER".to_owned(), "alice".to_owned())]);
+    assert_eq!(seen.param("HTTP_X_ROLE"), None);
+    assert_eq!(seen.param("HTTP_X_OTHER"), Some("1"));
+}

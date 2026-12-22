@@ -104,6 +104,9 @@ pub(crate) struct Exchange {
     /// Response header lines of the forward auth that the request sent
     /// upstream carries.
     pub auth_resp: Vec<u8>,
+    /// Names of the headers only the forward auth may give the upstream, a
+    /// line each: the client's own are not sent on.
+    pub auth_names: Vec<u8>,
     /// The token a jwt policy verified.
     pub jwt: Option<Box<crate::jwt::Verified>>,
     /// The signed in user of an oidc policy.
@@ -346,6 +349,7 @@ impl Exchange {
             rate_held: Vec::new(),
             auth_header: Vec::new(),
             auth_resp: Vec::new(),
+            auth_names: Vec::new(),
             jwt: None,
             oidc_sub: Vec::new(),
             oidc_email: Vec::new(),
@@ -473,6 +477,7 @@ impl Exchange {
         self.rate_headers.clear();
         self.auth_header.clear();
         self.auth_resp.clear();
+        self.auth_names.clear();
         self.jwt = None;
         self.oidc_sub.clear();
         self.oidc_email.clear();
@@ -584,6 +589,20 @@ impl Exchange {
             })
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v)
+    }
+
+    /// Whether the client's header `name` is one the forward auth decides.
+    /// `_` counts as `-`, which CGI-style upstreams cannot tell apart.
+    pub fn auth_owns(&self, name: &[u8]) -> bool {
+        let same = |a: u8, b: u8| {
+            let dash = |c: u8| if c == b'_' { b'-' } else { c };
+            dash(a).eq_ignore_ascii_case(&dash(b))
+        };
+        !self.auth_names.is_empty()
+            && self
+                .auth_names
+                .split(|&c| c == b'\n')
+                .any(|n| n.len() == name.len() && n.iter().zip(name).all(|(&a, &b)| same(a, b)))
     }
 
     /// Header lines of the upstream response named `name`.

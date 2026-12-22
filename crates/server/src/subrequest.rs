@@ -88,7 +88,7 @@ fn head(x: &Exchange, method: &[u8], path: &[u8], args: &[u8], body_len: Option<
     h.extend_from_slice(b"\r\n");
     for hd in x.req.headers.iter() {
         let name = hd.name.get(&x.head);
-        if skipped(name) {
+        if skipped(name) || x.auth_owns(name) {
             continue;
         }
         h.extend_from_slice(name);

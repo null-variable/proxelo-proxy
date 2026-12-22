@@ -202,6 +202,17 @@ impl Conn {
     ) -> Result<(), u16> {
         let rt = &active.rt;
         let mut a = &rt.sites[site as usize].routes[route as usize].access;
+        // The client's versions are dropped even when another check lets the
+        // request in and the forward auth is not asked.
+        self.x.auth_names.clear();
+        self.x.auth_resp.clear();
+        let inner = a.limit_except.as_ref().map(|l| &l.access);
+        for f in [Some(a), inner].into_iter().flatten() {
+            for n in f.forward_auth.iter().flat_map(|f| f.copy_headers.iter()) {
+                self.x.auth_names.extend_from_slice(n);
+                self.x.auth_names.push(b'\n');
+            }
+        }
         // nginx limit_except: the inner location's settings replace the
         // route's for methods outside the list.
         if let Some(l) = &a.limit_except

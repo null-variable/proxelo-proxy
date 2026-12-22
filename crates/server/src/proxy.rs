@@ -940,6 +940,7 @@ impl Conn {
                 || h.kind == HeaderKind::Expect
                 || ((!client_body || self.x.spool.active) && h.kind == HeaderKind::ContentLength)
                 || (!ops.is_empty() && ops.drops(name))
+                || self.x.auth_owns(name)
                 || (self.fill.is_some() && crate::cache_serve::dropped_on_fill(name))
                 || (self.x.trace.is_some() && name.eq_ignore_ascii_case(b"traceparent"))
             {

@@ -389,6 +389,7 @@ impl Conn {
                     HeaderKind::Host | HeaderKind::Expect | HeaderKind::ContentLength
                 )
                 || (!ops.is_empty() && ops.drops(name))
+                || self.x.auth_owns(name)
             {
                 continue;
             }
@@ -400,10 +401,11 @@ impl Conn {
             };
             map.append(n, v);
         }
-        if !ops.is_empty() {
+        if !ops.is_empty() || !self.x.auth_resp.is_empty() {
             let mut lines = std::mem::take(&mut self.out);
             lines.clear();
             headers::request(&mut self.x, ops, &mut lines);
+            lines.extend_from_slice(&self.x.auth_resp);
             for line in lines.split(|&c| c == b'\n') {
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
                 let Some(colon) = line.iter().position(|&c| c == b':') else {
