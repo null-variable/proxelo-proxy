@@ -225,7 +225,7 @@ pub fn simulate(rt: &Runtime, r: &HttpRequest) -> SimResult {
             .collect::<Vec<_>>()
     };
     let ops = route.map_or(&site.response_headers, |r| &r.response_headers);
-    if !ops.is_empty() {
+    if !ops.is_empty() || x.cors {
         let status = if out.status == 0 {
             200
         } else {

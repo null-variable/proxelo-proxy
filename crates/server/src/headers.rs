@@ -99,12 +99,13 @@ pub(crate) fn response(x: &mut Exchange, ops: &HeaderOps, status: u16, modified:
     // nginx's headers filter: expires first, main requests only.
     x.expires_sent = any && !x.is_sub() && expires(x, modified, &mut out);
     for h in ops.set.iter().chain(ops.add.iter()) {
-        if any || h.always {
+        if (any || h.always) && !(x.cors && crate::cors::owns(&h.name)) {
             push(x, &mut out, h);
         }
     }
     // The userid filter runs after add_header.
     out.extend_from_slice(&x.uid_lines);
+    out.extend_from_slice(&x.cors_lines);
     out.extend_from_slice(&x.err_lines);
     x.resp_extra = out;
 }

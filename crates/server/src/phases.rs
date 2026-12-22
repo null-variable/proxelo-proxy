@@ -282,6 +282,20 @@ impl<'s> Phases<'s> {
             self.note(|| "internal route".into());
             return Err(Next::Error(404));
         }
+        if !x.is_sub() {
+            match &route.cors {
+                Some(c) => {
+                    if crate::cors::enter(x, c) {
+                        self.note(|| "cors preflight".into());
+                        x.tmpl.clear();
+                        return Ok(Outcome::Text(204));
+                    }
+                }
+                // An error page keeps the policy of the route that failed.
+                None if x.error_paged => {}
+                None => crate::cors::leave(x),
+            }
+        }
         let rw = self.rewrite(x, &route.rewrites);
         // An if block that held may have switched to its own settings.
         let r = self.route.expect("entered");

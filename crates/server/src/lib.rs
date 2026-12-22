@@ -14,6 +14,7 @@ mod cache;
 mod cache_serve;
 mod compress;
 mod conn;
+mod cors;
 mod dav;
 pub mod drain;
 mod dynamic;

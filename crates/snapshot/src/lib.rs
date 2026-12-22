@@ -9,6 +9,7 @@ mod auth;
 mod cache;
 mod compression;
 mod cond;
+mod cors;
 mod edits;
 mod filters;
 mod geoip;
@@ -30,6 +31,7 @@ pub use auth::{Jwt, Key, KeyKind, Oidc, SessionKey, Url, parse_jwks};
 pub use cache::{Cache, CacheZone, Ignore as CacheIgnore, Stale, Valid};
 pub use compression::{Compression, Encoding, Proxied, StaticGz};
 pub use cond::{Cond, Expr, Facts};
+pub use cors::{Cors, CorsList};
 pub use edits::{CookieFlags, CookieName, HeaderRewrite, ProxyEdits, RewriteMatch, Store};
 pub use filters::{
     Addition, Charset, Filters, ImageFilter, ImageMode, Mirror, Recode, Ssi, SubFilter, Types,

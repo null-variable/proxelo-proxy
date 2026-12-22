@@ -829,6 +829,7 @@ impl Conn {
                 )
                 || edits.is_some_and(|e| e.hides(name) && !e.passes(name))
                 || (!ops.is_empty() && ops.drops(name))
+                || (self.x.cors && crate::cors::owns(name))
             {
                 continue;
             }
@@ -1331,6 +1332,7 @@ impl Conn {
                             | HeaderKind::Internal
                     )
                     || (!ops.is_empty() && ops.drops(name))
+                    || (self.x.cors && crate::cors::owns(name))
                     || [
                         &b"content-type"[..],
                         b"accept-ranges",
@@ -1399,6 +1401,7 @@ impl Conn {
                 || (h.kind == HeaderKind::Internal && !passed(name))
                 || edits.is_some_and(|e| e.hides(name) && !e.passes(name))
                 || (!ops.is_empty() && ops.drops(name))
+                || (self.x.cors && crate::cors::owns(name))
                 || (self.x.expires_sent && crate::headers::expires_header(name))
                 || wasm.as_ref().is_some_and(|(_, now)| {
                     !crate::wasm::has(now, name, h.value.get(&self.ubuf.data))

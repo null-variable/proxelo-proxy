@@ -476,6 +476,7 @@ impl Conn {
         for line in e.head.split_inclusive(|&c| c == b'\n') {
             let name = line.split(|&c| c == b':').next().unwrap_or_default();
             if (!ops.is_empty() && ops.drops(name))
+                || (self.x.cors && crate::cors::owns(name))
                 || route
                     .edits
                     .as_deref()
@@ -689,6 +690,7 @@ impl Conn {
             let name = line.split(|&c| c == b':').next().unwrap_or_default();
             if name.eq_ignore_ascii_case(b"content-range")
                 || (!ops.is_empty() && ops.drops(name))
+                || (self.x.cors && crate::cors::owns(name))
                 || (self.x.expires_sent && crate::headers::expires_header(name))
             {
                 continue;

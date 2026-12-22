@@ -152,7 +152,11 @@ fn read_response_to(s: &mut TcpStream, head_request: bool) -> (String, Vec<u8>) 
             assert!(n > 0);
             body.extend_from_slice(&b[..n]);
         }
-    } else if !head.starts_with("HTTP/1.1 304") && !lower.contains("content-length") {
+    } else if !["HTTP/1.1 304", "HTTP/1.1 204"]
+        .iter()
+        .any(|p| head.starts_with(p))
+        && !lower.contains("content-length")
+    {
         s.read_to_end(&mut body).unwrap();
     }
     (head, body)
@@ -5002,4 +5006,116 @@ fn diagnostic_variables() {
         "{lines:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cors() {
+    use path_match::Kind::Prefix;
+    let up = canned(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccess-Control-Allow-Origin: http://upstream\r\n\r\nhi",
+    );
+    let policy = ir::Cors {
+        allow_origins: vec!["https://www.foo.com".into(), "https://*.bar.com".into()],
+        allow_methods: vec!["GET".into(), "PUT".into()],
+        allow_headers: vec!["x-one".into(), "x-two".into()],
+        expose_headers: vec!["x-out".into()],
+        allow_credentials: true,
+        max_age_s: 3600,
+    };
+    let mut api = route(Prefix, "/api/", proxy(0));
+    api.cors = Some(policy.clone());
+    api.methods = vec!["GET".into()];
+    // The policy wins over a header set by hand.
+    api.response_headers = Some(ir::HeaderOps {
+        add: vec![ir::HeaderValue {
+            name: "Access-Control-Allow-Origin".into(),
+            value: "*".into(),
+            always: true,
+        }],
+        ..Default::default()
+    });
+    let mut denied = route(Prefix, "/denied/", proxy(0));
+    denied.cors = Some(policy.clone());
+    denied.access = Some(ir::Access {
+        rules: vec![ir::AccessRule {
+            allow: false,
+            cidr: String::new(),
+        }],
+        ..Default::default()
+    });
+    let mut star = route(Prefix, "/star/", proxy(0));
+    star.cors = Some(ir::Cors {
+        allow_origins: vec!["*".into()],
+        allow_methods: vec!["*".into()],
+        allow_headers: vec!["*".into()],
+        expose_headers: vec!["*".into()],
+        ..Default::default()
+    });
+    let mut any = route(Prefix, "/any/", proxy(0));
+    any.cors = Some(ir::Cors {
+        allow_credentials: true,
+        ..star.cors.clone().unwrap()
+    });
+    let plain = route(Prefix, "/plain/", proxy(0));
+    let (_, addr) = start(&snapshot(
+        vec![api, denied, star, any, plain],
+        vec![upstream(&[up], 0)],
+    ));
+    // The status and the CORS and Vary lines, sorted.
+    let ask = |method: &str, path: &str, extra: &str| {
+        let (h, _) = get(
+            addr,
+            &format!("{method} {path} HTTP/1.1\r\nHost: example.com\r\n{extra}\r\n"),
+        );
+        let mut l: Vec<String> = h
+            .lines()
+            .filter(|l| l.starts_with("Access-Control-") || l.starts_with("Vary"))
+            .map(|l| l.replace("Access-Control-", ""))
+            .collect();
+        l.sort();
+        (status(&h), l.join("|"), h)
+    };
+    let pre = "Access-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: x-a, x-b\r\n";
+    let foo = "Origin: https://www.foo.com\r\n";
+    let full = "Allow-Credentials: true|Allow-Headers: x-one, x-two|Allow-Methods: GET, PUT|Allow-Origin: https://www.foo.com|Expose-Headers: x-out|Max-Age: 3600|Vary: Origin";
+
+    // Answered though the route takes only GET, and before the access rules.
+    for path in ["/api/", "/denied/"] {
+        let (st, l, h) = ask("OPTIONS", path, &format!("{foo}{pre}"));
+        assert_eq!((st, l.as_str()), (204, full));
+        assert!(!h.contains("Content-Length"), "{h}");
+    }
+    let (st, l, _) = ask(
+        "OPTIONS",
+        "/api/",
+        &format!("Origin: https://evil.com\r\n{pre}"),
+    );
+    assert_eq!((st, l.as_str()), (204, "Vary: Origin"));
+    // The real request: the upstream's header is replaced, and an error
+    // answer has the headers too.
+    let real = "Allow-Credentials: true|Allow-Origin: https://www.foo.com|Expose-Headers: x-out|Vary: Origin";
+    let (st, l, _) = ask("GET", "/api/", foo);
+    assert_eq!((st, l.as_str()), (200, real));
+    let (st, l, _) = ask("GET", "/denied/", foo);
+    assert_eq!((st, l.as_str()), (403, real));
+    let (_, l, _) = ask("GET", "/api/", "Origin: https://evil.com\r\n");
+    assert_eq!(l, "Vary: Origin");
+    let (_, l, _) = ask("GET", "/api/", "");
+    assert_eq!(l, "Vary: Origin");
+    // Wildcards, without and with credentials.
+    let (_, l, _) = ask("OPTIONS", "/star/", &format!("{foo}{pre}"));
+    assert_eq!(
+        l,
+        "Allow-Headers: x-a, x-b|Allow-Methods: GET|Allow-Origin: *|Expose-Headers: *"
+    );
+    let (_, l, _) = ask("OPTIONS", "/any/", &format!("{foo}{pre}"));
+    assert_eq!(
+        l,
+        "Allow-Credentials: true|Allow-Headers: x-a, x-b|Allow-Methods: GET|Allow-Origin: https://www.foo.com|Vary: Origin"
+    );
+    // An OPTIONS request that is no preflight, and a route without a policy.
+    let (st, _, _) = ask("OPTIONS", "/star/", foo);
+    assert_eq!(st, 200);
+    let (_, l, _) = ask("GET", "/plain/", foo);
+    assert_eq!(l, "Allow-Origin: http://upstream");
 }

@@ -765,6 +765,7 @@ pub struct Route {
     pub post_action: Option<PostAction>,
     pub mirror: Option<Box<Mirror>>,
     pub fault: Option<Fault>,
+    pub cors: Option<Box<crate::cors::Cors>>,
     /// Upstream request and response edits of the route's action.
     pub edits: Option<Box<crate::ProxyEdits>>,
     /// Core settings of this route's requests.
@@ -2781,6 +2782,12 @@ impl SiteBuilder<'_> {
                 .transpose()
                 .map_err(|(f, e)| self.err(format!("{at}.mirror.{f}"), e))?,
             fault: self.fault(route.fault.as_ref(), &format!("{at}.fault"))?,
+            cors: route
+                .cors
+                .as_ref()
+                .map(|c| crate::cors::Cors::build(c).map(Box::new))
+                .transpose()
+                .map_err(|(f, e)| self.err(format!("{at}.cors.{f}"), e))?,
             edits: match route.action.as_ref().and_then(|a| a.kind.as_ref()) {
                 Some(action::Kind::Proxy(p)) => Some((p, "proxy")),
                 Some(action::Kind::Gateway(g)) => g.proxy.as_ref().map(|p| (p, "gateway.proxy")),
@@ -3240,8 +3247,9 @@ impl Site {
     /// The first route of `group` whose conditions hold.
     fn pick(&self, group: &[u32], f: &dyn Facts) -> Result<Option<u32>, MatchError> {
         for &r in group {
-            match &self.routes[r as usize].cond {
-                Some(c) if !c.holds(f)? => {}
+            let route = &self.routes[r as usize];
+            match &route.cond {
+                Some(c) if !c.holds(f, route.cors.is_some())? => {}
                 _ => return Ok(Some(r)),
             }
         }
@@ -3275,10 +3283,11 @@ impl Site {
         if !noregex {
             for (p, r) in &level.regex {
                 if p.captures(path, caps)?
-                    && self.routes[*r as usize]
+                    && let route = &self.routes[*r as usize]
+                    && route
                         .cond
                         .as_ref()
-                        .map_or(Ok(true), |c| c.holds(f))?
+                        .map_or(Ok(true), |c| c.holds(f, route.cors.is_some()))?
                 {
                     return Ok(Found::Final(*r));
                 }

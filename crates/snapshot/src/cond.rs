@@ -115,9 +115,19 @@ impl Cond {
         }))
     }
 
-    /// Whether every condition holds for the request.
-    pub fn holds(&self, f: &dyn Facts) -> Result<bool, MatchError> {
-        if !self.methods.is_empty() && !self.methods.iter().any(|m| **m == *f.method()) {
+    /// Whether every condition holds for the request. With `cors`, a
+    /// preflight request also has the method it asks for.
+    pub fn holds(&self, f: &dyn Facts, cors: bool) -> Result<bool, MatchError> {
+        let listed = |method: &[u8]| self.methods.iter().any(|m| **m == *method);
+        if !self.methods.is_empty()
+            && !listed(f.method())
+            && !(cors
+                && f.method() == b"OPTIONS"
+                && f.find_header(&mut |n, _| n.eq_ignore_ascii_case(b"origin"))
+                && f.find_header(&mut |n, v| {
+                    n.eq_ignore_ascii_case(b"access-control-request-method") && listed(v)
+                }))
+        {
             return Ok(false);
         }
         for h in &self.headers {
@@ -364,7 +374,7 @@ mod tests {
             },
         ];
         for r in yes {
-            assert_eq!(cond(r.clone()).holds(&req), Ok(true), "{r:?}");
+            assert_eq!(cond(r.clone()).holds(&req, false), Ok(true), "{r:?}");
         }
         let no = [
             ir::Route {
@@ -386,7 +396,7 @@ mod tests {
             },
         ];
         for r in no {
-            assert_eq!(cond(r.clone()).holds(&req), Ok(false), "{r:?}");
+            assert_eq!(cond(r.clone()).holds(&req, false), Ok(false), "{r:?}");
         }
         assert!(
             Cond::build(&ir::Route {

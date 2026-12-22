@@ -1088,7 +1088,9 @@ impl Conn {
         let out = &mut self.out;
         out.clear();
         reply::start(out, self.x.http.server_tokens, status, b"");
-        if !self.x.tmpl.is_empty() {
+        // A 204 has neither a body nor its headers.
+        let empty = status == 204;
+        if !empty && !self.x.tmpl.is_empty() {
             // nginx types the body by the URI's extension, like a file,
             // falling back to default_type.
             out.extend_from_slice(b"Content-Type: ");
@@ -1097,13 +1099,15 @@ impl Conn {
             );
             out.extend_from_slice(b"\r\n");
         }
-        out.extend_from_slice(b"Content-Length: ");
-        push_u64(out, self.x.tmpl.len() as u64);
-        out.extend_from_slice(b"\r\n");
+        if !empty {
+            out.extend_from_slice(b"Content-Length: ");
+            push_u64(out, self.x.tmpl.len() as u64);
+            out.extend_from_slice(b"\r\n");
+        }
         reply::connection(out, keep, &self.x.resp_extra, self.x.http.keepalive_header);
         out.extend_from_slice(b"\r\n");
         let mut body = 0;
-        if self.x.req.method != Method::Head {
+        if !empty && self.x.req.method != Method::Head {
             out.extend_from_slice(&self.x.tmpl);
             body = self.x.tmpl.len();
         }

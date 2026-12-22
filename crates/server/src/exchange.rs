@@ -203,6 +203,10 @@ pub(crate) struct Exchange {
     pub uid: crate::filter::Uid,
     /// Its Set-Cookie and P3P lines, in every response head.
     pub uid_lines: Vec<u8>,
+    /// A CORS policy makes the response's Access-Control-* headers.
+    pub cors: bool,
+    /// Its header lines, in every response head.
+    pub cors_lines: Vec<u8>,
     /// WWW-Authenticate lines of an upstream 401 that an error page
     /// intercepted, which the page keeps (nginx proxy_intercept_errors).
     pub err_lines: Vec<u8>,
@@ -388,6 +392,8 @@ impl Exchange {
             up_trailers: Vec::new(),
             uid: crate::filter::Uid::default(),
             uid_lines: Vec::new(),
+            cors: false,
+            cors_lines: Vec::new(),
             err_lines: Vec::new(),
             expires_sent: false,
             listener: local,
@@ -443,6 +449,7 @@ impl Exchange {
         self.resp_extra.clear();
         self.resp_extra.extend_from_slice(&self.alt_svc);
         self.resp_extra.extend_from_slice(&self.uid_lines);
+        self.resp_extra.extend_from_slice(&self.cors_lines);
         self.resp_extra.extend_from_slice(&self.err_lines);
     }
 
@@ -451,6 +458,8 @@ impl Exchange {
         self.request_id_set = false;
         self.trace = None;
         self.sent = Sent::default();
+        self.cors = false;
+        self.cors_lines.clear();
         self.reset_extra();
         self.sticky_cookie.clear();
         self.up_head.clear();
