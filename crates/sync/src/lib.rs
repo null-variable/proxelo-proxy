@@ -31,6 +31,9 @@ use tower::service_fn;
 
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
+/// For TCP and TLS together. The system's own limit is over two minutes,
+/// which a control plane that moved to another address would cost.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Makes a received snapshot active.
 pub trait Apply {
@@ -235,7 +238,12 @@ impl Client {
                 endpoint
                     .connect_with_connector(service_fn(move |_: Uri| {
                         let (tls, addr) = (tls.clone(), addr.clone());
-                        async move { dial_tls(&tls, &addr).await.map(TokioIo::new) }
+                        async move {
+                            tokio::time::timeout(DIAL_TIMEOUT, dial_tls(&tls, &addr))
+                                .await
+                                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+                                .map(TokioIo::new)
+                        }
                     }))
                     .await
             }
@@ -517,5 +525,25 @@ mod tests {
         assert_eq!(parse_fingerprint(&colons.join(":")), Some(want));
         assert_eq!(parse_fingerprint(&hex[..62]), None);
         assert_eq!(parse_fingerprint(&format!("{}zz", &hex[..62])), None);
+    }
+
+    /// A control plane that takes the connection but never answers is given
+    /// up on, so that the next attempt can reach its successor.
+    #[tokio::test]
+    async fn dial_gives_up() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = super::Client {
+            control: super::Control::Remote(super::Remote {
+                addr: l.local_addr().unwrap().to_string(),
+                fingerprint: super::Fingerprint::Fixed([0; 32]),
+                token: super::Token::Fixed("a.b".into()),
+            }),
+            node_id: "n".into(),
+            version: "v".into(),
+        };
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(super::DIAL_TIMEOUT * 2, c.channel()).await;
+        assert!(r.expect("no dial timeout").is_err());
+        assert!(started.elapsed() >= super::DIAL_TIMEOUT);
     }
 }
