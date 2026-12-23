@@ -520,6 +520,12 @@ mod tests {
                 headers: vec![vm("accept", value_match::Op::Regex, "^text/")],
                 ..Default::default()
             },
+            // Needs the regex feature of the cel crate; without it every
+            // such condition fails.
+            ir::Route {
+                expr: r#"request.path.matches("^/") && !request.path.matches("^none$")"#.into(),
+                ..Default::default()
+            },
             ir::Route {
                 expr: r#"cidr("10.0.0.0/8").containsIP(ip(request.remote_addr)) && request.headers["x-canary"] == "1" && request.query.v == "2""#.into(),
                 ..Default::default()

@@ -14,7 +14,7 @@ proxelo-api = { git = "https://github.com/null-variable/proxelo-api", tag = "v0.
 prost = "0.14"
 prost-reflect = { version = "0.16", features = ["serde"] }
 arc-swap = "1.9"
-cel = { version = "0.16", default-features = false }
+cel = { version = "0.16", default-features = false, features = ["regex"] }
 foldhash = "0.2"
 maxminddb = "0.33"
 serde = "1"
