@@ -1009,7 +1009,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
             .and_then(|t| t.client_auth.as_ref())
             .map(|c| c.mode);
         let mut info = tls::TlsInfo::of(tls.ssl(), mode);
-        info.check_ocsp(tls.ssl()).await;
+        info.check_ocsp(crate::ocsp::client_query(tls.ssl())).await;
         // nginx stream ssl_verify_client closes the session.
         let rejected = info.client_error().is_some();
         x.tls = Some(info);

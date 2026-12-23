@@ -360,10 +360,10 @@ pub(crate) fn quic(rt: &Arc<Runtime>, li: usize, hq: bool) -> Result<Acceptor, S
     acceptor(rt, li, t, |c| quic_context(t, hq, credit, c))
 }
 
-/// [`context`] for QUIC: TLS 1.3 only, whatever TCP takes, and no client
-/// certificate is asked for. Sessions are kept apart from TCP's, which may
-/// carry one, and from those of another stream `credit`: early data uses the
-/// limits the client remembers, which must not shrink (RFC 9000 7.4.1).
+/// [`context`] for QUIC: TLS 1.3 only, whatever TCP takes. Sessions are kept
+/// apart from TCP's and from those of another stream `credit`: early data
+/// uses the limits the client remembers, which must not shrink (RFC 9000
+/// 7.4.1).
 fn quic_context(
     t: &ListenerTls,
     hq: bool,
@@ -384,7 +384,6 @@ fn quic_context(
         Ok::<_, ErrorStack>(())
     };
     set(&mut b).map_err(|e| e.to_string())?;
-    b.set_verify(SslVerifyMode::NONE);
     b.set_alpn_select_callback(move |_, client| {
         let offered = |p: &[u8]| protocols(client).find(|&o| o == p);
         offered(b"h3")
@@ -706,8 +705,8 @@ impl TlsInfo {
 
     /// nginx ssl_ocsp: a certificate that verified is checked with its
     /// responders; a revoked or unknown one, or a failed check, fails it.
-    pub async fn check_ocsp(&mut self, ssl: &SslRef) {
-        let Some(q) = crate::ocsp::client_query(ssl) else {
+    pub async fn check_ocsp(&mut self, query: Option<crate::ocsp::ClientQuery>) {
+        let Some(q) = query else {
             return;
         };
         if let Err(reason) = q.run().await {

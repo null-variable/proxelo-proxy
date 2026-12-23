@@ -96,10 +96,9 @@ Both serve HTTP/1.1, and HTTP/2 and TLS on TLS listeners:
   the same UDP address, with OpenSSL's TLS 1.3 (3.5 or newer) and the
   listener's settings: the sites' certificates chosen by SNI, groups (the
   hybrid post-quantum X25519MLKEM768 first by default), session tickets,
-  0-RTT (`$ssl_early_data`) and, with OpenSSL 4, ECH. Client certificates
-  are not asked for. Packets are protected with `aws-lc-rs`. TLS responses advertise it
-  with Alt-Svc. Requests run through the
-  same phases as HTTP/1.1 and HTTP/2.
+  client certificates, 0-RTT (`$ssl_early_data`) and, with OpenSSL 4, ECH.
+  Packets are protected with `aws-lc-rs`. TLS responses advertise it with
+  Alt-Svc. Requests run through the same phases as HTTP/1.1 and HTTP/2.
 - HTTP/2 through ALPN (the `h2` crate) on TLS listeners. Each stream runs
   through the same phases, proxying, logs and metrics as HTTP/1.1.
 - WebSocket and other `Connection: upgrade` switches relayed after the

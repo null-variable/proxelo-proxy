@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::buf::Buf;
 use crate::conn::Conn;
 use crate::io::Stream;
-use crate::quic_tls::{Config, Handshake};
+use crate::quic_tls::{Config, Handshake, Identity};
 use crate::tls::TlsInfo;
 use crate::{Active, Server, drain};
 
@@ -44,6 +44,10 @@ pub(crate) fn config(rt: &Arc<Runtime>, li: usize) -> Result<quinn::ServerConfig
     let quic = Config {
         acceptor: crate::tls::quic(rt, li, q.hq)?,
         early_data: rt.listeners[li].tls.as_ref().is_some_and(|t| t.early_data),
+        client_auth: rt.listeners[li]
+            .tls
+            .as_ref()
+            .and_then(|t| Some(t.client_auth.as_ref()?.mode)),
     };
     let mut cfg = quinn::ServerConfig::new(Arc::new(quic), Arc::new(token_key(&q.host_key)));
     let window = |n: u64| quinn::VarInt::from_u64(n).map_err(|e| err(&e));
@@ -198,17 +202,13 @@ impl Server {
         };
         crate::metrics::connection_opened();
         let _closed = crate::scopeguard(crate::metrics::connection_closed);
-        // QUIC asks for no client certificate: a listener that requires one
-        // refuses these requests as it does any without one.
-        let client_auth = self
-            .active()
-            .quic_listener(addr)
-            .and_then(|l| l.tls.as_ref()?.client_auth.as_ref())
-            .map(|c| c.mode);
-        let info = TlsInfo {
-            client_auth,
-            ..hs.info
-        };
+        let mut info = hs.info;
+        // The client's certificate came after the hello `info` is from.
+        let identity = conn.peer_identity().and_then(|i| i.downcast().ok());
+        if let Some(i) = identity.map(|i: Box<Identity>| *i) {
+            info = i.info;
+            info.check_ocsp(i.ocsp).await;
+        }
         let done = hs.done;
         let hq = *hs.alpn == *HQ;
         let local = conn

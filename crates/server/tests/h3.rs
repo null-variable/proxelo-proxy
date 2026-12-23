@@ -597,29 +597,165 @@ async fn http3_key_exchange_is_post_quantum_by_default() {
     assert_eq!(status, 200);
 }
 
-/// QUIC asks for no client certificate, so a listener that requires one
-/// refuses HTTP/3 requests instead of serving them unchecked.
+/// A client showing the certificate `name` of tests/data.
+fn with_cert(name: Option<&str>) -> quinn::Endpoint {
+    use rustls::pki_types::pem::PemObject as _;
+    let b = plain()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCert));
+    let mut tls = match name {
+        Some(name) => {
+            let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+            let cert =
+                rustls::pki_types::CertificateDer::from_pem_file(format!("{dir}/{name}.crt"));
+            let key = rustls::pki_types::PrivateKeyDer::from_pem_file(format!("{dir}/{name}.key"));
+            b.with_client_auth_cert(vec![cert.unwrap()], key.unwrap())
+                .unwrap()
+        }
+        None => b.with_no_client_auth(),
+    };
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls.enable_early_data = true;
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    ep
+}
+
+/// The status and body of a GET on `conn`; None when the connection fails.
+async fn try_get(conn: quinn::Connection) -> Option<(u16, String)> {
+    let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .ok()?;
+    let drive = tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    let req = http::Request::get("https://example.com/").body(()).unwrap();
+    let mut stream = send.send_request(req).await.ok()?;
+    stream.finish().await.ok()?;
+    let status = stream.recv_response().await.ok()?.status().as_u16();
+    let mut out = Vec::new();
+    while let Some(mut d) = stream.recv_data().await.ok()? {
+        out.extend_from_slice(&d.copy_to_bytes(d.remaining()));
+    }
+    drive.abort();
+    Some((status, String::from_utf8(out).unwrap()))
+}
+
+fn client_auth(mode: ir::client_auth::Mode) -> ir::ClientAuth {
+    ir::ClientAuth {
+        mode: mode as i32,
+        ca: include_str!("data/client-ca.crt").into(),
+        crl: include_str!("data/client-ca.crl").into(),
+        depth: 2,
+        ..Default::default()
+    }
+}
+
+/// ssl_verify_client over HTTP/3: certificates are asked for and checked as
+/// over TCP, and `reject` fails the handshake.
 #[tokio::test]
-async fn required_client_certificate_refuses_http3() {
+async fn client_certificates_over_http3() {
     use ir::client_auth::Mode;
-    for (mode, reject, want) in [
-        (Mode::Require, false, 400),
-        (Mode::Require, true, 400),
-        (Mode::Optional, false, 200),
-    ] {
+    let start = |auth| {
         let tls = ListenerTls {
-            client_auth: Some(ir::ClientAuth {
-                mode: mode as i32,
-                ca: include_str!("data/example.com.crt").into(),
-                reject,
+            client_auth: Some(auth),
+            ..Default::default()
+        };
+        let text = "$ssl_client_verify $ssl_client_s_dn";
+        start_tls(echo(), None, Some(text), tls, None)
+    };
+    let get = async |addr, name| {
+        let ep = with_cert(name);
+        let conn = ep.connect(addr, "example.com").unwrap().await.ok()?;
+        try_get(conn).await
+    };
+    let good = Some((200, "SUCCESS CN=good".to_owned()));
+
+    let require = start(client_auth(Mode::Require));
+    assert_eq!(get(require, Some("client-good")).await, good);
+    // Revoked, of another CA, and none.
+    for name in [Some("client-bad"), Some("ocsp-good"), None] {
+        assert_eq!(get(require, name).await.unwrap().0, 400, "{name:?}");
+    }
+
+    let optional = start(client_auth(Mode::Optional));
+    assert_eq!(get(optional, Some("client-good")).await, good);
+    assert_eq!(get(optional, Some("client-bad")).await.unwrap().0, 400);
+    assert_eq!(get(optional, None).await, Some((200, "NONE ".into())));
+
+    let no_ca = start(client_auth(Mode::OptionalNoCa));
+    let (status, body) = get(no_ca, Some("ocsp-good")).await.unwrap();
+    assert_eq!(status, 200);
+    assert!(body.starts_with("FAILED:"), "{body}");
+
+    let reject = start(ir::ClientAuth {
+        reject: true,
+        ..client_auth(Mode::Require)
+    });
+    assert_eq!(get(reject, Some("client-good")).await, good);
+    for name in [Some("client-bad"), Some("ocsp-good"), None] {
+        assert_eq!(get(reject, name).await, None, "{name:?}");
+    }
+}
+
+/// ssl_ocsp over HTTP/3: a check that cannot be made fails the certificate.
+#[tokio::test]
+async fn client_ocsp_over_http3() {
+    let down = common::free_addr();
+    let tls = ListenerTls {
+        client_auth: Some(ir::ClientAuth {
+            ca: include_str!("data/ocsp-ca.crt").into(),
+            crl: String::new(),
+            ocsp: Some(ir::ClientOcsp {
+                responder: format!("http://{down}"),
                 ..Default::default()
+            }),
+            ..client_auth(ir::client_auth::Mode::Require)
+        }),
+        ..Default::default()
+    };
+    let addr = start_tls(echo(), None, Some("ok"), tls, None);
+    let ep = with_cert(Some("ocsp-good"));
+    let conn = ep.connect(addr, "example.com").unwrap().await.unwrap();
+    assert_eq!(try_get(conn).await.unwrap().0, 400);
+}
+
+/// A resumed connection, in 0-RTT too, has the certificate of its session,
+/// but not on a listener with another check.
+#[tokio::test]
+async fn client_certificates_of_resumed_http3() {
+    let start = |ca: &str| {
+        let tls = ListenerTls {
+            early_data: true,
+            session_ticket_keys: vec![vec![5; 80]],
+            client_auth: Some(ir::ClientAuth {
+                ca: ca.into(),
+                crl: String::new(),
+                ..client_auth(ir::client_auth::Mode::Require)
             }),
             ..Default::default()
         };
-        let addr = start_tls(echo(), None, Some("ok"), tls, None);
-        let (status, _, _) = get(addr, "GET", b"").await;
-        assert_eq!(status, want, "{mode:?} {reject}");
-    }
+        let text = "$ssl_client_verify $ssl_client_s_dn early=[$ssl_early_data]";
+        start_tls(echo(), None, Some(text), tls, None)
+    };
+    let ca = include_str!("data/client-ca.crt");
+    let (a, same) = (start(ca), start(ca));
+    let other = start(include_str!("data/ocsp-ca.crt"));
+    let ep = with_cert(Some("client-good"));
+    let conn = ep.connect(a, "example.com").unwrap().await.unwrap();
+    assert_eq!(
+        try_get(conn).await,
+        Some((200, "SUCCESS CN=good early=[]".into()))
+    );
+    let Ok((conn, accepted)) = ep.connect(same, "example.com").unwrap().into_0rtt() else {
+        panic!("no 0-RTT offered");
+    };
+    assert_eq!(
+        try_get(conn).await,
+        Some((200, "SUCCESS CN=good early=[1]".into()))
+    );
+    assert!(accepted.await);
+    let conn = ep.connect(other, "example.com").unwrap().await.unwrap();
+    assert_eq!(try_get(conn).await.unwrap().0, 400);
 }
 
 const ECH_PEM: &str = include_str!("data/ech.pem");

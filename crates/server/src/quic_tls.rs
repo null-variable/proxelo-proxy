@@ -10,6 +10,7 @@ use aws_lc_rs::{aead, hkdf};
 use bytes::BytesMut;
 use openssl::ssl::SslRef;
 use proxelo_ossl::quic::{Level, QuicTls};
+use proxelo_snapshot::ClientAuthMode;
 use quinn::crypto::{
     self, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, PacketKey,
     UnsupportedVersion,
@@ -18,6 +19,7 @@ use quinn::{ConnectionId, Side};
 use quinn_proto::transport_parameters::TransportParameters;
 use quinn_proto::{TransportError, TransportErrorCode};
 
+use crate::ocsp::ClientQuery;
 use crate::tls::{Acceptor, TlsInfo};
 
 /// TLS alerts.
@@ -41,6 +43,7 @@ static INITIAL: LazyLock<Arc<crypto::rustls::QuicServerConfig>> = LazyLock::new(
 /// The TLS side of a QUIC listener.
 pub(crate) struct Config {
     pub acceptor: Acceptor,
+    pub client_auth: Option<ClientAuthMode>,
     pub early_data: bool,
 }
 
@@ -72,6 +75,7 @@ impl crypto::ServerConfig for Config {
             .ok();
         Box::new(Session {
             tls,
+            client_auth: self.client_auth,
             version,
             suite: None,
             level: Level::Initial,
@@ -94,12 +98,20 @@ pub(crate) struct Handshake {
     pub done: Arc<AtomicBool>,
 }
 
+/// The connection with its client certificate, as quinn's peer identity.
+pub(crate) struct Identity {
+    pub info: TlsInfo,
+    /// The ssl_ocsp check still to run.
+    pub ocsp: Option<ClientQuery>,
+}
+
 /// A traffic secret that may still be to come.
 type Secret = Arc<OnceLock<Box<[u8]>>>;
 
 struct Session {
     /// None when OpenSSL could not start one.
     tls: Option<QuicTls>,
+    client_auth: Option<ClientAuthMode>,
     version: u32,
     suite: Option<Suite>,
     /// The level quinn sends at.
@@ -153,8 +165,15 @@ impl crypto::Session for Session {
         Some(Box::new(self.handshake.clone()?))
     }
 
+    /// The [`Identity`] on a listener that asks for client certificates.
+    /// Complete once the handshake is, or with 0-RTT, whose session has it.
     fn peer_identity(&self) -> Option<Box<dyn Any>> {
-        None
+        self.client_auth?;
+        let ssl = self.tls.as_ref()?.ssl();
+        Some(Box::new(Identity {
+            info: TlsInfo::of(ssl, self.client_auth),
+            ocsp: crate::ocsp::client_query(ssl),
+        }))
     }
 
     fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
@@ -209,7 +228,7 @@ impl crypto::Session for Session {
         self.handshake = Some(Handshake {
             alpn: alpn.into(),
             early: proxelo_ossl::early_data_accepted(ssl),
-            info: TlsInfo::of(ssl, None),
+            info: TlsInfo::of(ssl, self.client_auth),
             done: Arc::clone(&self.done),
         });
         Ok(true)
