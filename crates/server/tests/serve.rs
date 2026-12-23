@@ -1928,6 +1928,35 @@ fn server_header_rules() {
     // Not marked always: an error keeps the proxy's own.
     assert!(ask("GET /plain404/").contains(SERVER));
     assert!(ask("GET /keep/").contains(SERVER));
+    // Requests that do not parse get the default server's rules.
+    let long = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(64 * 1024));
+    for (req, status) in [("GET / HTTP/x\r\n\r\n", "400"), (&long, "414")] {
+        let h = get(addr, req).0;
+        assert!(h.starts_with(&format!("HTTP/1.1 {status}")), "{h}");
+        assert!(!h.contains("Server:"), "{h}");
+    }
+    let mut ops = set(true).unwrap();
+    ops.set.push(ir::HeaderValue {
+        name: "X-Uri".into(),
+        value: "[$request_uri$arg_a$http_x]".into(),
+        always: true,
+    });
+    snap.sites[0].response_headers = Some(ops);
+    snap.listeners[0].address = common::free_addr().to_string();
+    let (_, addr) = start(&snap);
+    // Nothing of the request before shows in the answer.
+    let mut c = TcpStream::connect(addr).unwrap();
+    c.write_all(
+        b"GET /set/?a=1 HTTP/1.1\r\nHost: example.com\r\nX: secret\r\n\r\nGET / HTTP/x\r\n\r\n",
+    )
+    .unwrap();
+    let mut all = Vec::new();
+    let _ = c.read_to_end(&mut all);
+    let all = String::from_utf8_lossy(&all);
+    let bad = &all[all.find("HTTP/1.1 400").expect("a 400")..];
+    assert_eq!(bad.matches("Server:").count(), 1, "{bad}");
+    assert!(bad.contains("Server: mine\r\n"), "{bad}");
+    assert!(bad.contains("X-Uri: []\r\n"), "{bad}");
 }
 
 #[test]

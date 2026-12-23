@@ -609,17 +609,36 @@ impl Conn {
 
     /// Answers a request that could not be parsed and closes.
     async fn error(&mut self, active: &Active, status: u16) {
-        // A head that failed to parse leaves spans into `buf`, not `x.head`.
-        self.x.req.headers.clear();
+        // A head that failed to parse leaves spans into `buf`, not `x.head`,
+        // which still holds the request before: neither is used.
+        self.x.req = proxelo_http1::Request {
+            version: self.x.req.version,
+            ..Default::default()
+        };
+        self.x.head.clear();
+        self.x.path.clear();
+        self.x.args.clear();
+        self.x.lookups = std::sync::Arc::clone(&active.rt.lookups);
+        // Without a path this fails after it reset the rest.
+        let _ = self.x.begin();
+        let wire = if status == 494 { 400 } else { status };
         // nginx answers with the default server's settings: server_tokens,
-        // send_timeout.
+        // send_timeout, and the headers it adds to every response.
         if let Some(Ok(Some(i))) = active.rt.listener(self.x.listener).map(|l| l.site(None)) {
-            self.x.http = std::sync::Arc::clone(&active.rt.sites[i as usize].http);
+            let site = &active.rt.sites[i as usize];
+            self.x.http = std::sync::Arc::clone(&site.http);
+            headers::response(&mut self.x, &site.response_headers, wire, None);
         }
         self.out.clear();
-        let wire = if status == 494 { 400 } else { status };
         reply::start(&mut self.out, self.x.server_tokens(), wire, b"");
-        reply::page(&mut self.out, &self.x, status, false, false, b"");
+        reply::page(
+            &mut self.out,
+            &self.x,
+            status,
+            false,
+            false,
+            &self.x.resp_extra,
+        );
         let _ = self.client.send(&self.out, self.x.http.send_timeout).await;
     }
 
