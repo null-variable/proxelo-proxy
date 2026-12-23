@@ -115,6 +115,9 @@ pub(crate) struct Exchange {
     /// line each, of those that replace the upstream's.
     pub auth_out: Vec<u8>,
     pub auth_out_names: Vec<u8>,
+    /// How much of `auth_out` and `auth_out_names` the site's checks wrote:
+    /// a route's access phase starts over after it.
+    pub auth_out_site: (usize, usize),
     /// The forward auth's own answer is the client's, past the error pages.
     pub denied: bool,
     /// The token a jwt policy verified.
@@ -366,6 +369,7 @@ impl Exchange {
             auth_names: Vec::new(),
             auth_out: Vec::new(),
             auth_out_names: Vec::new(),
+            auth_out_site: (0, 0),
             denied: false,
             jwt: None,
             auth_user: Vec::new(),
@@ -490,6 +494,7 @@ impl Exchange {
         self.cors_lines.clear();
         self.auth_out.clear();
         self.auth_out_names.clear();
+        self.auth_out_site = (0, 0);
         self.denied = false;
         self.no_server = false;
         self.reset_extra();

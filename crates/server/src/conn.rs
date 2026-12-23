@@ -878,6 +878,17 @@ impl Conn {
         if let Some(r) = self.x.start {
             phases.named(r);
         }
+        // As for the access phase, not again for subrequests.
+        if !site.forward_auths.is_empty()
+            && (!self.x.is_sub() || self.x.post)
+            && let Err(status) = Box::pin(self.site_auth(active, site)).await
+        {
+            if self.x.denied {
+                self.extra(&site.response_headers, status, None);
+                return self.page(status).await;
+            }
+            phases.fail(status);
+        }
         // client_max_body_size is checked once, against the first location
         // found (nginx's find_config phase); error_page redirects do not
         // check it again.

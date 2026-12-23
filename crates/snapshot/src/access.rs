@@ -367,31 +367,12 @@ pub(crate) fn access(
                 .collect(),
         }
     });
-    let forward_auth = match &a.forward_auth {
-        None => None,
-        Some(f) => {
-            if f.upstream as usize >= upstreams {
-                return Err(("forward_auth.upstream".into(), "no such upstream".into()));
-            }
-            Some(ForwardAuth {
-                upstream: f.upstream,
-                uri: Template::parse_in(&f.uri, names)
-                    .map_err(|e| ("forward_auth.uri".to_string(), e))?,
-                timeout: Duration::from_millis(if f.timeout_ms == 0 {
-                    60_000
-                } else {
-                    f.timeout_ms.into()
-                }),
-                copy_headers: lowercase(&f.copy_headers),
-                grpc: f.grpc,
-                request_headers: f.limit_headers.then(|| lowercase(&f.request_headers)),
-                max_body: f.max_body,
-                failure_mode_allow: f.failure_mode_allow,
-                original: f.original,
-                pass_denial: f.pass_denial,
-            })
-        }
-    };
+    let forward_auth = a
+        .forward_auth
+        .as_ref()
+        .map(|f| forward_auth(f, upstreams, names))
+        .transpose()
+        .map_err(|(f, e)| (format!("forward_auth.{f}"), e))?;
     let global_rate_limit = match &a.global_rate_limit {
         None => None,
         Some(g) => {
@@ -498,6 +479,32 @@ pub(crate) fn access(
                 }))
             }
         },
+    })
+}
+
+pub(crate) fn forward_auth(
+    f: &ir::ForwardAuth,
+    upstreams: usize,
+    names: &[Box<str>],
+) -> Result<ForwardAuth, Invalid> {
+    if f.upstream as usize >= upstreams {
+        return Err(("upstream".into(), "no such upstream".into()));
+    }
+    Ok(ForwardAuth {
+        upstream: f.upstream,
+        uri: Template::parse_in(&f.uri, names).map_err(|e| ("uri".to_string(), e))?,
+        timeout: Duration::from_millis(if f.timeout_ms == 0 {
+            60_000
+        } else {
+            f.timeout_ms.into()
+        }),
+        copy_headers: lowercase(&f.copy_headers),
+        grpc: f.grpc,
+        request_headers: f.limit_headers.then(|| lowercase(&f.request_headers)),
+        max_body: f.max_body,
+        failure_mode_allow: f.failure_mode_allow,
+        original: f.original,
+        pass_denial: f.pass_denial,
     })
 }
 

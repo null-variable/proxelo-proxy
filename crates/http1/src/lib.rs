@@ -91,7 +91,7 @@ pub struct Span {
 }
 
 impl Span {
-    fn new(start: usize, end: usize) -> Self {
+    pub fn new(start: usize, end: usize) -> Self {
         Self {
             start: start as u32,
             end: end as u32,
@@ -275,6 +275,25 @@ impl Headers {
     /// spans point into a buffer that no longer holds them.
     pub fn clear(&mut self) {
         self.list.clear();
+    }
+
+    /// Keeps only the headers `f` holds for.
+    pub fn retain(&mut self, f: impl FnMut(&Header) -> bool) {
+        self.list.retain(f);
+    }
+
+    /// Adds a header, written at the end of `buf`, the buffer the others
+    /// point into.
+    pub fn push(&mut self, buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+        let start = buf.len();
+        buf.extend_from_slice(name);
+        let mid = buf.len();
+        buf.extend_from_slice(value);
+        self.list.push(Header {
+            name: Span::new(start, mid),
+            value: Span::new(mid, buf.len()),
+            kind: HeaderKind::of(name),
+        });
     }
 }
 

@@ -781,6 +781,8 @@ pub struct Site {
     /// client_body_early_read: the body is read before the site's
     /// rewrites when any expands to neither empty nor "0".
     pub early_read: Box<[Template]>,
+    /// Services asked in order before the rewrites and the route.
+    pub forward_auths: Box<[access::ForwardAuth]>,
     /// For requests that end outside any route.
     pub post_action: Option<PostAction>,
     /// A route tunnels, so CONNECT is accepted (nginx allow_connect);
@@ -2189,6 +2191,15 @@ impl Runtime {
                 .enumerate()
                 .map(|(i, t)| b.template(t, &format!("body_early_read[{i}]")))
                 .collect::<Result<_, _>>()?;
+            let forward_auths = site
+                .forward_auths
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    access::forward_auth(f, snap.upstreams.len(), b.names)
+                        .map_err(|(f, e)| b.err(format!("forward_auths[{i}].{f}"), e))
+                })
+                .collect::<Result<_, _>>()?;
             sites.push(Site {
                 id: site.id.as_str().into(),
                 tiers,
@@ -2226,6 +2237,7 @@ impl Runtime {
                 routes: b.routes.into(),
                 reject_handshake: site.reject_handshake,
                 early_read,
+                forward_auths,
                 post_action,
             });
         }

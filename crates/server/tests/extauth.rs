@@ -151,9 +151,20 @@ fn echo(req: &[u8]) -> Vec<u8> {
 }
 
 fn start(rt: &tokio::runtime::Handle, service: SocketAddr, auth: ForwardAuth) -> SocketAddr {
+    start_with(rt, &[service], auth, |_| {})
+}
+
+/// As `start`, with more services (upstreams 1, 2, ...) and `change` made to
+/// the site.
+fn start_with(
+    rt: &tokio::runtime::Handle,
+    services: &[SocketAddr],
+    auth: ForwardAuth,
+    change: impl FnOnce(&mut Site),
+) -> SocketAddr {
     let addr = common::free_addr();
     let (up, _) = http_service(echo);
-    let snap = ir::Snapshot {
+    let mut snap = ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {
             address: addr.to_string(),
@@ -185,8 +196,8 @@ fn start(rt: &tokio::runtime::Handle, service: SocketAddr, auth: ForwardAuth) ->
             }],
             ..Default::default()
         }],
-        upstreams: [up, service]
-            .iter()
+        upstreams: std::iter::once(&up)
+            .chain(services)
             .map(|a| Upstream {
                 targets: vec![Target {
                     address: a.to_string(),
@@ -198,6 +209,7 @@ fn start(rt: &tokio::runtime::Handle, service: SocketAddr, auth: ForwardAuth) ->
             .collect(),
         ..Default::default()
     };
+    change(&mut snap.sites[0]);
     proxelo_snapshot::validate(&snap).unwrap();
     let built = Runtime::build(&snap).unwrap();
     let server = Server::new(Runtime::empty(), 2);
@@ -383,4 +395,93 @@ fn http_passes_the_answer_on() {
     );
     assert!(r.starts_with("HTTP/1.1 413"), "{r}");
     assert_eq!(seen.lock().unwrap().len(), asked);
+}
+
+/// Services of the site are asked in order before the route is chosen, each
+/// about the request the ones before it left.
+#[test]
+fn site_services_run_before_the_route_is_chosen() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (first, _) = grpc_service(rt.handle());
+    let (second, seen) = http_service(|_| {
+        b"HTTP/1.1 200 OK\r\nX-Tier: gold\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec()
+    });
+    let addr = start_with(
+        rt.handle(),
+        &[first, second],
+        ForwardAuth::default(),
+        |site| {
+            site.forward_auths = vec![
+                grpc(ForwardAuth {
+                    upstream: 1,
+                    timeout_ms: 2000,
+                    ..Default::default()
+                }),
+                ForwardAuth {
+                    upstream: 2,
+                    timeout_ms: 2000,
+                    uri: "$request_uri".into(),
+                    copy_headers: vec!["x-tier".into()],
+                    ..Default::default()
+                },
+            ];
+            // Only a request with what both services set has a route.
+            let r = &mut site.routes[0];
+            r.access = None;
+            r.headers = [("x-user", "alice"), ("x-tier", "gold")]
+                .map(|(n, v)| ir::ValueMatch {
+                    name: n.into(),
+                    op: ir::value_match::Op::Equals as i32,
+                    value: v.into(),
+                })
+                .to_vec();
+        },
+    );
+    let r = send(
+        addr,
+        "GET /x?a=1&drop=2",
+        "X-User: root\r\nX-Tier: fake\r\nX-Secret: s3cret\r\n\r\n",
+    );
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert!(r.contains("\r\nx-up: service\r\n"), "{r}");
+    let got = r.split_once("\r\n\r\n").unwrap().1;
+    assert!(got.starts_with("GET /x?a=9 HTTP/1.1\r\n"), "{got}");
+    for gone in ["root", "fake", "s3cret", "evil"] {
+        assert!(!got.contains(gone), "{gone}: {got}");
+    }
+    {
+        let seen = seen.lock().unwrap();
+        let check = String::from_utf8_lossy(&seen[0]).into_owned();
+        assert!(check.starts_with("GET /x?a=9 HTTP/1.1\r\n"), "{check}");
+        assert!(check.contains("x-user: alice\r\n"), "{check}");
+        assert!(!check.contains("s3cret"), "{check}");
+    }
+
+    // A denial or a failure ends it: the second service is not asked.
+    let r = send(addr, "GET /deny", "\r\n");
+    assert!(r.starts_with("HTTP/1.1 402"), "{r}");
+    assert!(r.ends_with("\r\n\r\npay first"), "{r}");
+    let r = send(addr, "GET /broken", "\r\n");
+    assert!(r.starts_with("HTTP/1.1 500"), "{r}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// Without a route the site's service still decides first.
+#[test]
+fn site_services_guard_a_site_without_routes() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, _) = grpc_service(rt.handle());
+    let addr = start_with(rt.handle(), &[svc], ForwardAuth::default(), |site| {
+        site.routes.clear();
+        site.forward_auths = vec![grpc(ForwardAuth {
+            upstream: 1,
+            timeout_ms: 2000,
+            ..Default::default()
+        })];
+    });
+    let r = send(addr, "GET /plain", "\r\n");
+    assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+    let r = send(addr, "GET /", "\r\n");
+    assert!(r.starts_with("HTTP/1.1 404"), "{r}");
 }

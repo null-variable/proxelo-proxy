@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prost::Message;
-use proxelo_http1::{Body, ChunkedDecoder, HeaderKind, is_token, parse_response};
+use proxelo_http1::{Body, ChunkedDecoder, HeaderKind, Span, is_token, parse_response};
 use proxelo_snapshot::ForwardAuth;
 use tokio::time::timeout;
 
@@ -428,7 +428,64 @@ fn allow(x: &mut Exchange, ok: &Allowed) {
     }
 }
 
+/// Makes what a service changed about the request part of the request, so
+/// that whatever comes next sees it as if the client had sent it.
+fn commit(x: &mut Exchange) {
+    let lines = std::mem::take(&mut x.auth_resp);
+    let mut headers = std::mem::take(&mut x.req.headers);
+    headers.retain(|h| {
+        let name = h.name.get(&x.head);
+        !settable(name) || !x.auth_owns(name)
+    });
+    for line in lines.split(|&c| c == b'\n') {
+        let Some(colon) = line.iter().position(|&c| c == b':') else {
+            continue;
+        };
+        if settable(&line[..colon]) {
+            headers.push(&mut x.head, &line[..colon], line[colon + 1..].trim_ascii());
+        }
+    }
+    x.req.headers = headers;
+    x.auth_names.clear();
+    // New arguments go into the target: the next service is told it, and
+    // uri_changed would open internal routes to the client.
+    if std::mem::take(&mut x.uri_changed) {
+        let target = x.req.target.get(&x.head);
+        let path = target.split(|&c| c == b'?').next().unwrap_or_default();
+        let mut target = path.to_vec();
+        if !x.args.is_empty() {
+            target.push(b'?');
+            target.extend_from_slice(&x.args);
+        }
+        let start = x.head.len();
+        x.head.extend_from_slice(&target);
+        x.req.target = Span::new(start, x.head.len());
+    }
+    // Lookups may have been computed from the headers there were.
+    x.lookup_vals.fill(None);
+}
+
 impl Conn {
+    /// Asks the services of `site` about this request, before its route is
+    /// chosen. `Err` is as for [`Conn::forward_auth`].
+    pub(crate) async fn site_auth(
+        &mut self,
+        active: &Active,
+        site: &proxelo_snapshot::Site,
+    ) -> Result<(), u16> {
+        for f in &site.forward_auths {
+            // The client's versions are dropped whatever the service says.
+            for n in &f.copy_headers {
+                self.x.auth_names.extend_from_slice(n);
+                self.x.auth_names.push(b'\n');
+            }
+            self.forward_auth(active, f).await?;
+            commit(&mut self.x);
+        }
+        self.x.auth_out_site = (self.x.auth_out.len(), self.x.auth_out_names.len());
+        Ok(())
+    }
+
     /// Asks the service of `f` about this request. `Err` is the status to
     /// answer; the service's own answer, when it is the client's, is in
     /// `wasm_local` with `x.denied` set.

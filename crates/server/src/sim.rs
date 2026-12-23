@@ -120,6 +120,10 @@ pub fn simulate(rt: &Runtime, r: &HttpRequest) -> SimResult {
             out.trace.push(format!("real_ip {}", x.peer.ip()));
         }
     }
+    if !site.forward_auths.is_empty() {
+        out.trace
+            .push("the site's forward auth not simulated".into());
+    }
     let mut phases = Phases::new(site, true);
     // The access phase runs what needs no network; limits and forward auth
     // are noted and assumed to pass.

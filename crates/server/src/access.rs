@@ -226,8 +226,9 @@ impl Conn {
         // request in and the forward auth is not asked.
         self.x.auth_names.clear();
         self.x.auth_resp.clear();
-        self.x.auth_out.clear();
-        self.x.auth_out_names.clear();
+        let (lines, names) = self.x.auth_out_site;
+        self.x.auth_out.truncate(lines);
+        self.x.auth_out_names.truncate(names);
         self.x.denied = false;
         self.x.auth_user.clear();
         let inner = a.limit_except.as_ref().map(|l| &l.access);
