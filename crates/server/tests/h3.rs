@@ -747,6 +747,19 @@ async fn ech_over_http3() {
     assert_eq!(body_on(conn).await, "SUCCESS other.test example.com");
 }
 
+/// A group the client sent no key share for: the server asks for another
+/// ClientHello (HelloRetryRequest).
+#[tokio::test]
+async fn hello_retry_over_http3() {
+    let tls = ListenerTls {
+        groups: "secp384r1".into(),
+        ..Default::default()
+    };
+    let addr = start_tls(echo(), None, Some("$ssl_curve"), tls, None);
+    let (status, body, _) = get(addr, "GET", b"").await;
+    assert_eq!((status, &body[..]), (200, &b"secp384r1"[..]));
+}
+
 /// Both ends change keys while a connection runs.
 #[tokio::test]
 async fn key_updates() {
