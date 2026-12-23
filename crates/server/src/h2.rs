@@ -59,28 +59,6 @@ impl Transport for crate::io::Prefixed<SslStream<TcpStream>> {
     }
 }
 
-/// The last stream whose request head came whole in `early`, the TLS early
-/// data of a connection; 0 for none. Clients open streams in increasing
-/// order, so those up to it are early and later ones are not.
-fn last_early_stream(early: &[u8]) -> u32 {
-    const HEADERS: u8 = 1;
-    const CONTINUATION: u8 = 9;
-    const END_HEADERS: u8 = 4;
-    let mut rest = early.strip_prefix(crate::H2_PREFACE).unwrap_or(b"");
-    let mut last = 0;
-    while let Some((&[a, b, c, kind, flags, id @ ..], tail)) = rest.split_first_chunk::<9>() {
-        let len = u32::from_be_bytes([0, a, b, c]) as usize;
-        let Some(next) = tail.get(len..) else {
-            break;
-        };
-        if matches!(kind, HEADERS | CONTINUATION) && flags & END_HEADERS != 0 {
-            last = last.max(u32::from_be_bytes(id) & 0x7fff_ffff);
-        }
-        rest = next;
-    }
-    last
-}
-
 impl Transport for TcpStream {
     fn tcp(&self) -> &TcpStream {
         self
@@ -128,7 +106,7 @@ pub(crate) async fn serve<T: Transport>(
         .max_concurrent_streams(max_streams)
         .max_header_list_size(32 * 1024)
         .max_send_buffer_size(PIPE);
-    let early = last_early_stream(tls.early());
+    let early = crate::h2_early::last_early_stream(tls.early());
     // h2 writes each frame head and payload separately; buffered, the frames
     // h2 has ready go out as one TLS record and one send until it flushes,
     // as nginx's ssl_buffer_size does.

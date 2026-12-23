@@ -27,6 +27,7 @@ mod gateway;
 mod grpc;
 mod grpcweb;
 mod h2;
+mod h2_early;
 mod h3;
 mod handoff;
 mod headers;
@@ -415,7 +416,7 @@ impl Server {
 }
 
 /// The client preface of HTTP/2 (RFC 9113 3.4).
-const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+use h2_early::H2_PREFACE;
 
 /// Peeks whether the client opens with the HTTP/2 preface, waiting up to
 /// `limit` for as many bytes as it needs to tell. An HTTP/1.x request

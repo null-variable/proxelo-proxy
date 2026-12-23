@@ -11,6 +11,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 proxelo-http1 = { path = "../crates/http1" }
+proxelo-ossl = { path = "../crates/ossl" }
+openssl = "0.10"
 
 # Not part of the main workspace: cargo-fuzz needs nightly and sanitizer flags.
 [workspace]
@@ -39,6 +41,20 @@ bench = false
 [[bin]]
 name = "path"
 path = "fuzz_targets/path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h2_early"
+path = "fuzz_targets/h2_early.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quic_tls"
+path = "fuzz_targets/quic_tls.rs"
 test = false
 doc = false
 bench = false
