@@ -508,6 +508,66 @@ fn ticket_keys_are_shared_across_listeners() {
     assert!(session_of(rotated, Some(&s)).1);
 }
 
+/// A session made under one client certificate check does not get past
+/// another, though the listeners share the ticket key.
+#[test]
+fn sessions_do_not_carry_client_certificates_to_other_checks() {
+    let listener = |ca: &str| {
+        tls_listener(
+            ListenerTls {
+                default_certificate: Some(0),
+                session_ticket_keys: vec![vec![5; 80]],
+                client_auth: Some(ClientAuth {
+                    mode: client_auth::Mode::Require as i32,
+                    ca: ca.into(),
+                    depth: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            vec![],
+        )
+    };
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+    let get = |addr: SocketAddr, cert: bool, session: Option<&SslSession>| {
+        let mut b = connector();
+        if cert {
+            b.set_certificate_file(format!("{dir}/client-good.crt"), SslFiletype::PEM)
+                .unwrap();
+            b.set_private_key_file(format!("{dir}/client-good.key"), SslFiletype::PEM)
+                .unwrap();
+        }
+        let mut ssl = ssl_for(&b.build(), Some("example.com"));
+        if let Some(s) = session {
+            let s = SslSession::from_der(&s.to_der().unwrap()).unwrap();
+            proxelo_ossl::set_session(&mut ssl, &s).unwrap();
+        }
+        let mut s = ssl.connect(TcpStream::connect(addr).unwrap()).unwrap();
+        write!(
+            s,
+            "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        let der = s.ssl().session().unwrap().to_der().unwrap();
+        (
+            out[..12].to_owned(),
+            s.ssl().session_reused(),
+            SslSession::from_der(&der).unwrap(),
+        )
+    };
+    let a = listener(CLIENT_CA);
+    let same = listener(CLIENT_CA);
+    let other = listener(include_str!("data/ocsp-ca.crt"));
+    let (status, _, session) = get(a, true, None);
+    assert_eq!(status, "HTTP/1.1 200");
+    let (status, reused, _) = get(same, false, Some(&session));
+    assert_eq!((&*status, reused), ("HTTP/1.1 200", true));
+    let (status, reused, _) = get(other, false, Some(&session));
+    assert_eq!((&*status, reused), ("HTTP/1.1 400", false));
+}
+
 #[test]
 fn session_timeout_ends_resumption() {
     let addr = tls_listener(

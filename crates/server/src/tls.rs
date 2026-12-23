@@ -163,6 +163,18 @@ fn context(
     Ok(b)
 }
 
+/// The session ID context of a listener's sessions of `kind`. A session
+/// carries the verdict on its client certificate, so with a shared ticket key
+/// or cache it must not resume where certificates are checked differently.
+fn session_context(t: &ListenerTls, kind: &[u8]) -> [u8; 32] {
+    let mut h = openssl::sha::Sha256::new();
+    h.update(kind);
+    if let Some(ca) = &t.client_auth {
+        h.update(format!("{ca:?}").as_bytes());
+    }
+    h.finish()
+}
+
 fn settings(
     t: &ListenerTls,
     http2: bool,
@@ -208,8 +220,7 @@ fn settings(
         b.set_session_cache_mode(SslSessionCacheMode::SERVER);
         b.set_session_cache_size(i32::try_from(t.session_cache_size).unwrap_or(i32::MAX));
     }
-    // Session IDs and tickets are bound to the listener's settings.
-    b.set_session_id_context(b"proxelo")?;
+    b.set_session_id_context(&session_context(t, b"proxelo"))?;
     proxelo_ossl::set_session_timeout(&mut b, t.session_timeout.as_secs() as u32);
     if t.session_tickets {
         proxelo_ossl::set_ticket_keys(&mut b, &t.ticket_keys).map_err(|_| ErrorStack::get())?;
@@ -363,8 +374,8 @@ fn quic_context(
     let set = |b: &mut SslContextBuilder| {
         b.set_min_proto_version(Some(SslVersion::TLS1_3))?;
         b.set_max_proto_version(Some(SslVersion::TLS1_3))?;
-        let id = [&b"proxelo-quic"[..], &credit.to_be_bytes()].concat();
-        b.set_session_id_context(&id)?;
+        let kind = [&b"proxelo-quic"[..], &credit.to_be_bytes()].concat();
+        b.set_session_id_context(&session_context(t, &kind))?;
         if t.early_data {
             // The only size QUIC allows (RFC 9001 4.6.1); flow control
             // bounds what is sent.
