@@ -2069,6 +2069,36 @@ fn expires() {
     assert_eq!(b, b"v", "{h}");
 }
 
+/// The rewrites of an error page see the status it is for in $status.
+#[test]
+fn error_page_rewrites_by_status() {
+    use path_match::Kind::Prefix;
+    let root = www();
+    std::fs::write(root.join("err-404.html"), "custom 404").unwrap();
+    let mut named = route(Prefix, "/", static_root(&root));
+    named.rewrites = vec![ir::Rewrite {
+        regex: "^.*$".into(),
+        replacement: "/err-$status.html".into(),
+        flag: ir::rewrite::Flag::Break.into(),
+        ..Default::default()
+    }];
+    let mut r = route(Prefix, "/", static_root(&root));
+    r.error_pages = vec![ir::ErrorPage {
+        codes: vec![404],
+        target: Some(ir::error_page::Target::Named(0)),
+        status: None,
+    }];
+    let mut snap = snapshot(vec![r], vec![]);
+    snap.sites[0].named_routes = vec![named];
+    let (_server, addr) = start(&snap);
+    let (h, body) = get(
+        addr,
+        "GET /missing HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status(&h), 404, "{h}");
+    assert_eq!(body, b"custom 404");
+}
+
 #[test]
 fn error_page_recursion_and_conditionals() {
     use path_match::Kind::Prefix;

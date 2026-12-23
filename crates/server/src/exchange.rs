@@ -56,6 +56,8 @@ pub(crate) struct Exchange {
     pub error_paged: bool,
     /// Status set by an error page for the final response, 0 for none.
     pub err_status: u16,
+    /// The status the error page is for: $status until the response has one.
+    pub paged_status: u16,
     /// An error page turned the request into a GET; its body is not sent on.
     pub as_get: bool,
     /// Over TLS, with what the handshake chose.
@@ -334,6 +336,7 @@ impl Exchange {
             uri_changed: false,
             error_paged: false,
             err_status: 0,
+            paged_status: 0,
             as_get: false,
             tls: None,
             session: None,
@@ -533,6 +536,7 @@ impl Exchange {
         self.uri_changed = false;
         self.error_paged = false;
         self.err_status = 0;
+        self.paged_status = 0;
         self.as_get = false;
         self.drop_upstream_body = false;
         self.no_ranges = false;

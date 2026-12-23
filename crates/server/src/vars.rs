@@ -389,8 +389,9 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         Var::TimeLocal => out.extend_from_slice(&crate::worker::clock().local),
         Var::TimeIso8601 => out.extend_from_slice(&crate::worker::clock().iso8601),
         Var::Status => {
-            if x.sent.status != 0 {
-                push_u64(out, u64::from(x.sent.status));
+            let status = [x.sent.status, x.err_status, x.paged_status];
+            if let Some(s) = status.into_iter().find(|s| *s != 0) {
+                push_u64(out, u64::from(s));
             }
         }
         Var::BytesSent => push_u64(out, x.sent.bytes),

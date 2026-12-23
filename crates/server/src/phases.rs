@@ -534,6 +534,7 @@ impl<'s> Phases<'s> {
             }
         }
         x.err_status = page.status.unwrap_or(status);
+        x.paged_status = status;
         // The redirected request is a GET without a body, unless HEAD.
         to_get(x);
         Err(match &page.target {
