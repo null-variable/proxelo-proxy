@@ -42,12 +42,43 @@ const MAX_HEAD: usize = 64 * 1024;
 /// The connection HTTP/2 runs on: TLS, or plain TCP.
 pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Send + 'static {
     fn tcp(&self) -> &TcpStream;
+
+    /// The TLS early data the connection starts with.
+    fn early(&self) -> &[u8] {
+        b""
+    }
 }
 
 impl Transport for crate::io::Prefixed<SslStream<TcpStream>> {
     fn tcp(&self) -> &TcpStream {
         self.inner_ref().get_ref()
     }
+
+    fn early(&self) -> &[u8] {
+        self.prefix()
+    }
+}
+
+/// The last stream whose request head came whole in `early`, the TLS early
+/// data of a connection; 0 for none. Clients open streams in increasing
+/// order, so those up to it are early and later ones are not.
+fn last_early_stream(early: &[u8]) -> u32 {
+    const HEADERS: u8 = 1;
+    const CONTINUATION: u8 = 9;
+    const END_HEADERS: u8 = 4;
+    let mut rest = early.strip_prefix(crate::H2_PREFACE).unwrap_or(b"");
+    let mut last = 0;
+    while let Some((&[a, b, c, kind, flags, id @ ..], tail)) = rest.split_first_chunk::<9>() {
+        let len = u32::from_be_bytes([0, a, b, c]) as usize;
+        let Some(next) = tail.get(len..) else {
+            break;
+        };
+        if matches!(kind, HEADERS | CONTINUATION) && flags & END_HEADERS != 0 {
+            last = last.max(u32::from_be_bytes(id) & 0x7fff_ffff);
+        }
+        rest = next;
+    }
+    last
 }
 
 impl Transport for TcpStream {
@@ -97,9 +128,7 @@ pub(crate) async fn serve<T: Transport>(
         .max_concurrent_streams(max_streams)
         .max_header_list_size(32 * 1024)
         .max_send_buffer_size(PIPE);
-    // `tls` starts with the early data. nginx sets $ssl_early_data for
-    // streams that arrived before the handshake ended; h2 cannot tell which
-    // those were, so none are marked.
+    let early = last_early_stream(tls.early());
     // h2 writes each frame head and payload separately; buffered, the frames
     // h2 has ready go out as one TLS record and one send until it flushes,
     // as nginx's ssl_buffer_size does.
@@ -119,6 +148,7 @@ pub(crate) async fn serve<T: Transport>(
         (proxy, tcp),
         max_streams,
         keepalive_requests,
+        early,
     )
     .await;
     // nginx lingers after the GOAWAY of an HTTP/2 connection too: closed
@@ -144,6 +174,8 @@ async fn accept<T: Transport>(
     (proxy, tcp): (Option<crate::pp::Header>, Option<Arc<std::net::TcpStream>>),
     max_streams: u32,
     keepalive_requests: u64,
+    // The last stream that came in TLS early data.
+    last_early: u32,
 ) {
     let (listener, local, peer) = addrs;
     // Rapid reset (CVE-2023-44487): a stream the client resets no longer
@@ -196,6 +228,7 @@ async fn accept<T: Transport>(
         let server = server.clone();
         let info = info.clone();
         let tcp = tcp.clone();
+        let early = respond.stream_id().as_u32() <= last_early;
         tokio::spawn(async move {
             let from = From {
                 listener,
@@ -204,6 +237,7 @@ async fn accept<T: Transport>(
                 info,
                 proxy,
                 tcp,
+                early,
             };
             // Boxed: the task then stays small, and tokio's moves of it on
             // spawn and completion do not copy the stream's whole state.
@@ -323,6 +357,8 @@ struct From {
     proxy: Option<crate::pp::Header>,
     /// The connection's socket, for `$tcpinfo_*`.
     tcp: Option<Arc<std::net::TcpStream>>,
+    /// The request came in TLS early data.
+    early: bool,
 }
 
 async fn stream(
@@ -342,6 +378,7 @@ async fn stream(
     // those of the worker's last stream are taken over instead of grown
     // anew, and given back when this one ends.
     SPARE.with_borrow_mut(|s| s.lend(&mut c));
+    c.buf.set_all_early(from.early);
     c.x.tls = from.info;
     c.x.proxy = from.proxy;
     c.x.tcp_sock = from.tcp;

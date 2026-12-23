@@ -349,6 +349,10 @@ impl<S> Prefixed<S> {
     pub(crate) fn inner_ref(&self) -> &S {
         &self.inner
     }
+
+    pub(crate) fn prefix(&self) -> &[u8] {
+        &self.prefix
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {

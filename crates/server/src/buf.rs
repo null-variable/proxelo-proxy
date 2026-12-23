@@ -22,14 +22,14 @@ impl Buf {
         }
     }
 
-    /// A buffer that starts with `early`, the TLS early data read with the
-    /// handshake.
-    /// Marks everything the buffer will hold as early data, or nothing: a
-    /// QUIC stream opened before the handshake ended.
+    /// Marks everything the buffer will hold as early data, or nothing: an
+    /// HTTP/2 or QUIC stream opened before the handshake ended.
     pub fn set_all_early(&mut self, early: bool) {
         self.early = if early { usize::MAX } else { 0 };
     }
 
+    /// A buffer that starts with `early`, the TLS early data read with the
+    /// handshake.
     pub fn with_early(early: Vec<u8>) -> Self {
         Self {
             end: early.len(),

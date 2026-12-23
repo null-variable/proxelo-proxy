@@ -1483,7 +1483,7 @@ fn early_data_over_http2() {
         listeners: vec![0],
         hostnames: hosts(&["example.com"]),
         certificates: vec![0],
-        routes: vec![ret("h2")],
+        routes: vec![ret("h2=[$ssl_early_data]")],
         ..Default::default()
     };
     site.routes[0].path.as_mut().unwrap().value = "/".into();
@@ -1524,8 +1524,12 @@ fn early_data_over_http2() {
     }
     let mut first =
         b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
-    first.extend_from_slice(&[0, 0, block.len() as u8, 1, 5, 0, 0, 0, 1]);
-    first.extend_from_slice(&block);
+    let request = |id| {
+        let mut f = vec![0, 0, block.len() as u8, 1, 5, 0, 0, 0, id];
+        f.extend_from_slice(&block);
+        f
+    };
+    first.extend_from_slice(&request(1));
     let run = |resume: Option<&SslSession>| {
         let mut ssl = ssl_for(&c, Some("example.com"));
         if let Some(s) = resume {
@@ -1544,26 +1548,35 @@ fn early_data_over_http2() {
         s.get_ref()
             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
             .unwrap();
-        let mut got = Vec::new();
-        let mut buf = [0u8; 4096];
-        // Until the body "h2" arrives.
-        while !got.windows(2).any(|w| w == b"h2") {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => got.extend_from_slice(&buf[..n]),
+        // The value in the next body "h2=[...]".
+        let body = |s: &mut SslStream<TcpStream>| {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let text = String::from_utf8_lossy(&got);
+                if let Some((v, _)) = text
+                    .split_once("h2=[")
+                    .and_then(|(_, rest)| rest.split_once(']'))
+                {
+                    return v.to_string();
+                }
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "closed after {text}");
+                got.extend_from_slice(&buf[..n]);
             }
-        }
+        };
+        let one = body(&mut s);
+        // A second stream, after the handshake.
+        s.write_all(&request(3)).unwrap();
+        let two = body(&mut s);
         let der = s.ssl().session().unwrap().to_der().unwrap();
-        (
-            got.windows(2).any(|w| w == b"h2"),
-            accepted,
-            SslSession::from_der(&der).unwrap(),
-        )
+        ([one, two], accepted, SslSession::from_der(&der).unwrap())
     };
-    let (ok, _, s) = run(None);
-    assert!(ok);
-    let (ok, accepted, _) = run(Some(&s));
-    assert!(accepted && ok);
+    let (early, _, s) = run(None);
+    assert_eq!(early, ["", ""]);
+    let (early, accepted, _) = run(Some(&s));
+    assert!(accepted);
+    assert_eq!(early, ["1", ""]);
 }
 
 /// ChaCha20-Poly1305 is offered by default, in TLS 1.3 and 1.2, for

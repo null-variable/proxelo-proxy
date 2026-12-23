@@ -462,9 +462,6 @@ impl Exchange {
         &self.request_id
     }
 
-    /// Starts the request parsed into `req` from `head`: host, path and
-    /// arguments. `Err` is the status to answer, 400 for a path that leaves
-    /// the root.
     /// What the Server header says; `None` when it is not sent.
     pub fn server_tokens(&self) -> Option<proxelo_snapshot::ServerTokens> {
         (!self.no_server).then_some(self.http.server_tokens)
@@ -481,6 +478,9 @@ impl Exchange {
         self.resp_extra.extend_from_slice(&self.err_lines);
     }
 
+    /// Starts the request parsed into `req` from `head`: host, path and
+    /// arguments. `Err` is the status to answer, 400 for a path that leaves
+    /// the root.
     pub fn begin(&mut self) -> Result<(), u16> {
         self.caps.clear();
         self.request_id_set = false;
