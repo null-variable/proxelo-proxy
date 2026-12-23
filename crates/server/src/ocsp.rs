@@ -18,7 +18,7 @@ use openssl::ocsp::{
 use openssl::ssl::{SslContext, SslRef};
 use openssl::stack::{Stack, StackRef};
 use openssl::x509::store::{X509Store, X509StoreBuilder};
-use openssl::x509::{X509, X509Ref, X509VerifyResult};
+use openssl::x509::{X509, X509Ref, X509StoreContext, X509VerifyResult};
 use proxelo_snapshot::{Certificate, ClientOcsp, OcspResponder, Stapling};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -391,6 +391,8 @@ impl ClientCheck {
 /// What a connection's ssl_ocsp check needs, taken from the handshake.
 pub(crate) struct ClientQuery {
     check: Arc<ClientCheck>,
+    /// From the client's certificate to the root; empty when a resumed
+    /// session's could not be built again, which fails the check.
     chain: Stack<X509>,
 }
 
@@ -401,12 +403,34 @@ pub(crate) fn client_query(ssl: &SslRef) -> Option<ClientQuery> {
     if ssl.verify_result() != X509VerifyResult::OK {
         return None;
     }
-    ssl.peer_certificate()?;
-    let mut chain = Stack::new().ok()?;
-    for c in ssl.verified_chain()? {
-        chain.push(c.to_owned()).ok()?;
-    }
+    let cert = ssl.peer_certificate()?;
+    // A resumed session has the certificate but not the chain it verified
+    // with, nor the verdict of the check.
+    let chain = match ssl.verified_chain() {
+        Some(c) => copy(c),
+        None => build_chain(&check.store, &cert),
+    };
+    let chain = chain.or_else(|_| Stack::new()).ok()?;
     Some(ClientQuery { check, chain })
+}
+
+fn copy(chain: &StackRef<X509>) -> Result<Stack<X509>, ErrorStack> {
+    let mut out = Stack::new()?;
+    for c in chain {
+        out.push(c.to_owned())?;
+    }
+    Ok(out)
+}
+
+/// The chain of `cert` with the certificates of `store`; empty for none.
+fn build_chain(store: &X509Store, cert: &X509Ref) -> Result<Stack<X509>, ErrorStack> {
+    let none = Stack::new()?;
+    X509StoreContext::new()?.init(store, cert, &none, |c| {
+        if !c.verify_cert()? {
+            return Stack::new();
+        }
+        c.chain().map_or_else(Stack::new, copy)
+    })
 }
 
 impl ClientQuery {
@@ -415,6 +439,9 @@ impl ClientQuery {
     pub(crate) async fn run(self) -> Result<(), &'static str> {
         const FAILED: &str = "certificate status request failed";
         let n = self.chain.len();
+        if n == 0 {
+            return Err(FAILED);
+        }
         let mut i = 0;
         while i + 1 < n && !(self.check.leaf && i == 1) {
             let cert = &self.chain[i];

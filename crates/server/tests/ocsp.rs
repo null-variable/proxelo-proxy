@@ -374,6 +374,46 @@ fn client_ocsp_failure_reasons() {
     assert!(failed.starts_with("HTTP/1.1 400"), "{failed}");
 }
 
+/// A session does not have the verdict of ssl_ocsp, so a resumed connection
+/// is checked again.
+#[test]
+fn client_ocsp_of_resumed_sessions() {
+    let r = responder(vec![(GOOD, GOOD_OCSP), (REVOKED, REVOKED_OCSP)], "200 OK");
+    let addr = start(client_ocsp(&format!("http://{}", r.addr), false, ""));
+    for (name, want) in [("good", "HTTP/1.1 200"), ("revoked", "HTTP/1.1 400")] {
+        let mut session: Option<Vec<u8>> = None;
+        for resumed in [false, true] {
+            let mut b = SslConnector::builder(SslMethod::tls_client()).unwrap();
+            b.set_verify(SslVerifyMode::NONE);
+            b.set_certificate_file(format!("{DATA}/ocsp-{name}.crt"), SslFiletype::PEM)
+                .unwrap();
+            b.set_private_key_file(format!("{DATA}/ocsp-{name}.key"), SslFiletype::PEM)
+                .unwrap();
+            let mut ssl = b
+                .build()
+                .configure()
+                .unwrap()
+                .into_ssl("example.com")
+                .unwrap();
+            if let Some(der) = &session {
+                let old = openssl::ssl::SslSession::from_der(der).unwrap();
+                proxelo_ossl::set_session(&mut ssl, &old).unwrap();
+            }
+            let mut s = ssl.connect(TcpStream::connect(addr).unwrap()).unwrap();
+            write!(
+                s,
+                "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            assert_eq!(s.ssl().session_reused(), resumed, "{name}");
+            assert!(out.starts_with(want), "{name} resumed={resumed}: {out}");
+            session = Some(s.ssl().session().unwrap().to_der().unwrap());
+        }
+    }
+}
+
 #[test]
 fn client_ocsp_cache_is_shared() {
     let r = responder(vec![(GOOD, GOOD_OCSP), (REVOKED, REVOKED_OCSP)], "200 OK");
