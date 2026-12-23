@@ -5,6 +5,8 @@
 //! offered (groups and cipher suites). Everything else uses
 //! the `openssl` crate directly.
 
+pub mod quic;
+
 use std::ffi::{CString, c_char, c_int, c_long, c_uchar, c_uint, c_void};
 use std::sync::LazyLock;
 

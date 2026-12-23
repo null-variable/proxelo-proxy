@@ -621,3 +621,149 @@ async fn required_client_certificate_refuses_http3() {
         assert_eq!(status, want, "{mode:?} {reject}");
     }
 }
+
+const ECH_PEM: &str = include_str!("data/ech.pem");
+const ECH_OLD_PEM: &str = include_str!("data/ech-old.pem");
+
+/// A client that keeps its sessions and offers early data.
+fn resuming(
+    builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>,
+) -> quinn::Endpoint {
+    let mut tls = builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCert))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls.enable_early_data = true;
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    ep
+}
+
+fn builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVersions> {
+    rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+}
+
+fn plain() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    builder()
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+}
+
+/// The body of a GET on `conn`.
+async fn body_on(conn: quinn::Connection) -> String {
+    let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    let drive = tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    let req = http::Request::get("https://example.com/").body(()).unwrap();
+    let mut stream = send.send_request(req).await.unwrap();
+    stream.finish().await.unwrap();
+    assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+    let mut out = Vec::new();
+    while let Some(mut d) = stream.recv_data().await.unwrap() {
+        out.extend_from_slice(&d.copy_to_bytes(d.remaining()));
+    }
+    drive.abort();
+    String::from_utf8(out).unwrap()
+}
+
+/// ssl_early_data: a resuming client's request in 0-RTT is served and
+/// marked, one after the handshake is not, and without it none is offered.
+#[tokio::test]
+async fn early_data_over_http3() {
+    let text = Some("early=[$ssl_early_data] reused=$ssl_session_reused");
+    let tls = |early_data| ListenerTls {
+        early_data,
+        ..Default::default()
+    };
+    let addr = start_tls(echo(), None, text, tls(true), None);
+    let ep = resuming(plain());
+    let conn = ep.connect(addr, "example.com").unwrap().await.unwrap();
+    assert_eq!(body_on(conn).await, "early=[] reused=.");
+    let Ok((conn, accepted)) = ep.connect(addr, "example.com").unwrap().into_0rtt() else {
+        panic!("no 0-RTT offered");
+    };
+    assert_eq!(body_on(conn.clone()).await, "early=[1] reused=r");
+    assert!(accepted.await);
+    // The connection goes on past the handshake.
+    let (mut s, _r) = conn.open_bi().await.unwrap();
+    s.finish().unwrap();
+    assert!(conn.close_reason().is_none());
+
+    let addr = start_tls(echo(), None, text, tls(false), None);
+    let ep = resuming(plain());
+    let conn = ep.connect(addr, "example.com").unwrap().await.unwrap();
+    assert_eq!(body_on(conn).await, "early=[] reused=.");
+    let again = ep.connect(addr, "example.com").unwrap().into_0rtt();
+    let Err(connecting) = again else {
+        panic!("0-RTT offered without ssl_early_data");
+    };
+    assert_eq!(
+        body_on(connecting.await.unwrap()).await,
+        "early=[] reused=r"
+    );
+}
+
+/// ssl_ech_file: the inner name reaches the site and the variables tell.
+#[tokio::test]
+async fn ech_over_http3() {
+    use base64::Engine as _;
+    if !proxelo_ossl::ECH {
+        return;
+    }
+    let tls = ListenerTls {
+        ech_keys: vec![ECH_PEM.into(), ECH_OLD_PEM.into()],
+        ..Default::default()
+    };
+    let text = "$ssl_ech_status $ssl_ech_outer_server_name $ssl_server_name";
+    let addr = start_tls(echo(), None, Some(text), tls, None);
+    let ep = resuming(plain());
+    let conn = ep.connect(addr, "example.com").unwrap().await.unwrap();
+    assert_eq!(body_on(conn).await, "NOT_TRIED  example.com");
+
+    let b64: String = ECH_OLD_PEM
+        .split("-----BEGIN ECHCONFIG-----")
+        .nth(1)
+        .unwrap()
+        .split("-----END")
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    let list = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .unwrap();
+    let config = rustls::client::EchConfig::new(
+        list.into(),
+        rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
+    )
+    .unwrap();
+    let ep = resuming(builder().with_ech(config.into()).unwrap());
+    let conn = ep.connect(addr, "example.com").unwrap().await.unwrap();
+    assert_eq!(body_on(conn).await, "SUCCESS other.test example.com");
+}
+
+/// Both ends change keys while a connection runs.
+#[tokio::test]
+async fn key_updates() {
+    let addr = start_with(echo(), None, Some("ok"));
+    let ep = client(b"h3");
+    let conn = ep.connect(addr, "example.com").unwrap().await.unwrap();
+    let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .unwrap();
+    let drive = tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    for _ in 0..4 {
+        let req = http::Request::get("https://example.com/").body(()).unwrap();
+        let mut stream = send.send_request(req).await.unwrap();
+        stream.finish().await.unwrap();
+        assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+        while stream.recv_data().await.unwrap().is_some() {}
+        conn.force_key_update();
+    }
+    drive.abort();
+}

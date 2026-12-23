@@ -93,10 +93,11 @@ Both serve HTTP/1.1, and HTTP/2 and TLS on TLS listeners:
   conditional requests on hits, and `$upstream_cache_status`. The control
   plane purges by key, key prefix, Cache-Tag or a whole zone.
 - HTTP/3 over QUIC (`quinn` and `h3`) on TLS listeners that enable it, on
-  the same UDP address, with TLS 1.3 (rustls with `aws-lc-rs`) and the
-  sites' certificates chosen by SNI. The key exchange prefers the hybrid
-  post-quantum X25519MLKEM768, as OpenSSL 3.5 does over TCP; the
-  listener's groups restrict it the same way. TLS responses advertise it
+  the same UDP address, with OpenSSL's TLS 1.3 (3.5 or newer) and the
+  listener's settings: the sites' certificates chosen by SNI, groups (the
+  hybrid post-quantum X25519MLKEM768 first by default), session tickets,
+  0-RTT (`$ssl_early_data`) and, with OpenSSL 4, ECH. Client certificates
+  are not asked for. Packets are protected with `aws-lc-rs`. TLS responses advertise it
   with Alt-Svc. Requests run through the
   same phases as HTTP/1.1 and HTTP/2.
 - HTTP/2 through ALPN (the `h2` crate) on TLS listeners. Each stream runs

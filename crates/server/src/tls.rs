@@ -334,77 +334,124 @@ pub(crate) fn build(rt: &Arc<Runtime>) -> Result<Box<[Option<Acceptor>]>, String
         .iter()
         .enumerate()
         .map(|(li, l)| {
-            let Some(t) = &l.tls else {
-                return Ok(None);
-            };
-            let err = |e: String| format!("listeners[{li}].tls: {e}");
-            // A context per certificate any site of this listener offers.
-            let mut by_cert: HashMap<u32, SslContext> = HashMap::new();
-            for site in rt
-                .sites
-                .iter()
-                .filter(|s| s.listeners.contains(&(li as u32)))
-            {
-                if let Some(&c) = site.certificates.first()
-                    && let std::collections::hash_map::Entry::Vacant(v) = by_cert.entry(c)
-                {
-                    let ctx =
-                        context(t, l.http2, Some(&rt.certificates[c as usize])).map_err(err)?;
-                    v.insert(ctx.build());
-                }
-            }
-            let default = t.default_certificate.map(|c| &rt.certificates[c as usize]);
-            let mut base = context(t, l.http2, default).map_err(err)?;
-            // OpenSSL reads the client's status request only when the
-            // context the handshake starts on has a status callback, which
-            // is before SNI picks the certificate's.
-            // With ssl_stapling every certificate may get a response.
-            let staples = |c: &Certificate| !c.ocsp.is_empty() || t.stapling.is_some();
-            let stapled = default.is_some_and(staples)
-                || by_cert
-                    .keys()
-                    .any(|&c| staples(&rt.certificates[c as usize]));
-            if stapled && !default.is_some_and(staples) {
-                base.set_status_callback(|_| Ok(false))
-                    .map_err(|e| err(e.to_string()))?;
-            }
-            let rt = Arc::clone(rt);
-            let has_default = default.is_some();
-            base.set_servername_callback(move |ssl, alert| {
-                // nginx ssl_reject_handshake: the site for the name, or the
-                // default site without one, refuses the handshake.
-                let rejected =
-                    |s: Option<u32>| s.is_some_and(|s| rt.sites[s as usize].reject_handshake);
-                let Some(name) = ssl.servername(NameType::HOST_NAME) else {
-                    if rejected(rt.listeners[li].site(None).ok().flatten()) {
-                        *alert = SslAlert::UNRECOGNIZED_NAME;
-                        return Err(SniError::ALERT_FATAL);
-                    }
-                    return if has_default {
-                        Ok(())
-                    } else {
-                        Err(SniError::ALERT_FATAL)
-                    };
-                };
-                let name = name.trim_end_matches('.').to_ascii_lowercase();
-                let site = rt.listeners[li].site(Some(name.as_bytes())).ok().flatten();
-                if rejected(site) {
-                    *alert = SslAlert::UNRECOGNIZED_NAME;
-                    return Err(SniError::ALERT_FATAL);
-                }
-                let cert = site.and_then(|s| rt.sites[s as usize].certificates.first().copied());
-                match cert.and_then(|c| by_cert.get(&c)) {
-                    Some(ctx) => ssl.set_ssl_context(ctx).map_err(|_| SniError::ALERT_FATAL),
-                    // A challenge-only name has no site certificate yet.
-                    None if has_default || TLS_CHALLENGES.load().contains_key(name.as_str()) => {
-                        Ok(())
-                    }
-                    None => Err(SniError::ALERT_FATAL),
-                }
-            });
-            Ok(Some(Acceptor { base: base.build() }))
+            l.tls
+                .as_ref()
+                .map(|t| acceptor(rt, li, t, |c| context(t, l.http2, c)))
+                .transpose()
         })
         .collect()
+}
+
+/// The acceptor of listener `li` for HTTP/3; `hq` also takes hq-interop.
+pub(crate) fn quic(rt: &Arc<Runtime>, li: usize, hq: bool) -> Result<Acceptor, String> {
+    let t = rt.listeners[li].tls.as_ref().ok_or("http3 requires tls")?;
+    let credit = rt.listeners[li].quic.stream_buffer;
+    acceptor(rt, li, t, |c| quic_context(t, hq, credit, c))
+}
+
+/// [`context`] for QUIC: TLS 1.3 only, whatever TCP takes, and no client
+/// certificate is asked for. Sessions are kept apart from TCP's, which may
+/// carry one, and from those of another stream `credit`: early data uses the
+/// limits the client remembers, which must not shrink (RFC 9000 7.4.1).
+fn quic_context(
+    t: &ListenerTls,
+    hq: bool,
+    credit: u64,
+    cert: Option<&Certificate>,
+) -> Result<SslContextBuilder, String> {
+    let mut b = context(t, false, cert)?;
+    let set = |b: &mut SslContextBuilder| {
+        b.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+        b.set_max_proto_version(Some(SslVersion::TLS1_3))?;
+        let id = [&b"proxelo-quic"[..], &credit.to_be_bytes()].concat();
+        b.set_session_id_context(&id)?;
+        if t.early_data {
+            // The only size QUIC allows (RFC 9001 4.6.1); flow control
+            // bounds what is sent.
+            proxelo_ossl::set_early_data(b, u32::MAX)?;
+        }
+        Ok::<_, ErrorStack>(())
+    };
+    set(&mut b).map_err(|e| e.to_string())?;
+    b.set_verify(SslVerifyMode::NONE);
+    b.set_alpn_select_callback(move |_, client| {
+        let offered = |p: &[u8]| protocols(client).find(|&o| o == p);
+        offered(b"h3")
+            .or_else(|| offered(crate::h3::HQ).filter(|_| hq))
+            .ok_or(AlpnError::ALERT_FATAL)
+    });
+    Ok(b)
+}
+
+/// The contexts of listener `li`, each made by `context` for a certificate.
+fn acceptor(
+    rt: &Arc<Runtime>,
+    li: usize,
+    t: &ListenerTls,
+    context: impl Fn(Option<&Certificate>) -> Result<SslContextBuilder, String>,
+) -> Result<Acceptor, String> {
+    let err = |e: String| format!("listeners[{li}].tls: {e}");
+    // A context per certificate any site of this listener offers.
+    let mut by_cert: HashMap<u32, SslContext> = HashMap::new();
+    for site in rt
+        .sites
+        .iter()
+        .filter(|s| s.listeners.contains(&(li as u32)))
+    {
+        if let Some(&c) = site.certificates.first()
+            && let std::collections::hash_map::Entry::Vacant(v) = by_cert.entry(c)
+        {
+            let ctx = context(Some(&rt.certificates[c as usize])).map_err(err)?;
+            v.insert(ctx.build());
+        }
+    }
+    let default = t.default_certificate.map(|c| &rt.certificates[c as usize]);
+    let mut base = context(default).map_err(err)?;
+    // OpenSSL reads the client's status request only when the
+    // context the handshake starts on has a status callback, which
+    // is before SNI picks the certificate's.
+    // With ssl_stapling every certificate may get a response.
+    let staples = |c: &Certificate| !c.ocsp.is_empty() || t.stapling.is_some();
+    let stapled = default.is_some_and(staples)
+        || by_cert
+            .keys()
+            .any(|&c| staples(&rt.certificates[c as usize]));
+    if stapled && !default.is_some_and(staples) {
+        base.set_status_callback(|_| Ok(false))
+            .map_err(|e| err(e.to_string()))?;
+    }
+    let rt = Arc::clone(rt);
+    let has_default = default.is_some();
+    base.set_servername_callback(move |ssl, alert| {
+        // nginx ssl_reject_handshake: the site for the name, or the
+        // default site without one, refuses the handshake.
+        let rejected = |s: Option<u32>| s.is_some_and(|s| rt.sites[s as usize].reject_handshake);
+        let Some(name) = ssl.servername(NameType::HOST_NAME) else {
+            if rejected(rt.listeners[li].site(None).ok().flatten()) {
+                *alert = SslAlert::UNRECOGNIZED_NAME;
+                return Err(SniError::ALERT_FATAL);
+            }
+            return if has_default {
+                Ok(())
+            } else {
+                Err(SniError::ALERT_FATAL)
+            };
+        };
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        let site = rt.listeners[li].site(Some(name.as_bytes())).ok().flatten();
+        if rejected(site) {
+            *alert = SslAlert::UNRECOGNIZED_NAME;
+            return Err(SniError::ALERT_FATAL);
+        }
+        let cert = site.and_then(|s| rt.sites[s as usize].certificates.first().copied());
+        match cert.and_then(|c| by_cert.get(&c)) {
+            Some(ctx) => ssl.set_ssl_context(ctx).map_err(|_| SniError::ALERT_FATAL),
+            // A challenge-only name has no site certificate yet.
+            None if has_default || TLS_CHALLENGES.load().contains_key(name.as_str()) => Ok(()),
+            None => Err(SniError::ALERT_FATAL),
+        }
+    });
+    Ok(Acceptor { base: base.build() })
 }
 
 /// Builds the contexts of streams that terminate TLS, indexed like

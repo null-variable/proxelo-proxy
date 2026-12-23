@@ -46,6 +46,7 @@ mod passwd;
 mod phases;
 mod pp;
 mod proxy;
+mod quic_tls;
 mod range;
 mod ratelimit;
 mod reply;
