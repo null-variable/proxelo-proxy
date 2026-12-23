@@ -165,6 +165,7 @@ type H2Conn<T> = h2::server::Connection<tokio::io::BufWriter<T>, Bytes>;
 
 /// Takes the streams of `conn` until it ends; `addrs` is the listener,
 /// local and peer address.
+#[allow(clippy::too_many_arguments)]
 async fn accept<T: Transport>(
     conn: &mut H2Conn<T>,
     server: &Arc<Server>,
