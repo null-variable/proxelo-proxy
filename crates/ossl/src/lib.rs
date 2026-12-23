@@ -22,7 +22,6 @@ use openssl_sys as ffi;
 unsafe extern "C" {
     fn SSL_CTX_compress_certs(ctx: *mut ffi::SSL_CTX, alg: c_int) -> c_int;
     fn SSL_CTX_set_max_early_data(ctx: *mut ffi::SSL_CTX, max: u32) -> c_int;
-    fn SSL_in_early_data(s: *const ffi::SSL) -> c_int;
     fn SSL_get_early_data_status(s: *const ffi::SSL) -> c_int;
     fn SSL_CTX_set_options(ctx: *mut ffi::SSL_CTX, op: u64) -> u64;
     fn SSL_CTX_clear_options(ctx: *mut ffi::SSL_CTX, op: u64) -> u64;
@@ -77,13 +76,6 @@ pub fn set_early_data(b: &mut SslContextBuilder, max: u32) -> Result<(), ErrorSt
         SSL_CTX_set_options(b.as_ptr(), NO_ANTI_REPLAY);
     }
     Ok(())
-}
-
-/// Whether the connection is still reading early data, before the
-/// handshake ends (nginx $ssl_early_data).
-pub fn in_early_data(ssl: &SslRef) -> bool {
-    // SAFETY: a read of the connection's state.
-    unsafe { SSL_in_early_data(ssl.as_ptr()) == 1 }
 }
 
 /// Whether the server accepted the early data sent on this connection
