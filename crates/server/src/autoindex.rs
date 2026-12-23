@@ -398,7 +398,7 @@ impl Conn {
         let keep = self.x.keeps_alive() && keeps_alive(status) && (chunked || head);
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, status, b"");
+        reply::start(out, self.x.server_tokens(), status, b"");
         out.extend_from_slice(b"Content-Type: ");
         out.extend_from_slice(ctype);
         out.extend_from_slice(b"\r\n");

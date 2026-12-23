@@ -154,7 +154,7 @@ impl Conn {
 
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, status, b"");
+        reply::start(out, self.x.server_tokens(), status, b"");
         if !not_modified {
             out.extend_from_slice(b"Content-Type: ");
             if boundary != 0 {
@@ -255,7 +255,7 @@ impl Conn {
         };
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, status, b"");
+        reply::start(out, self.x.server_tokens(), status, b"");
         out.extend_from_slice(b"Content-Type: ");
         out.extend_from_slice(mime);
         out.extend_from_slice(b"\r\n");
@@ -519,7 +519,7 @@ impl Conn {
     async fn unsatisfiable(&mut self, len: u64, keep: KeepAlive) -> KeepAlive {
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, 416, b"");
+        reply::start(out, self.x.server_tokens(), 416, b"");
         out.extend_from_slice(b"Content-Range: bytes */");
         push_u64(out, len);
         out.extend_from_slice(b"\r\n");
@@ -551,7 +551,7 @@ impl Conn {
         let body_len = HEADER.len() as u64 + len - start;
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, status, b"");
+        reply::start(out, self.x.server_tokens(), status, b"");
         out.extend_from_slice(b"Content-Type: ");
         out.extend_from_slice(reply::mime_for(&self.x.http, &self.x.path));
         out.extend_from_slice(b"\r\nContent-Length: ");
@@ -636,7 +636,7 @@ impl Conn {
         let http = std::sync::Arc::clone(&self.x.http);
         let out = &mut self.out;
         out.clear();
-        reply::start(out, http.server_tokens, status, b"");
+        reply::start(out, self.x.server_tokens(), status, b"");
         if !not_modified {
             out.extend_from_slice(b"Content-Type: ");
             out.extend_from_slice(reply::mime_for(&http, &self.x.path));
@@ -728,7 +728,7 @@ impl Conn {
         }
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, 301, b"");
+        reply::start(out, self.x.server_tokens(), 301, b"");
         out.extend_from_slice(b"Location: ");
         reply::push_location_origin(out, &self.x);
         out.extend_from_slice(&location);

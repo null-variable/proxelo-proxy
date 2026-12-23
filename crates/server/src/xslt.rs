@@ -293,7 +293,7 @@ impl crate::conn::Conn {
     ) -> crate::conn::KeepAlive {
         let out = &mut self.out;
         out.clear();
-        crate::reply::start(out, self.x.http.server_tokens, status, b"");
+        crate::reply::start(out, self.x.server_tokens(), status, b"");
         if !ctype.is_empty() {
             out.extend_from_slice(b"Content-Type: ");
             out.extend_from_slice(ctype);

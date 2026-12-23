@@ -467,7 +467,7 @@ impl Conn {
         // and replaces the proxy's own.
         reply::start_with(
             out,
-            self.x.http.server_tokens,
+            self.x.server_tokens(),
             status,
             b"",
             e.header(b"server"),
@@ -685,7 +685,7 @@ impl Conn {
         let ops_extra = std::mem::take(&mut self.x.resp_extra);
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, status, b"");
+        reply::start(out, self.x.server_tokens(), status, b"");
         for line in e.head.split_inclusive(|&c| c == b'\n') {
             let name = line.split(|&c| c == b':').next().unwrap_or_default();
             if name.eq_ignore_ascii_case(b"content-range")

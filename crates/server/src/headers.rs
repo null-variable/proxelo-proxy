@@ -75,18 +75,28 @@ fn push(x: &mut Exchange, out: &mut Vec<u8>, h: &HeaderValue) {
     out.extend_from_slice(b"\r\n");
 }
 
+/// Whether `ops` take the proxy's own Server header away: they remove it,
+/// or set another (`any`: also those not marked always).
+pub(crate) fn clears_server(ops: &HeaderOps, any: bool) -> bool {
+    let server = |n: &[u8]| n.eq_ignore_ascii_case(b"server");
+    ops.remove.iter().any(|n| server(n))
+        || ops.set.iter().any(|h| (any || h.always) && server(&h.name))
+}
+
 /// Expands the set and add lines of `ops` and the expires lines for a
 /// response with `status` into `x.resp_extra`. `modified` is the response's
 /// Last-Modified in seconds since the epoch, if it has one.
 pub(crate) fn response(x: &mut Exchange, ops: &HeaderOps, status: u16, modified: Option<u64>) {
     x.trailer_status = if trailing(x, status) { status } else { 0 };
     if ops.is_empty() && x.http.expires == Expires::Off {
+        x.no_server = false;
         x.reset_extra();
         return;
     }
     let mut out = std::mem::take(&mut x.resp_extra);
     out.clear();
     let any = add_header_status(status);
+    x.no_server = clears_server(ops, any);
     // A configured Alt-Svc replaces the one an HTTP/3 listener advertises.
     let configured = ops
         .set

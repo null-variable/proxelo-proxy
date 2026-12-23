@@ -38,7 +38,7 @@ impl Conn {
         let keep = self.x.keeps_alive();
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, status, b"");
+        reply::start(out, self.x.server_tokens(), status, b"");
         if body {
             out.extend_from_slice(b"Content-Type: image/gif\r\nContent-Length: ");
             push_u64(out, EMPTY_GIF.len() as u64);
@@ -79,7 +79,7 @@ impl Conn {
         tmpl.extend_from_slice(b"\"></head><body></body></html>\r\n");
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, 200, b"");
+        reply::start(out, self.x.server_tokens(), 200, b"");
         out.extend_from_slice(b"Content-Type: text/html\r\nContent-Length: ");
         push_u64(out, self.x.tmpl.len() as u64);
         out.extend_from_slice(b"\r\n");

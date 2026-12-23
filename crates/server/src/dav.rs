@@ -427,7 +427,7 @@ impl Conn {
         let keep = self.x.keeps_alive() && keeps_alive(status);
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, status, b"");
+        reply::start(out, self.x.server_tokens(), status, b"");
         if location {
             // Made absolute like every Location nginx sends itself.
             out.extend_from_slice(b"Location: ");

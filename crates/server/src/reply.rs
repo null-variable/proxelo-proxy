@@ -20,8 +20,14 @@ pub(crate) fn server(tokens: ServerTokens) -> &'static [u8] {
     }
 }
 
-/// Writes the status line and the headers every response carries.
-pub(crate) fn start(out: &mut Vec<u8>, tokens: ServerTokens, status: u16, reason_phrase: &[u8]) {
+/// Writes the status line and the headers every response carries. Without
+/// `tokens` there is no Server header.
+pub(crate) fn start(
+    out: &mut Vec<u8>,
+    tokens: Option<ServerTokens>,
+    status: u16,
+    reason_phrase: &[u8],
+) {
     start_with(out, tokens, status, reason_phrase, None, None);
 }
 
@@ -29,7 +35,7 @@ pub(crate) fn start(out: &mut Vec<u8>, tokens: ServerTokens, status: u16, reason
 /// (nginx proxy_pass_header).
 pub(crate) fn start_with(
     out: &mut Vec<u8>,
-    tokens: ServerTokens,
+    tokens: Option<ServerTokens>,
     status: u16,
     reason_phrase: &[u8],
     server_value: Option<&[u8]>,
@@ -43,8 +49,10 @@ pub(crate) fn start_with(
     } else {
         out.extend_from_slice(reason_phrase);
     }
-    out.extend_from_slice(b"\r\nServer: ");
-    out.extend_from_slice(server_value.unwrap_or(server(tokens)));
+    if let Some(tokens) = tokens {
+        out.extend_from_slice(b"\r\nServer: ");
+        out.extend_from_slice(server_value.unwrap_or(server(tokens)));
+    }
     out.extend_from_slice(b"\r\nDate: ");
     match date {
         Some(d) => out.extend_from_slice(d),

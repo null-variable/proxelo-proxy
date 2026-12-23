@@ -82,7 +82,7 @@ impl Conn {
             }
         };
         self.out.clear();
-        reply::start(&mut self.out, self.x.http.server_tokens, 200, b"");
+        reply::start(&mut self.out, self.x.server_tokens(), 200, b"");
         reply::connection(&mut self.out, false, &self.x.resp_extra, None);
         self.out.extend_from_slice(b"\r\n");
         self.x.sent.status = 200;

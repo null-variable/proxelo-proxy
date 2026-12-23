@@ -577,7 +577,7 @@ impl crate::conn::Conn {
         out.clear();
         // nginx ngx_http_clean_header for the JSON: a plain 200.
         let status = if json { 200 } else { status };
-        crate::reply::start(out, self.x.http.server_tokens, status, b"");
+        crate::reply::start(out, self.x.server_tokens(), status, b"");
         out.extend_from_slice(b"Content-Type: ");
         out.extend_from_slice(ctype);
         out.extend_from_slice(b"\r\nContent-Length: ");

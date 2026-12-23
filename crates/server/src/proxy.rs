@@ -523,7 +523,7 @@ impl Conn {
         self.x.req.keep_alive = false;
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, 416, b"");
+        reply::start(out, self.x.server_tokens(), 416, b"");
         out.extend_from_slice(kept);
         out.extend_from_slice(b"Content-Range: bytes */");
         proxelo_http1::push_u64(out, len);
@@ -812,7 +812,7 @@ impl Conn {
         out.clear();
         reply::start(
             &mut out,
-            self.x.http.server_tokens,
+            self.x.server_tokens(),
             101,
             self.resp.reason.get(&self.ubuf.data),
         );
@@ -1378,7 +1378,7 @@ impl Conn {
         };
         reply::start_with(
             out,
-            self.x.http.server_tokens,
+            self.x.server_tokens(),
             status_line.0,
             status_line.1,
             own(HeaderKind::Server, b"server"),

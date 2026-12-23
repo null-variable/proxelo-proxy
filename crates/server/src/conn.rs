@@ -618,7 +618,7 @@ impl Conn {
         }
         self.out.clear();
         let wire = if status == 494 { 400 } else { status };
-        reply::start(&mut self.out, self.x.http.server_tokens, wire, b"");
+        reply::start(&mut self.out, self.x.server_tokens(), wire, b"");
         reply::page(&mut self.out, &self.x, status, false, false, b"");
         let _ = self.client.send(&self.out, self.x.http.send_timeout).await;
     }
@@ -805,6 +805,8 @@ impl Conn {
         done.site = Some(site_index);
         let site = &active.rt.sites[site_index as usize];
         self.x.http = std::sync::Arc::clone(&site.http);
+        // For answers made before a route's rules apply.
+        self.x.no_server = headers::clears_server(&site.response_headers, false);
         // nginx allow_connect: CONNECT over HTTP/1.1 to a server that
         // tunnels, without a body; HTTP/2 and HTTP/3 refuse it.
         if self.x.req.method == Method::Connect {
@@ -1101,7 +1103,7 @@ impl Conn {
         let keep = self.x.keeps_alive();
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, status, b"");
+        reply::start(out, self.x.server_tokens(), status, b"");
         // A 204 has neither a body nor its headers.
         let empty = status == 204;
         if !empty && !self.x.tmpl.is_empty() {
@@ -1142,7 +1144,7 @@ impl Conn {
         let keep = self.x.keeps_alive() && keeps_alive(status);
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, status, b"");
+        reply::start(out, self.x.server_tokens(), status, b"");
         out.extend_from_slice(b"Location: ");
         if self.x.tmpl.starts_with(b"/") {
             reply::push_location_origin(out, &self.x);
@@ -1171,7 +1173,7 @@ impl Conn {
         }
         let out = &mut self.out;
         out.clear();
-        reply::start(out, self.x.http.server_tokens, 301, b"");
+        reply::start(out, self.x.server_tokens(), 301, b"");
         out.extend_from_slice(b"Location: ");
         out.extend_from_slice(&location);
         out.extend_from_slice(b"\r\n");
@@ -1337,7 +1339,7 @@ impl Conn {
         } else {
             status
         };
-        reply::start(&mut self.out, self.x.http.server_tokens, wire, b"");
+        reply::start(&mut self.out, self.x.server_tokens(), wire, b"");
         // The access phase's challenge, or the cookies and Location of a
         // sign-in redirect.
         if matches!(status, 401 | 302) {

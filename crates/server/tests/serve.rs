@@ -1854,6 +1854,82 @@ fn proxy_request_edits() {
     );
 }
 
+/// Header rules take the proxy's own Server header away or replace it, on
+/// files, returns, error pages, proxied answers and those made before a
+/// route is chosen (headers-more, Caddy's `header -Server`).
+#[test]
+fn server_header_rules() {
+    use path_match::Kind::Prefix;
+    let root = www();
+    let up = echo("a");
+    let remove = || {
+        Some(ir::HeaderOps {
+            remove: vec!["Server".into()],
+            ..Default::default()
+        })
+    };
+    let set = |always| {
+        Some(ir::HeaderOps {
+            set: vec![ir::HeaderValue {
+                name: "Server".into(),
+                value: "mine".into(),
+                always,
+            }],
+            ..Default::default()
+        })
+    };
+    let ret = |status, text: &str| {
+        action::Kind::Return(ir::ReturnAction {
+            status,
+            text: text.into(),
+        })
+    };
+    let with = |path: &str, action, ops| {
+        let mut r = route(Prefix, path, action);
+        r.response_headers = ops;
+        r
+    };
+    let mut snap = snapshot(
+        vec![
+            with("/", static_root(&root), remove()),
+            with("/up/", proxy(0), remove()),
+            with("/set/", ret(200, "x"), set(true)),
+            with("/set404/", ret(404, "x"), set(true)),
+            with("/plain404/", ret(404, "x"), set(false)),
+            with("/keep/", ret(200, "x"), None),
+        ],
+        vec![upstream(&[up.addr], 0)],
+    );
+    snap.sites[0].response_headers = remove();
+    let (_, addr) = start(&snap);
+    let ask = |req: &str| {
+        get(
+            addr,
+            &format!("{req} HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+        )
+        .0
+    };
+    for req in [
+        "GET /index.html",
+        "GET /docs",
+        "GET /none",
+        "GET /up/x",
+        "CONNECT x:1",
+    ] {
+        let h = ask(req);
+        assert!(!h.contains("Server:"), "{req}: {h}");
+        assert!(h.contains("Date: "), "{req}: {h}");
+    }
+    for req in ["GET /set/", "GET /set404/"] {
+        let h = ask(req);
+        assert_eq!(h.matches("Server:").count(), 1, "{req}: {h}");
+        assert!(h.contains("Server: mine\r\n"), "{req}: {h}");
+    }
+    // Not marked always: an error keeps the proxy's own.
+    assert!(ask("GET /plain404/").contains(SERVER));
+    assert!(ask("GET /keep/").contains(SERVER));
+}
+
 #[test]
 fn core_http_settings() {
     use path_match::Kind::Prefix;

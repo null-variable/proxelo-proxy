@@ -86,6 +86,8 @@ pub(crate) struct Exchange {
     /// Response headers from the route's (or site's) HeaderOps, expanded
     /// as complete lines, added to generated responses.
     pub resp_extra: Vec<u8>,
+    /// The header rules remove or replace the proxy's Server header.
+    pub no_server: bool,
     /// A Set-Cookie line for a sticky session, added to a proxied response.
     pub sticky_cookie: Vec<u8>,
     /// Header lines of the last upstream response head, "name: value\n",
@@ -351,6 +353,7 @@ impl Exchange {
             trace: None,
             sent: Sent::default(),
             resp_extra: Vec::new(),
+            no_server: false,
             sticky_cookie: Vec::new(),
             up_head: Vec::new(),
             sticky_id: Vec::new(),
@@ -462,6 +465,11 @@ impl Exchange {
     /// Starts the request parsed into `req` from `head`: host, path and
     /// arguments. `Err` is the status to answer, 400 for a path that leaves
     /// the root.
+    /// What the Server header says; `None` when it is not sent.
+    pub fn server_tokens(&self) -> Option<proxelo_snapshot::ServerTokens> {
+        (!self.no_server).then_some(self.http.server_tokens)
+    }
+
     /// Empties the extra response header lines down to the connection's.
     pub fn reset_extra(&mut self) {
         self.expires_sent = false;
@@ -483,6 +491,7 @@ impl Exchange {
         self.auth_out.clear();
         self.auth_out_names.clear();
         self.denied = false;
+        self.no_server = false;
         self.reset_extra();
         self.sticky_cookie.clear();
         self.up_head.clear();
