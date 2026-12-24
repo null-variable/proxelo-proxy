@@ -61,7 +61,13 @@ fn check_with(x: &mut Exchange, s: &Symlinks, path: &[u8]) -> Check {
 /// `ELOOP` (or `EMLINK`), which nginx answers with 403.
 pub(crate) fn open(path: &[u8], check: &Check) -> io::Result<File> {
     let (skip, if_not_owner) = match *check {
-        Check::Off => return File::open(OsStr::from_bytes(path)),
+        // Not File::open: musl's open sets close-on-exec a second time with
+        // an fcntl for every file.
+        Check::Off => {
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+            let fd = rustix::io::retry_on_intr(|| openat(CWD, path, flags, Mode::empty()))?;
+            return Ok(File::from(fd));
+        }
         Check::On { skip, if_not_owner } => (skip, if_not_owner),
     };
     let search = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::CLOEXEC;
