@@ -291,3 +291,18 @@ impl QuicTls {
         done && self.secret(Level::Application, false).is_some()
     }
 }
+
+impl Drop for QuicTls {
+    /// QUIC has no close_notify, and OpenSSL takes the session of a
+    /// connection freed without one out of the cache: it could not be
+    /// resumed by ID (ssl_session_tickets off).
+    fn drop(&mut self) {
+        // SAFETY: a live connection; this only sets its flags.
+        unsafe {
+            ffi::SSL_set_shutdown(
+                self.ssl.as_ptr(),
+                ffi::SSL_SENT_SHUTDOWN | ffi::SSL_RECEIVED_SHUTDOWN,
+            );
+        }
+    }
+}

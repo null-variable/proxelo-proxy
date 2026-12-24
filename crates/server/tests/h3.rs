@@ -890,6 +890,43 @@ async fn early_data_over_http3() {
     );
 }
 
+/// ssl_session_tickets off: sessions stay in the server's cache, and every
+/// connection of a client resumes in 0-RTT, after the one before was closed.
+#[tokio::test]
+async fn early_data_without_tickets() {
+    for name in ["h3-no-tickets", ""] {
+        let tls = ListenerTls {
+            early_data: true,
+            no_session_tickets: true,
+            session_cache_size: 100,
+            session_cache_name: name.into(),
+            ..Default::default()
+        };
+        let addr = start_tls(echo(), None, Some("ok"), tls, None);
+        let ep = resuming(plain());
+        let conn = ep.connect(addr, "example.com").unwrap().await.unwrap();
+        assert_eq!(body_on(conn.clone()).await, "ok");
+        conn.close(0u32.into(), b"");
+        let mut taken = 0;
+        for _ in 0..3 {
+            // The server frees a closed connection after a while.
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            let conn = match ep.connect(addr, "example.com").unwrap().into_0rtt() {
+                Ok((conn, accepted)) => {
+                    taken += u32::from(accepted.await);
+                    conn
+                }
+                Err(connecting) => connecting.await.unwrap(),
+            };
+            if let Some((status, _)) = try_get(conn.clone()).await {
+                assert_eq!(status, 200);
+            }
+            conn.close(0u32.into(), b"");
+        }
+        assert_eq!(taken, 3, "cache {name:?}");
+    }
+}
+
 /// ssl_ech_file: the inner name reaches the site and the variables tell.
 #[tokio::test]
 async fn ech_over_http3() {
