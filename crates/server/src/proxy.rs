@@ -1507,7 +1507,6 @@ impl Conn {
         }
         reply::connection(out, keep, &self.x.resp_extra, self.x.http.keepalive_header);
         out.extend_from_slice(b"\r\n");
-        self.ubuf.consume(self.resp.head_len);
         self.x.sent.status = if window.is_some() { 206 } else { status };
         // `out` holds the head; flushes count it with the body.
         self.x.sent.bytes = 0;
@@ -1516,6 +1515,14 @@ impl Conn {
         self.store_head(route);
         let head_only =
             self.x.drop_upstream_body || self.fill.as_deref().is_some_and(|f| f.head_only);
+        let coded = reframe && mode != Mode::None;
+        // Dropping the head moves the body behind it to the front of the
+        // buffer; the plain relay copies the body from where it is instead.
+        let mut skip = self.resp.head_len;
+        if head_only || coded || window.is_some() {
+            self.ubuf.consume(skip);
+            skip = 0;
+        }
         let complete = match coder.take() {
             // A HEAD fetched as GET: the client gets the head, the store
             // the body.
@@ -1523,7 +1530,7 @@ impl Conn {
                 Ok(()) => self.store_body(up, mode, read_timeout).await,
                 Err(()) => Err(()),
             },
-            k if reframe && mode != Mode::None => {
+            k if coded => {
                 let k = match k {
                     Some((k, _)) => k
                         .into_coder(&std::sync::Arc::clone(&self.x.compressions))
@@ -1537,7 +1544,7 @@ impl Conn {
             _ => match window {
                 Some(span) => self.body_window(up, mode, read_timeout, span).await,
                 None => {
-                    self.body_out(up, mode, read_timeout, plan.table(), edits)
+                    self.body_out(up, mode, read_timeout, plan.table(), edits, skip)
                         .await
                 }
             },
@@ -1779,6 +1786,8 @@ impl Conn {
         t: Duration,
         map: Option<&[u8; 256]>,
         edits: Option<&ProxyEdits>,
+        // Bytes of `ubuf` before the body: the response head.
+        mut skip: usize,
     ) -> Result<bool, ()> {
         let mut left = match mode {
             Mode::Length(n) => n,
@@ -1789,24 +1798,28 @@ impl Conn {
         loop {
             // Move what is buffered into `out`, framed for the client.
             let done = match mode {
-                Mode::None => true,
+                Mode::None => {
+                    self.ubuf.consume(skip);
+                    true
+                }
                 Mode::Length(_) => {
-                    let take = left.min(self.ubuf.end as u64) as usize;
+                    let take = left.min((self.ubuf.end - skip) as u64) as usize;
                     let at = self.out.len();
-                    self.out.extend_from_slice(&self.ubuf.data[..take]);
+                    let data = &self.ubuf.data[skip..skip + take];
+                    self.out.extend_from_slice(data);
                     crate::filter::map_bytes(map, &mut self.out[at..]);
                     if let Some(f) = &mut self.fill {
-                        f.tee(&self.ubuf.data[..take]);
+                        f.tee(data);
                     }
                     if let Some(s) = &mut self.store {
-                        s.write(&self.ubuf.data[..take]);
+                        s.write(data);
                     }
-                    self.ubuf.consume(take);
+                    self.ubuf.consume(skip + take);
                     left -= take as u64;
                     left == 0
                 }
                 Mode::Chunked | Mode::Dechunk => {
-                    let data = &self.ubuf.data[..self.ubuf.end];
+                    let data = &self.ubuf.data[skip..self.ubuf.end];
                     let out = &mut self.out;
                     let mut fill = self.fill.as_deref_mut();
                     let mut store = self.store.as_deref_mut();
@@ -1838,7 +1851,7 @@ impl Conn {
                             |c| trailer.push(c),
                         )
                         .map_err(|_| ())?;
-                    self.ubuf.consume(take);
+                    self.ubuf.consume(skip + take);
                     if trailer.len() > HEAD_BUF {
                         return Err(());
                     }
@@ -1852,27 +1865,29 @@ impl Conn {
                     done
                 }
                 Mode::Encode | Mode::Raw => {
-                    let n = self.ubuf.end;
+                    let data = &self.ubuf.data[skip..self.ubuf.end];
+                    let n = data.len();
                     if n > 0 {
                         if mode == Mode::Encode {
                             push_hex(&mut self.out, n as u64);
                             self.out.extend_from_slice(b"\r\n");
                         }
-                        self.out.extend_from_slice(&self.ubuf.data[..n]);
+                        self.out.extend_from_slice(data);
                         if let Some(f) = &mut self.fill {
-                            f.tee(&self.ubuf.data[..n]);
+                            f.tee(data);
                         }
                         if let Some(s) = &mut self.store {
-                            s.write(&self.ubuf.data[..n]);
+                            s.write(data);
                         }
                         if mode == Mode::Encode {
                             self.out.extend_from_slice(b"\r\n");
                         }
-                        self.ubuf.consume(n);
                     }
+                    self.ubuf.consume(skip + n);
                     false
                 }
             };
+            skip = 0;
             if done || self.out.len() >= BODY_BUF || self.x.unbuffered && !self.out.is_empty() {
                 self.flush().await?;
             }
