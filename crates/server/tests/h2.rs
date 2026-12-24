@@ -741,3 +741,55 @@ async fn cleartext_prior_knowledge() {
         String::from_utf8_lossy(&out)
     );
 }
+
+/// Responses of many streams at once, larger than the flow control windows
+/// and small ones mixed, all arrive whole: writes gathered into one send are
+/// not left behind when the connection goes idle.
+#[tokio::test]
+async fn concurrent_responses_all_arrive() {
+    let (mut send, _conn) = connect(start(echo_upstream(), 0)).await;
+    for _ in 0..5 {
+        let mut streams = tokio::task::JoinSet::new();
+        for i in 0..40 {
+            send = send.ready().await.unwrap();
+            let big = i % 10 == 0;
+            // Around the size from which h2 flushes after each DATA frame.
+            let body = vec![b'a' + (i % 26) as u8; 1000 + i];
+            let (resp, mut up) = if big {
+                let req = http::Request::get("https://example.com/big").body(());
+                send.send_request(req.unwrap(), true).unwrap()
+            } else {
+                let req = http::Request::post("https://example.com/echo")
+                    .header("content-length", body.len())
+                    .body(());
+                send.send_request(req.unwrap(), false).unwrap()
+            };
+            if !big {
+                up.send_data(Bytes::from(body.clone()), true).unwrap();
+            }
+            streams.spawn(async move {
+                let resp = resp.await.unwrap();
+                assert_eq!(resp.status(), 200);
+                let mut rb = resp.into_body();
+                let mut got = Vec::new();
+                while let Some(d) = rb.data().await {
+                    let d = d.unwrap();
+                    let _ = rb.flow_control().release_capacity(d.len());
+                    got.extend_from_slice(&d);
+                }
+                if big {
+                    assert_eq!(got.len(), BIG);
+                } else {
+                    assert_eq!(got, body);
+                }
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(r) = streams.join_next().await {
+                r.unwrap();
+            }
+        })
+        .await
+        .expect("a response never finished");
+    }
+}

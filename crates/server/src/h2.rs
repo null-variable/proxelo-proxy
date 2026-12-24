@@ -13,7 +13,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::task::{Context, Poll};
 
 use base64::Engine as _;
@@ -114,7 +114,11 @@ pub(crate) async fn serve<T: Transport>(
         .then(|| socket2::SockRef::from(tls.tcp()).try_clone().ok())
         .flatten()
         .map(|s| Arc::new(std::net::TcpStream::from(s)));
-    let tls = tokio::io::BufWriter::with_capacity(TLS_RECORD, tls);
+    let hold = Arc::new(Hold::default());
+    let tls = Batched {
+        inner: tokio::io::BufWriter::with_capacity(TLS_RECORD, tls),
+        hold: hold.clone(),
+    };
     let Ok(mut conn) = builder.handshake::<_, Bytes>(tls).await else {
         return;
     };
@@ -127,6 +131,7 @@ pub(crate) async fn serve<T: Transport>(
         max_streams,
         keepalive_requests,
         early,
+        hold,
     )
     .await;
     // nginx lingers after the GOAWAY of an HTTP/2 connection too: closed
@@ -139,7 +144,69 @@ pub(crate) async fn serve<T: Transport>(
     }
 }
 
-type H2Conn<T> = h2::server::Connection<tokio::io::BufWriter<T>, Bytes>;
+type H2Conn<T> = h2::server::Connection<Batched<T>, Bytes>;
+
+/// Whether flushes of a [`Batched`] wait. Only the connection's task uses
+/// it; atomics make it shareable with the transport h2 owns.
+#[derive(Default)]
+struct Hold {
+    on: AtomicBool,
+    /// A flush was held back.
+    due: AtomicBool,
+}
+
+/// The transport under h2. h2 flushes after every DATA frame it does not
+/// copy into its own buffer, which would send each response by itself; while
+/// held, flushes wait and the frames gather in the buffer.
+struct Batched<T> {
+    inner: tokio::io::BufWriter<T>,
+    hold: Arc<Hold>,
+}
+
+impl<T: Transport> AsyncRead for Batched<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: Transport> AsyncWrite for Batched<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.hold.on.load(Ordering::Relaxed) {
+            self.hold.due.store(true, Ordering::Relaxed);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    // Writes out what is buffered first, held or not.
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 /// Takes the streams of `conn` until it ends; `addrs` is the listener,
 /// local and peer address.
@@ -155,6 +222,7 @@ async fn accept<T: Transport>(
     keepalive_requests: u64,
     // The last stream that came in TLS early data.
     last_early: u32,
+    hold: Arc<Hold>,
 ) {
     let (listener, local, peer) = addrs;
     // Rapid reset (CVE-2023-44487): a stream the client resets no longer
@@ -165,12 +233,16 @@ async fn accept<T: Transport>(
     let mut accepted = 0u64;
     let mut refused = 0u32;
     let mut closing = false;
+    let mut turn = Turn {
+        waiting: false,
+        hold,
+    };
     loop {
         let next = if closing {
-            conn.accept().await
+            turn.accept(conn, &in_flight).await
         } else {
             tokio::select! {
-                next = conn.accept() => next,
+                next = turn.accept(conn, &in_flight) => next,
                 () = drain::started() => {
                     // GOAWAY; streams already open finish.
                     conn.graceful_shutdown();
@@ -223,6 +295,42 @@ async fn accept<T: Transport>(
             crate::boxed(|| stream(server, from, req, respond)).await;
             drop(done);
         });
+    }
+}
+
+/// When the connection's task takes its turn. A stream that writes wakes it,
+/// and tokio runs a task just woken before those already queued: the
+/// connection would send each response by itself. Woken with several streams
+/// in flight, it goes behind the queued tasks once, so what they write goes
+/// out in one send.
+struct Turn {
+    /// The last poll left the connection waiting to be woken.
+    waiting: bool,
+    hold: Arc<Hold>,
+}
+
+impl Turn {
+    async fn accept<T: Transport>(
+        &mut self,
+        conn: &mut H2Conn<T>,
+        in_flight: &AtomicU32,
+    ) -> Option<Result<(Request<RecvStream>, SendResponse<Bytes>), h2::Error>> {
+        std::future::poll_fn(|cx| {
+            if std::mem::take(&mut self.waiting) && in_flight.load(Ordering::Relaxed) > 1 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.hold.on.store(true, Ordering::Relaxed);
+            let mut next = conn.poll_accept(cx);
+            self.hold.on.store(false, Ordering::Relaxed);
+            // Nothing more to write now: h2 flushes when polled again.
+            if next.is_pending() && self.hold.due.swap(false, Ordering::Relaxed) {
+                next = conn.poll_accept(cx);
+            }
+            self.waiting = next.is_pending();
+            next
+        })
+        .await
     }
 }
 
