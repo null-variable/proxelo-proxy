@@ -249,7 +249,23 @@ impl Server {
         addr: SocketAddr,
         listener: TcpListener,
     ) -> std::io::Result<()> {
-        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let listener = Arc::new(tokio::net::TcpListener::from_std(listener)?);
+        // One loop per worker thread: a single one feeds new connections to
+        // the thread it runs on, and the others wait to steal them. The set
+        // ends its loops when this future is dropped.
+        let mut loops = tokio::task::JoinSet::new();
+        for _ in 0..tokio::runtime::Handle::current().metrics().num_workers() {
+            loops.spawn(self.clone().accept_loop(addr, listener.clone()));
+        }
+        while loops.join_next().await.is_some() {}
+        Ok(())
+    }
+
+    async fn accept_loop(
+        self: Arc<Self>,
+        addr: SocketAddr,
+        listener: Arc<tokio::net::TcpListener>,
+    ) {
         loop {
             match listener.accept().await {
                 // Over the limit: closed at once (the stream drops).
