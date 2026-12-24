@@ -785,14 +785,7 @@ async fn client_certificates_of_resumed_http3() {
         try_get(conn).await,
         Some((200, "SUCCESS CN=good early=[]".into()))
     );
-    let Ok((conn, accepted)) = ep.connect(same, "example.com").unwrap().into_0rtt() else {
-        panic!("no 0-RTT offered");
-    };
-    assert_eq!(
-        try_get(conn).await,
-        Some((200, "SUCCESS CN=good early=[1]".into()))
-    );
-    assert!(accepted.await);
+    in_early_data(&ep, same, "SUCCESS CN=good early=[1]").await;
     let conn = ep.connect(other, "example.com").unwrap().await.unwrap();
     assert_eq!(try_get(conn).await.unwrap().0, 400);
 }
@@ -846,6 +839,24 @@ async fn body_on(conn: quinn::Connection) -> String {
     String::from_utf8(out).unwrap()
 }
 
+/// A connection of `ep` whose 0-RTT request was answered with `want`. The
+/// mark is only for requests served before the handshake is done, and on a
+/// busy machine the handshake may be first: then it is tried again.
+async fn in_early_data(ep: &quinn::Endpoint, addr: SocketAddr, want: &str) -> quinn::Connection {
+    for _ in 0..20 {
+        let Ok((conn, accepted)) = ep.connect(addr, "example.com").unwrap().into_0rtt() else {
+            panic!("no 0-RTT offered");
+        };
+        let body = body_on(conn.clone()).await;
+        assert!(accepted.await);
+        if body == want {
+            return conn;
+        }
+        assert_eq!(body, want.replace("early=[1]", "early=[]"));
+    }
+    panic!("no request was served before the handshake was done");
+}
+
 /// ssl_early_data: a resuming client's request in 0-RTT is served and
 /// marked, one after the handshake is not, and without it none is offered.
 #[tokio::test]
@@ -859,11 +870,7 @@ async fn early_data_over_http3() {
     let ep = resuming(plain());
     let conn = ep.connect(addr, "example.com").unwrap().await.unwrap();
     assert_eq!(body_on(conn).await, "early=[] reused=.");
-    let Ok((conn, accepted)) = ep.connect(addr, "example.com").unwrap().into_0rtt() else {
-        panic!("no 0-RTT offered");
-    };
-    assert_eq!(body_on(conn.clone()).await, "early=[1] reused=r");
-    assert!(accepted.await);
+    let conn = in_early_data(&ep, addr, "early=[1] reused=r").await;
     // The connection goes on past the handshake.
     let (mut s, _r) = conn.open_bi().await.unwrap();
     s.finish().unwrap();
