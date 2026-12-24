@@ -504,6 +504,10 @@ mod tests {
             assert_eq!(accepts(ae.as_bytes(), b"gzip"), want, "{ae}");
         }
         assert!(accepts(b"gzip, br", b"br"));
+        // Every encoding refused: none is used.
+        for token in [&b"gzip"[..], b"br", b"zstd"] {
+            assert!(!accepts(b"gzip;q=0, br;q=0, zstd;q=0", token));
+        }
         assert!(!accepts(b"brotli", b"br"));
     }
 
