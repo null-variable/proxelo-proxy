@@ -109,7 +109,12 @@ impl Conn {
         let (_, down) = crate::stream::relay(
             &mut self.client,
             up,
-            p.read_timeout,
+            crate::stream::Idle {
+                client_read: None,
+                upstream_read: p.read_timeout,
+                client_send: self.x.http.send_timeout,
+                upstream_send: p.send_timeout,
+            },
             false,
             (0, 0),
             &mut picked,

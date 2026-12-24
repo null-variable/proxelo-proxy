@@ -396,3 +396,91 @@ fn tunnels_are_validated() {
         "{e}"
     );
 }
+
+/// Sets the read and send timeouts of the fixed tunnel.
+fn fixed_timeouts(snap: &mut ir::Snapshot, read_ms: u64, send_ms: u64) {
+    let Some(action::Kind::Tunnel(t)) = snap.sites[2].routes[0]
+        .action
+        .as_mut()
+        .and_then(|a| a.kind.as_mut())
+    else {
+        unreachable!()
+    };
+    let p = t.proxy.as_mut().unwrap();
+    p.read_timeout_ms = read_ms as _;
+    p.send_timeout_ms = send_ms as _;
+}
+
+/// A tunnel through the fixed site, its 200 read.
+fn open_fixed(addr: SocketAddr) -> TcpStream {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(b"CONNECT fixed.test:1 HTTP/1.1\r\nHost: fixed.test\r\n\r\n")
+        .unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        s.read_exact(&mut b).unwrap();
+        head.push(b[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200"));
+    s
+}
+
+/// nginx: data in either direction restarts the read timeout, so a client
+/// that only listens is not cut off while the upstream sends.
+#[test]
+fn a_silent_client_keeps_a_busy_tunnel() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap();
+    thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        for _ in 0..12 {
+            thread::sleep(Duration::from_millis(200));
+            if s.write_all(b"x").is_err() {
+                return;
+            }
+        }
+        // Then quiet: the timeout ends the tunnel.
+        thread::sleep(Duration::from_secs(20));
+    });
+    let (mut snap, _, b) = snapshot(dns(), up);
+    fixed_timeouts(&mut snap, 1000, 5000);
+    start(&snap);
+    thread::sleep(Duration::from_millis(100));
+    let mut s = open_fixed(b);
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    assert_eq!(out.len(), 12);
+}
+
+/// tunnel_send_timeout bounds writes to an upstream that stopped reading,
+/// also when the read timeout is longer.
+#[test]
+fn an_upstream_that_does_not_read_ends_the_tunnel() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap();
+    thread::spawn(move || {
+        let (_s, _) = l.accept().unwrap();
+        thread::sleep(Duration::from_secs(60));
+    });
+    let (mut snap, _, b) = snapshot(dns(), up);
+    fixed_timeouts(&mut snap, 60_000, 1000);
+    start(&snap);
+    thread::sleep(Duration::from_millis(100));
+    let mut s = open_fixed(b);
+    s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    let chunk = vec![0u8; 1 << 20];
+    let e = loop {
+        if let Err(e) = s.write_all(&chunk) {
+            break e;
+        }
+    };
+    assert!(
+        !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "still open: {e}"
+    );
+}

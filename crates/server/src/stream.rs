@@ -524,12 +524,74 @@ impl Pace {
     }
 }
 
+/// The timeouts of a relay. Each counts from the last byte moved in either
+/// direction, as nginx restarts its timers on every event of the pair.
+#[derive(Clone, Copy)]
+pub(crate) struct Idle {
+    /// Waiting for the client's data. None: no limit of its own, as with
+    /// nginx's upgraded connections, where the upstream's covers both.
+    pub client_read: Option<Duration>,
+    pub upstream_read: Duration,
+    pub client_send: Duration,
+    pub upstream_send: Duration,
+}
+
+impl Idle {
+    /// One timeout for everything (nginx stream proxy_timeout).
+    pub(crate) fn all(d: Duration) -> Idle {
+        Idle {
+            client_read: Some(d),
+            upstream_read: d,
+            client_send: d,
+            upstream_send: d,
+        }
+    }
+}
+
+/// When a relay last moved data, in milliseconds since it started.
+struct Activity {
+    started: Instant,
+    last: std::sync::atomic::AtomicU64,
+}
+
+impl Activity {
+    /// Counts as active until `after` from now: a paced wait is not idle.
+    fn touch(&self, after: Duration) {
+        let at = (self.started.elapsed() + after).as_millis();
+        self.last.fetch_max(
+            u64::try_from(at).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Runs `f` until the relay has been idle for `limit`: None.
+    async fn within<F: Future>(&self, limit: Option<Duration>, f: F) -> Option<F::Output> {
+        let Some(limit) = limit else {
+            return Some(f.await);
+        };
+        tokio::pin!(f);
+        // The operation itself starts now, whatever happened before.
+        let begun = self.started.elapsed();
+        loop {
+            let last = Duration::from_millis(self.last.load(std::sync::atomic::Ordering::Relaxed));
+            let left = (last.max(begun) + limit).saturating_sub(self.started.elapsed());
+            if left.is_zero() {
+                return None;
+            }
+            if let Ok(v) = timeout(left, &mut f).await {
+                return Some(v);
+            }
+        }
+    }
+}
+
 /// One direction of a relay: reads from `from`, writes to `to`, paced.
 /// Returns at its end of data (Ok) or on an error or idle timeout (Err).
 async fn pump<R, W>(
     from: &mut R,
     to: &mut W,
-    idle: Duration,
+    (read, send): (Option<Duration>, Duration),
+    activity: &Activity,
     pace: Pace,
     done: &std::sync::atomic::AtomicU64,
     mut first: impl FnMut(),
@@ -544,23 +606,33 @@ where
         let max = loop {
             match pace.allowance(done.load(Relaxed), buf.len()) {
                 Ok(m) => break m,
-                Err(wait) => tokio::time::sleep(wait).await,
+                Err(wait) => {
+                    activity.touch(wait);
+                    tokio::time::sleep(wait).await;
+                }
             }
         };
-        let n = match timeout(idle, from.read(&mut buf[..max])).await {
-            Ok(Ok(0)) => return Ok(()),
-            Ok(Ok(n)) => n,
+        let n = match activity.within(read, from.read(&mut buf[..max])).await {
+            Some(Ok(0)) => return Ok(()),
+            Some(Ok(n)) => n,
             _ => return Err(()),
         };
+        activity.touch(Duration::ZERO);
         if done.load(Relaxed) == 0 {
             first();
         }
-        if !matches!(timeout(idle, to.write_all(&buf[..n])).await, Ok(Ok(()))) {
-            return Err(());
+        let mut at = 0;
+        while at < n {
+            match activity.within(Some(send), to.write(&buf[at..n])).await {
+                Some(Ok(w)) if w > 0 => at += w,
+                _ => return Err(()),
+            }
+            activity.touch(Duration::ZERO);
         }
         done.fetch_add(n as u64, Relaxed);
         let wait = pace.after(n);
         if !wait.is_zero() {
+            activity.touch(wait);
             tokio::time::sleep(wait).await;
         }
     }
@@ -568,13 +640,13 @@ where
 
 /// Relays bytes both ways. Without half_close it ends when either side
 /// ends; with it a side's end is passed on (a write shutdown) and it ends
-/// when both have, as nginx proxy_half_close. Either way an error or
-/// `idle` without data in a direction that is still open ends it.
+/// when both have, as nginx proxy_half_close. Either way an error or an
+/// `idle` timeout without data in either direction ends it.
 /// Returns the bytes sent up and down.
 pub(crate) async fn relay<C, U>(
     client: C,
     up: U,
-    idle: Duration,
+    idle: Idle,
     half_close: bool,
     (upload, download): (u64, u64),
     picked: &mut Picked<'_>,
@@ -589,6 +661,14 @@ where
     let started = Instant::now();
     let (sent_up, sent_down) = (AtomicU64::new(0), AtomicU64::new(0));
     let header = AtomicBool::new(false);
+    let activity = Activity {
+        started,
+        last: AtomicU64::new(0),
+    };
+    let (up_limits, down_limits) = (
+        (idle.client_read, idle.upstream_send),
+        (Some(idle.upstream_read), idle.client_send),
+    );
     let up_pace = Pace {
         rate: upload,
         started,
@@ -599,19 +679,34 @@ where
     };
     {
         let to_up = async {
-            let r = pump(&mut cr, &mut uw, idle, up_pace, &sent_up, || {}).await;
+            let r = pump(
+                &mut cr,
+                &mut uw,
+                up_limits,
+                &activity,
+                up_pace,
+                &sent_up,
+                || {},
+            )
+            .await;
             if r.is_ok() && half_close {
-                let _ = timeout(idle, uw.shutdown()).await;
+                let _ = timeout(idle.upstream_send, uw.shutdown()).await;
             }
             r
         };
         let to_client = async {
-            let r = pump(&mut ur, &mut cw, idle, down_pace, &sent_down, || {
-                header.store(true, Relaxed)
-            })
+            let r = pump(
+                &mut ur,
+                &mut cw,
+                down_limits,
+                &activity,
+                down_pace,
+                &sent_down,
+                || header.store(true, Relaxed),
+            )
             .await;
             if r.is_ok() && half_close {
-                let _ = timeout(idle, cw.shutdown()).await;
+                let _ = timeout(idle.client_send, cw.shutdown()).await;
             }
             r
         };
@@ -642,8 +737,8 @@ where
     if header.load(Relaxed) {
         picked.reached(TimeMetric::Header);
     }
-    let _ = timeout(idle, cw.shutdown()).await;
-    let _ = timeout(idle, uw.shutdown()).await;
+    let _ = timeout(idle.client_send, cw.shutdown()).await;
+    let _ = timeout(idle.upstream_send, uw.shutdown()).await;
     picked.reached(TimeMetric::LastByte);
     (up_n, down_n)
 }
@@ -1102,7 +1197,15 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         rate(x, s.upload_rate.as_ref()),
         rate(x, s.download_rate.as_ref()),
     );
-    let (up_n, down_n) = relay(client, up, s.timeout, s.half_close, rates, &mut picked).await;
+    let (up_n, down_n) = relay(
+        client,
+        up,
+        Idle::all(s.timeout),
+        s.half_close,
+        rates,
+        &mut picked,
+    )
+    .await;
     let ss = session(x);
     ss.received += up_n;
     ss.upstream_sent += up_n;
