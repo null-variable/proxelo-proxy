@@ -249,13 +249,14 @@ impl Server {
         addr: SocketAddr,
         listener: TcpListener,
     ) -> std::io::Result<()> {
+        let nodelay = inherits_nodelay(&listener);
         let listener = Arc::new(tokio::net::TcpListener::from_std(listener)?);
         // One loop per worker thread: a single one feeds new connections to
         // the thread it runs on, and the others wait to steal them. The set
         // ends its loops when this future is dropped.
         let mut loops = tokio::task::JoinSet::new();
         for _ in 0..tokio::runtime::Handle::current().metrics().num_workers() {
-            loops.spawn(self.clone().accept_loop(addr, listener.clone()));
+            loops.spawn(self.clone().accept_loop(addr, listener.clone(), nodelay));
         }
         while loops.join_next().await.is_some() {}
         Ok(())
@@ -265,12 +266,16 @@ impl Server {
         self: Arc<Self>,
         addr: SocketAddr,
         listener: Arc<tokio::net::TcpListener>,
+        nodelay: bool,
     ) {
         loop {
             match listener.accept().await {
                 // Over the limit: closed at once (the stream drops).
                 Ok(_) if !self.admits() => metrics::connection_refused(),
                 Ok((stream, peer)) => {
+                    if !nodelay {
+                        let _ = stream.set_nodelay(true);
+                    }
                     tokio::spawn(self.clone().connection(addr, stream, peer));
                     // A TLS listener takes one connection per turn, as nginx
                     // with multi_accept off: handshakes cost enough that a
@@ -299,7 +304,6 @@ impl Server {
     ) {
         metrics::connection_opened();
         let _closed = scopeguard(metrics::connection_closed);
-        let _ = stream.set_nodelay(true);
         // Boxed: the task then stays small, and tokio's moves of it on
         // spawn and completion do not copy the connection's whole state.
         boxed(|| self.http_connection(addr, stream, peer, None)).await;
@@ -647,6 +651,18 @@ pub fn bind(
     Ok(socket.into())
 }
 
+/// Sets TCP_NODELAY on a listening socket, whose accepted connections then
+/// start with it, and returns whether they do. Sockets taken over from another
+/// process get it here too. An MPTCP listener is not relied on for this.
+fn inherits_nodelay(listener: &TcpListener) -> bool {
+    let socket = socket2::SockRef::from(listener);
+    #[cfg(target_os = "linux")]
+    if !matches!(socket.protocol(), Ok(Some(Protocol::TCP))) {
+        return false;
+    }
+    socket.set_tcp_nodelay(true).is_ok()
+}
+
 /// MPTCP for listen multipath on Linux; plain TCP otherwise, which nginx
 /// refuses to configure where IPPROTO_MPTCP is missing.
 fn protocol(opts: &proxelo_snapshot::SocketOpts) -> Protocol {
@@ -772,6 +788,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(proxelo_sockopt::fast_open(&l).unwrap(), 0);
+    }
+
+    /// Connections start with TCP_NODELAY from their listener.
+    #[tokio::test]
+    async fn nodelay_from_the_listener() {
+        let l = bind(
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            0,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(inherits_nodelay(&l));
+        let l = tokio::net::TcpListener::from_std(l).unwrap();
+        let addr = l.local_addr().unwrap();
+        let (c, s) = tokio::join!(tokio::net::TcpStream::connect(addr), l.accept());
+        let (_c, (s, _)) = (c.unwrap(), s.unwrap());
+        assert!(s.nodelay().unwrap());
     }
 
     #[cfg(target_os = "linux")]
