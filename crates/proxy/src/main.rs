@@ -93,6 +93,11 @@ struct Options {
 }
 
 fn main() -> ExitCode {
+    // Before anything else: OpenSSL refuses once it has allocated.
+    #[cfg(feature = "jemalloc")]
+    if !proxelo_ossl::use_jemalloc() {
+        eprintln!("OpenSSL keeps the system allocator");
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {

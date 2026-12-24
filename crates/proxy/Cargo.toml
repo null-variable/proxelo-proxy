@@ -10,13 +10,14 @@ publish.workspace = true
 [features]
 # Allocator candidates under evaluation. Enable at most one;
 # neither means the system allocator.
-jemalloc = ["dep:tikv-jemallocator"]
+jemalloc = ["dep:tikv-jemallocator", "proxelo-ossl/jemalloc"]
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 mimalloc = { workspace = true, optional = true }
 prost.workspace = true
 proxelo-api.workspace = true
+proxelo-ossl.workspace = true
 proxelo-server.workspace = true
 proxelo-snapshot.workspace = true
 proxelo-sync.workspace = true

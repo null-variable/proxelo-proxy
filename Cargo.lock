@@ -2081,6 +2081,7 @@ dependencies = [
  "libc",
  "openssl",
  "openssl-sys",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]
@@ -2090,6 +2091,7 @@ dependencies = [
  "mimalloc",
  "prost",
  "proxelo-api",
+ "proxelo-ossl",
  "proxelo-server",
  "proxelo-snapshot",
  "proxelo-sync",

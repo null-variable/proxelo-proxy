@@ -7,6 +7,11 @@
 
 pub mod quic;
 
+#[cfg(feature = "jemalloc")]
+mod mem;
+#[cfg(feature = "jemalloc")]
+pub use mem::use_jemalloc;
+
 use std::ffi::{CString, c_char, c_int, c_long, c_uchar, c_uint, c_void};
 use std::sync::LazyLock;
 

@@ -42,6 +42,7 @@ mimalloc = "0.1"
 socket2 = { version = "0.6", features = ["all"] }
 rustix = { version = "1.1", features = ["net", "fs", "time"] }
 stats_alloc = "0.1"
+tikv-jemalloc-sys = "0.7"
 tikv-jemallocator = "0.7"
 tokio-stream = "0.1"
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio"] }
