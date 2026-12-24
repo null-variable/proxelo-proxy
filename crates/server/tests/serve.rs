@@ -5325,3 +5325,48 @@ fn forward_auth_headers_not_spoofed() {
     assert_eq!(users, ["x-user: alice"], "{seen}");
     assert!(!seen.contains("x-role:"), "{seen}");
 }
+
+/// A header set only with some statuses leaves the upstream's alone with
+/// the others.
+#[test]
+fn unsent_set_keeps_the_upstream_header() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut b = [0u8; 4096];
+            let n = s.read(&mut b).unwrap();
+            let status = if b[..n].starts_with(b"GET /missing") {
+                "404 Not Found"
+            } else {
+                "200 OK"
+            };
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status}\r\nX-A: up\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+    });
+    let mut r = route(path_match::Kind::Prefix, "/", proxy(0));
+    r.response_headers = Some(ir::HeaderOps {
+        set: vec![ir::HeaderValue {
+            name: "X-A".into(),
+            value: "mine".into(),
+            always: false,
+        }],
+        ..Default::default()
+    });
+    let (_, addr) = start(&snapshot(vec![r], vec![upstream(&[up], 0)]));
+    let ask = |path: &str| {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        get(addr, &req).0.to_ascii_lowercase()
+    };
+    let ok = ask("/");
+    assert!(ok.contains("x-a: mine") && !ok.contains("x-a: up"), "{ok}");
+    let missing = ask("/missing");
+    assert!(
+        missing.contains("x-a: up") && !missing.contains("x-a: mine"),
+        "{missing}"
+    );
+}

@@ -828,7 +828,7 @@ impl Conn {
                     HeaderKind::Date | HeaderKind::Server | HeaderKind::Internal
                 )
                 || edits.is_some_and(|e| e.hides(name) && !e.passes(name))
-                || (!ops.is_empty() && ops.drops(name))
+                || headers::drops(ops, name, 101)
                 || self.x.replaces(name)
             {
                 continue;
@@ -1332,7 +1332,7 @@ impl Conn {
                             | HeaderKind::ContentLength
                             | HeaderKind::Internal
                     )
-                    || (!ops.is_empty() && ops.drops(name))
+                    || headers::drops(ops, name, status)
                     || self.x.replaces(name)
                     || [
                         &b"content-type"[..],
@@ -1401,7 +1401,7 @@ impl Conn {
                 || matches!(h.kind, HeaderKind::Date | HeaderKind::Server)
                 || (h.kind == HeaderKind::Internal && !passed(name))
                 || edits.is_some_and(|e| e.hides(name) && !e.passes(name))
-                || (!ops.is_empty() && ops.drops(name))
+                || headers::drops(ops, name, status)
                 || self.x.replaces(name)
                 || (self.x.expires_sent && crate::headers::expires_header(name))
                 || wasm.as_ref().is_some_and(|(_, now)| {

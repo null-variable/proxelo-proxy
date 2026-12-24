@@ -75,6 +75,17 @@ fn push(x: &mut Exchange, out: &mut Vec<u8>, h: &HeaderValue) {
     out.extend_from_slice(b"\r\n");
 }
 
+/// Whether the original header `name` of a response with `status` is
+/// dropped: removed, or replaced by one that is sent with this status.
+pub(crate) fn drops(ops: &HeaderOps, name: &[u8], status: u16) -> bool {
+    let any = add_header_status(status);
+    ops.remove.iter().any(|r| r.eq_ignore_ascii_case(name))
+        || ops
+            .set
+            .iter()
+            .any(|h| (any || h.always) && h.name.eq_ignore_ascii_case(name))
+}
+
 /// Whether `ops` take the proxy's own Server header away: they remove it,
 /// or set another (`any`: also those not marked always).
 pub(crate) fn clears_server(ops: &HeaderOps, any: bool) -> bool {

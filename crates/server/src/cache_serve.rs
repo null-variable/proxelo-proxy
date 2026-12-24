@@ -475,7 +475,7 @@ impl Conn {
         );
         for line in e.head.split_inclusive(|&c| c == b'\n') {
             let name = line.split(|&c| c == b':').next().unwrap_or_default();
-            if (!ops.is_empty() && ops.drops(name))
+            if crate::headers::drops(ops, name, status)
                 || self.x.replaces(name)
                 || route
                     .edits
@@ -689,7 +689,7 @@ impl Conn {
         for line in e.head.split_inclusive(|&c| c == b'\n') {
             let name = line.split(|&c| c == b':').next().unwrap_or_default();
             if name.eq_ignore_ascii_case(b"content-range")
-                || (!ops.is_empty() && ops.drops(name))
+                || crate::headers::drops(ops, name, status)
                 || self.x.replaces(name)
                 || (self.x.expires_sent && crate::headers::expires_header(name))
             {
