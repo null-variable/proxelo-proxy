@@ -4,12 +4,12 @@
 use std::sync::Arc;
 
 use proxelo_http1::{HeaderKind, Method, push_u64};
-use proxelo_snapshot::{Cache, Facts, Gateway, Proxy, Route};
+use proxelo_snapshot::{Cache, Facts, Gateway, Proxy, Route, Template};
 
 use crate::Active;
-use crate::cache::{Hash, Locked, Pending, Zone, now, storable};
+use crate::cache::{Entry, Hash, Locked, Pending, Unstored, Zone, now, storable};
 use crate::conn::{Conn, KeepAlive};
-use crate::exchange::Sent;
+use crate::exchange::{Exchange, Sent};
 use crate::range::{self, Answer, Span};
 use crate::reply;
 
@@ -37,6 +37,9 @@ pub(crate) struct Fill {
     pub silent: bool,
     /// The client asked HEAD; the body is fetched only to store it.
     pub head_only: bool,
+    /// A Range is answered from the response while it is stored: it has
+    /// Accept-Ranges and its headers let it be stored.
+    pub ranges: bool,
     took: Took,
 }
 
@@ -50,6 +53,15 @@ impl Fill {
             p.write(data);
         }
     }
+}
+
+/// Whether a template expands to something other than "" and "0" (nginx
+/// ngx_http_test_predicates).
+fn any_set(x: &mut Exchange, templates: &[Template]) -> bool {
+    templates.iter().any(|t| {
+        crate::vars::expand(x, t);
+        !x.tmpl.is_empty() && x.tmpl != b"0"
+    })
 }
 
 /// Request headers left out upstream while filling: the cache asks for
@@ -143,11 +155,12 @@ impl Conn {
         let sliced = c.slice != 0
             && (self.x.req.method == Method::Get
                 || (self.x.req.method == Method::Head && !c.keep_head));
-        if sliced && !c.bypass(&self.x) {
+        let bypass = c.bypass(&self.x) || any_set(&mut self.x, &c.bypass_when);
+        if sliced && !bypass {
             return self.proxy_sliced(active, o, route, c, &zone).await;
         }
         let main = Zone::key_hash(&key);
-        if c.bypass(&self.x) {
+        if bypass {
             self.x.cache_status = b"BYPASS";
             let store = !c.no_store(&self.x);
             return self
@@ -162,7 +175,10 @@ impl Conn {
                 && f.fresh(now)
             {
                 self.x.cache_status = b"HIT";
-                match self.serve_entry(&zone, hash, route).await {
+                match self
+                    .serve_entry(&zone, hash, route, o.proxy().force_ranges)
+                    .await
+                {
                     Some(keep) => return Ok(keep),
                     // Gone from disk: drop it and look again.
                     None => {
@@ -181,7 +197,10 @@ impl Conn {
                         && (c.stale.updating || f.within_swr(now))
                     {
                         self.x.cache_status = b"UPDATING";
-                        if let Some(keep) = self.serve_entry(&zone, h, route).await {
+                        if let Some(keep) = self
+                            .serve_entry(&zone, h, route, o.proxy().force_ranges)
+                            .await
+                        {
                             return Ok(keep);
                         }
                     }
@@ -212,7 +231,10 @@ impl Conn {
                 && (c.stale.updating || f.within_swr(now))
             {
                 self.x.cache_status = b"UPDATING";
-                if let Some(keep) = self.serve_entry(&zone, h, route).await {
+                if let Some(keep) = self
+                    .serve_entry(&zone, h, route, o.proxy().force_ranges)
+                    .await
+                {
                     let sent = self.x.sent.clone();
                     let _ = self
                         .fetch(active, o, route, c, &zone, key, Some(h), store, true)
@@ -287,6 +309,7 @@ impl Conn {
             pending: None,
             silent,
             head_only,
+            ranges: false,
             took: Took::Relayed,
         }));
         let r = self.origin(active, o, route).await;
@@ -312,7 +335,9 @@ impl Conn {
                 } else {
                     b"REVALIDATED"
                 };
-                self.serve_entry(zone, h, route).await.ok_or(502)
+                self.serve_entry(zone, h, route, o.proxy().force_ranges)
+                    .await
+                    .ok_or(502)
             }
             Took::Relayed => match r {
                 Err(st) => {
@@ -328,7 +353,9 @@ impl Conn {
                     match usable {
                         Some(h) => {
                             self.x.cache_status = b"STALE";
-                            self.serve_entry(zone, h, route).await.ok_or(st)
+                            self.serve_entry(zone, h, route, o.proxy().force_ranges)
+                                .await
+                                .ok_or(st)
                         }
                         None => Err(st),
                     }
@@ -346,6 +373,8 @@ impl Conn {
         let Some(mut fill) = self.fill.take() else {
             return true;
         };
+        // nginx tests proxy_no_cache with the response at hand.
+        fill.store = fill.store && !any_set(&mut self.x, &c.no_store_when);
         let relay = self.decide_fill(&mut fill, c, route);
         self.fill = Some(fill);
         relay
@@ -358,7 +387,7 @@ impl Conn {
         if let Some(h) = fill.stale {
             if status == 304 && !self.x.cache_cond.is_empty() {
                 // The 304's freshness, or the route's for a 200.
-                if let Some(s) = storable(c, 200, &headers, now) {
+                if let Ok(s) = storable(c, 200, &headers, now) {
                     fill.zone.refresh(h, s.fresh);
                 }
                 fill.took = Took::Revalidated;
@@ -369,18 +398,24 @@ impl Conn {
                 return false;
             }
         }
-        if !fill.store {
-            return true;
-        }
         // A slice is a 206; it is fresh as the whole 200 would be.
         let as_status = if status == 206 && c.slice != 0 {
             200
         } else {
             status
         };
-        let Some(s) = storable(c, as_status, &headers, now) else {
+        let stored = storable(c, as_status, &headers, now);
+        // nginx decides this before proxy_no_cache and proxy_cache_valid.
+        fill.ranges = !matches!(stored, Err(Unstored::Headers))
+            && headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(b"accept-ranges"));
+        let Ok(s) = stored else {
             return true;
         };
+        if !fill.store {
+            return true;
+        }
         let data = &self.ubuf.data;
         let mut head = Vec::with_capacity(512);
         for h in self.resp.headers.iter() {
@@ -399,14 +434,57 @@ impl Conn {
         true
     }
 
+    /// 416 for a stored response of `len` bytes, with nginx's page.
+    async fn entry_unsatisfiable(&mut self, route: &Route, e: &Entry, len: u64) -> KeepAlive {
+        let ops = &route.response_headers;
+        let edits = route.edits.as_deref();
+        // The headers are those of the 200 the range was asked of.
+        let status = self.x.status(200);
+        let modified = e
+            .header(b"last-modified")
+            .and_then(crate::headers::http_secs);
+        self.extra(ops, status, modified);
+        let mut kept = Vec::new();
+        for line in e.head.split_inclusive(|&c| c == b'\n') {
+            let Some(i) = line.iter().position(|&c| c == b':') else {
+                continue;
+            };
+            let name = &line[..i];
+            if crate::headers::drops(ops, name, status)
+                || self.x.replaces(name)
+                || edits.is_some_and(|e| e.hides(name) && !e.passes(name))
+                || (self.x.expires_sent && crate::headers::expires_header(name))
+                || [
+                    &b"server"[..],
+                    b"date",
+                    b"content-type",
+                    b"accept-ranges",
+                    b"last-modified",
+                    b"etag",
+                    b"content-range",
+                ]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n))
+            {
+                continue;
+            }
+            let value = line[i + 1..].trim_ascii();
+            crate::edits::push_line(&mut self.x, edits, name, value, &mut kept);
+        }
+        let keep = self.x.keeps_alive();
+        self.unsatisfiable_kept(len, &kept, keep).await
+    }
+
     /// Answers from a stored entry, with Range and conditional requests as
-    /// nginx does for cached responses. `None` when the entry cannot be
-    /// read; nothing was sent then.
+    /// nginx does for cached responses: a Range counts when the upstream sent
+    /// Accept-Ranges, whatever its value, or with `force_ranges`. `None` when
+    /// the entry cannot be read; nothing was sent then.
     pub(crate) async fn serve_entry(
         &mut self,
         zone: &Zone,
         h: Hash,
         route: &Route,
+        force_ranges: bool,
     ) -> Option<KeepAlive> {
         let ops = &route.response_headers;
         use std::io::{Seek, SeekFrom};
@@ -420,8 +498,14 @@ impl Conn {
                 Some(v) => v == b"*" || etag.is_some_and(|t| t == v),
                 None => modified.is_some_and(|m| self.x.unmodified_since(m)),
             };
+        let allow_ranges = force_ranges || e.header(b"accept-ranges").is_some();
         let ranges = match self.x.main_header(b"range") {
-            Some(v) if status == 200 && !not_modified && self.cached_if_range(etag, modified) => {
+            Some(v)
+                if allow_ranges
+                    && status == 200
+                    && !not_modified
+                    && self.cached_if_range(etag, modified) =>
+            {
                 range::parse(v, len, self.x.http.max_ranges)
             }
             _ => range::Ranges::WHOLE,
@@ -432,7 +516,10 @@ impl Conn {
             (Answer::Partial, _) if ranges.parts().len() == 1 => 206,
             _ => status,
         };
-        let mut plan = if status == 304 || status == 416 {
+        if status == 416 {
+            return Some(self.entry_unsatisfiable(route, &e, len).await);
+        }
+        let mut plan = if status == 304 {
             crate::filter::Plan::default()
         } else {
             let ct = e.header(b"content-type").unwrap_or_default().to_vec();
@@ -441,10 +528,7 @@ impl Conn {
         };
         // add_trailer's trailers make the body go out chunked, like a body
         // the filters change.
-        if status != 304
-            && status != 416
-            && crate::headers::trailing(&self.x, self.x.status(e.status))
-        {
+        if status != 304 && crate::headers::trailing(&self.x, self.x.status(e.status)) {
             plan.reframe = true;
         }
         // A body the filters change is sent whole.
@@ -488,9 +572,7 @@ impl Conn {
                 continue;
             }
             let is = |n: &[u8]| name.eq_ignore_ascii_case(n);
-            if (plan.reframe && is(b"accept-ranges"))
-                || (plan.drop_validators && is(b"last-modified"))
-            {
+            if is(b"accept-ranges") || (plan.drop_validators && is(b"last-modified")) {
                 continue;
             }
             if is(b"etag") && etag_mode != crate::filter::Etag::Keep {
@@ -533,14 +615,9 @@ impl Conn {
         }
         let body = match parts {
             [one] => one.end - one.start,
-            _ if status == 304 || status == 416 => 0,
+            _ if status == 304 => 0,
             _ => len,
         };
-        if status == 416 {
-            out.extend_from_slice(b"Content-Range: bytes */");
-            push_u64(out, len);
-            out.extend_from_slice(b"\r\n");
-        }
         if plan.reframe {
             if chunked && !head_only {
                 out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
@@ -554,7 +631,11 @@ impl Conn {
             out.extend_from_slice(b"Content-Range: bytes ");
             range::push_span(out, *one, len);
             out.extend_from_slice(b"\r\n");
-        } else if status == 200 && !plan.reframe && e.header(b"accept-ranges").is_none() {
+        } else if allow_ranges
+            && status == 200
+            && !plan.reframe
+            && self.x.http.max_ranges != Some(0)
+        {
             out.extend_from_slice(b"Accept-Ranges: bytes\r\n");
         }
         reply::connection(out, keep, &ops_extra, self.x.http.keepalive_header);
@@ -649,7 +730,10 @@ impl Conn {
             // The upstream ignored the Range: the entry is the whole response.
             drop(file);
             let h = zone.lookup(&self.slice_key(c), &self.x).0;
-            return self.serve_entry(zone, h, route).await.ok_or(502);
+            return self
+                .serve_entry(zone, h, route, o.proxy().force_ranges)
+                .await
+                .ok_or(502);
         };
         if e.status != 206 || at != first * size {
             return Err(502);
@@ -676,6 +760,10 @@ impl Conn {
                 },
             ),
         };
+        if status == 416 {
+            self.x.cache_status = b"HIT";
+            return Ok(self.entry_unsatisfiable(route, &e, total).await);
+        }
         let ops = &route.response_headers;
         let keep = self.x.keeps_alive();
         let modified = e
@@ -689,6 +777,7 @@ impl Conn {
         for line in e.head.split_inclusive(|&c| c == b'\n') {
             let name = line.split(|&c| c == b':').next().unwrap_or_default();
             if name.eq_ignore_ascii_case(b"content-range")
+                || name.eq_ignore_ascii_case(b"accept-ranges")
                 || crate::headers::drops(ops, name, status)
                 || self.x.replaces(name)
                 || (self.x.expires_sent && crate::headers::expires_header(name))
@@ -698,25 +787,17 @@ impl Conn {
             out.extend_from_slice(line);
         }
         let body = span.end - span.start;
-        match status {
-            416 => {
-                out.extend_from_slice(b"Content-Range: bytes */");
-                push_u64(out, total);
-                out.extend_from_slice(b"\r\n");
-            }
-            206 => {
-                out.extend_from_slice(b"Content-Range: bytes ");
-                range::push_span(out, span, total);
-                out.extend_from_slice(b"\r\n");
-            }
-            _ => {}
+        if status == 206 {
+            out.extend_from_slice(b"Content-Range: bytes ");
+            range::push_span(out, span, total);
+            out.extend_from_slice(b"\r\n");
         }
         if status != 304 {
             out.extend_from_slice(b"Content-Length: ");
             push_u64(out, body);
             out.extend_from_slice(b"\r\n");
         }
-        if status == 200 && e.header(b"accept-ranges").is_none() {
+        if status == 200 && self.x.http.max_ranges != Some(0) {
             out.extend_from_slice(b"Accept-Ranges: bytes\r\n");
         }
         reply::connection(out, keep, &ops_extra, self.x.http.keepalive_header);

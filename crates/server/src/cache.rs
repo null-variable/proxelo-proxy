@@ -800,6 +800,15 @@ pub(crate) fn purge(active: &Active, p: &Purge) -> PurgeDone {
     done
 }
 
+/// Why a response is not stored.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Unstored {
+    /// Its headers forbid it (nginx clears u->cacheable).
+    Headers,
+    /// No header and no proxy_cache_valid gives it a time.
+    NoTime,
+}
+
 /// Whether a response may be stored and for how long, as nginx decides:
 /// X-Accel-Expires, then Cache-Control, then Expires, then
 /// proxy_cache_valid.
@@ -808,7 +817,7 @@ pub(crate) fn storable(
     status: u16,
     headers: &[(&[u8], &[u8])],
     now: u64,
-) -> Option<Storable> {
+) -> Result<Storable, Unstored> {
     let all = |name: &'static [u8]| {
         headers
             .iter()
@@ -817,7 +826,7 @@ pub(crate) fn storable(
     };
     let ig = c.ignore;
     if !ig.set_cookie && all(b"set-cookie").next().is_some() {
-        return None;
+        return Err(Unstored::Headers);
     }
     let mut vary: Vec<Box<[u8]>> = Vec::new();
     if !ig.vary {
@@ -825,7 +834,7 @@ pub(crate) fn storable(
             for n in v.split(|&c| c == b',') {
                 let n = n.trim_ascii();
                 if n == b"*" {
-                    return None;
+                    return Err(Unstored::Headers);
                 }
                 if !n.is_empty() && !vary.iter().any(|x| x.eq_ignore_ascii_case(n)) {
                     vary.push(n.to_ascii_lowercase().into());
@@ -843,9 +852,9 @@ pub(crate) fn storable(
             Some(d) => (true, d),
             None => (false, v),
         };
-        let n = num_of(digits)?;
+        let n = num_of(digits).ok_or(Unstored::Headers)?;
         if n == 0 && !abs {
-            return None;
+            return Err(Unstored::Headers);
         }
         ttl = Some(if abs { n.saturating_sub(now) } else { n });
     }
@@ -868,7 +877,7 @@ pub(crate) fn storable(
                 let value = value.strip_suffix(b"\"").unwrap_or(value);
                 let secs = || num_of(value).unwrap_or(0).min(u32::MAX.into()) as u32;
                 match &name.to_ascii_lowercase()[..] {
-                    b"no-cache" | b"no-store" | b"private" => return None,
+                    b"no-cache" | b"no-store" | b"private" => return Err(Unstored::Headers),
                     b"max-age" => max_age = num_of(value),
                     b"s-maxage" => s_maxage = num_of(value),
                     b"stale-while-revalidate" => fresh.swr = secs(),
@@ -879,7 +888,7 @@ pub(crate) fn storable(
         }
         if let Some(n) = s_maxage.or(max_age) {
             if n == 0 {
-                return None;
+                return Err(Unstored::Headers);
             }
             ttl = Some(n);
         }
@@ -895,15 +904,15 @@ pub(crate) fn storable(
         match t {
             Some(t) if t > now => ttl = Some(t - now),
             // Expired or not a date: nginx does not store it.
-            _ => return None,
+            _ => return Err(Unstored::Headers),
         }
     }
     let ttl = match ttl {
         Some(t) => t,
-        None => c.valid_for(status)?.as_secs(),
+        None => c.valid_for(status).ok_or(Unstored::NoTime)?.as_secs(),
     };
     if ttl == 0 {
-        return None;
+        return Err(Unstored::NoTime);
     }
     fresh.expires = now.saturating_add(ttl);
     let tags: Names = all(b"cache-tag")
@@ -912,7 +921,7 @@ pub(crate) fn storable(
         .filter(|t| !t.is_empty())
         .map(Box::from)
         .collect();
-    Some(Storable {
+    Ok(Storable {
         fresh,
         vary: (!vary.is_empty()).then(|| vary.into()),
         tags,
@@ -959,7 +968,7 @@ mod tests {
             .iter()
             .map(|(n, v)| (n.as_bytes(), v.as_bytes()))
             .collect();
-        storable(c, status, &h, 1000).map(|s| {
+        storable(c, status, &h, 1000).ok().map(|s| {
             (
                 s.fresh.expires - 1000,
                 s.vary.map(|v| {

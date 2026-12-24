@@ -161,8 +161,8 @@ impl Conn {
         self.x.unbuffered = p.unbuffered;
         self.x.ignore_abort = p.ignore_client_abort;
         self.x.pass_trailers = p.pass_trailers;
-        // Not while the response is stored: the cache takes the whole body.
-        self.x.force_ranges = p.force_ranges && route.cache.is_none() && !stores(route);
+        // Not while proxy_store saves the response.
+        self.x.force_ranges = p.force_ranges && !stores(route);
         // After the request went out, a retry is only safe when it can be
         // replayed: a body that is spooled or not sent, and a method that
         // tolerates repetition, unless the route allows non_idempotent.
@@ -517,10 +517,14 @@ impl Conn {
         }
     }
 
-    /// 416 for a forced range with the upstream's `kept` header lines; the
-    /// upstream body is left unread.
-    async fn unsatisfiable_upstream(&mut self, len: u64, kept: &[u8]) -> KeepAlive {
-        self.x.req.keep_alive = false;
+    /// 416 for a range of a proxied response of `len` bytes, with the
+    /// `kept` header lines of that response.
+    pub(crate) async fn unsatisfiable_kept(
+        &mut self,
+        len: u64,
+        kept: &[u8],
+        keep: KeepAlive,
+    ) -> KeepAlive {
         let out = &mut self.out;
         out.clear();
         reply::start(out, self.x.server_tokens(), 416, b"");
@@ -529,11 +533,10 @@ impl Conn {
         proxelo_http1::push_u64(out, len);
         out.extend_from_slice(b"\r\n");
         let head = self.x.req.method == Method::Head;
-        reply::page(out, &self.x, 416, false, head, &self.x.resp_extra);
+        reply::page(out, &self.x, 416, keep, head, &self.x.resp_extra);
         self.x.sent.status = 416;
         self.x.sent.bytes = out.len() as u64;
-        let _ = self.flush().await;
-        false
+        self.respond(keep).await
     }
 
     /// Sends bytes `span` of an upstream body of `Mode::Length`, reading the
@@ -555,6 +558,9 @@ impl Conn {
             if from < to {
                 let (a, b) = ((from - at) as usize, (to - at) as usize);
                 self.out.extend_from_slice(&self.ubuf.data[a..b]);
+            }
+            if let Some(f) = &mut self.fill {
+                f.tee(&self.ubuf.data[..take]);
             }
             self.ubuf.consume(take);
             at += take as u64;
@@ -1319,11 +1325,11 @@ impl Conn {
         if reframe && mode != Mode::None && !compress::chunked_for(&self.x) {
             keep = false;
         }
-        // nginx proxy_force_ranges: one range of a whole body answered here.
+        // nginx proxy_force_ranges, or a response being cached: one range of
+        // a whole body answered here.
+        let ranged = self.x.force_ranges || self.fill.as_deref().is_some_and(|f| f.ranges);
         let window = match mode {
-            Mode::Length(len) if self.x.force_ranges && !reframe && status == 200 => {
-                self.forced_range(len)
-            }
+            Mode::Length(len) if ranged && !reframe && status == 200 => self.forced_range(len),
             _ => None,
         };
         if window == Some(None) {
@@ -1366,7 +1372,9 @@ impl Conn {
                     &mut kept,
                 );
             }
-            return (self.unsatisfiable_upstream(len, &kept).await, false);
+            // The upstream body is left unread and nothing is stored.
+            self.x.req.keep_alive = false;
+            return (self.unsatisfiable_kept(len, &kept, false).await, false);
         }
         let window = window.flatten();
         let etag = plan.etag(coded.is_some());
@@ -1423,9 +1431,8 @@ impl Conn {
                 continue;
             }
             let value = h.value.get(&self.ubuf.data);
-            if (reframe || window.is_some())
-                && (h.kind == HeaderKind::ContentLength
-                    || name.eq_ignore_ascii_case(b"accept-ranges"))
+            if ((reframe || window.is_some()) && h.kind == HeaderKind::ContentLength)
+                || ((reframe || ranged) && name.eq_ignore_ascii_case(b"accept-ranges"))
             {
                 continue;
             }
@@ -1486,7 +1493,8 @@ impl Conn {
             out.extend_from_slice(b"\r\nContent-Range: bytes ");
             crate::range::push_span(out, span, len);
             out.extend_from_slice(b"\r\n");
-        } else if self.x.force_ranges
+        } else if ranged
+            && self.x.http.max_ranges != Some(0)
             && status == 200
             && !reframe
             && matches!(mode, Mode::Length(_))

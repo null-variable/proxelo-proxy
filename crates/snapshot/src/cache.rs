@@ -34,6 +34,10 @@ pub struct Cache {
     pub min_uses: u32,
     pub bypass: Option<Expr>,
     pub no_store: Option<Expr>,
+    /// True when one expands to something other than "" and "0".
+    pub bypass_when: Box<[Template]>,
+    /// As `bypass_when`, expanded with the upstream response at hand.
+    pub no_store_when: Box<[Template]>,
     pub lock: bool,
     pub lock_timeout: Duration,
     pub stale: Stale,
@@ -172,6 +176,11 @@ pub(crate) fn build(
         }
         Expr::compile(s).map(Some).map_err(|e| (f, e))
     };
+    let templates = |l: &[String], f: &'static str| {
+        l.iter()
+            .map(|t| Template::parse_in(t, names).map_err(|e| (f, e)))
+            .collect::<Result<Box<[_]>, _>>()
+    };
     let mut stale = Stale::default();
     for u in c.use_stale() {
         use cache::UseStale as U;
@@ -237,6 +246,8 @@ pub(crate) fn build(
         min_uses: c.min_uses.max(1),
         bypass: expr(&c.bypass, "bypass")?,
         no_store: expr(&c.no_store, "no_store")?,
+        bypass_when: templates(&c.bypass_when, "bypass_when")?,
+        no_store_when: templates(&c.no_store_when, "no_store_when")?,
         lock: c.lock,
         lock_timeout: Duration::from_millis(if c.lock_timeout_ms == 0 {
             5000

@@ -146,7 +146,10 @@ fn valid(seconds: u32) -> Vec<CacheValid> {
 
 #[test]
 fn stores_serves_and_purges() {
-    let (up, hits) = backend("Cache-Tag: t1\r\nETag: \"v1\"\r\n", "hello");
+    let (up, hits) = backend(
+        "Cache-Tag: t1\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\n",
+        "hello",
+    );
     let d = dir("hit");
     let (addr, server) = start(&snapshot(
         &d,
@@ -232,6 +235,87 @@ fn expired_entry_is_revalidated() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// As nginx: a stored response without the upstream's Accept-Ranges is sent
+/// whole, unless the route forces ranges.
+#[test]
+fn ranges_need_accept_ranges() {
+    for force in [false, true] {
+        let (up, hits) = backend("ETag: \"v1\"\r\n", "hello");
+        let d = dir(if force { "ranges-forced" } else { "ranges" });
+        let mut snap = snapshot(
+            &d,
+            up,
+            ir::Cache {
+                valid: valid(60),
+                ..Default::default()
+            },
+        );
+        snap.sites[0].routes[0].action = Some(Action {
+            kind: Some(action::Kind::Proxy(ProxyAction {
+                force_ranges: force,
+                ..Default::default()
+            })),
+        });
+        let (addr, _s) = start(&snap);
+        request(addr, "GET", "");
+        let (h, _) = request(addr, "GET", "");
+        assert_eq!(h.contains("Accept-Ranges: bytes"), force, "{h}");
+        let (h, b) = request(addr, "GET", "Range: bytes=1-2\r\n");
+        let want = if force {
+            ("206", "el")
+        } else {
+            ("200", "hello")
+        };
+        assert_eq!((&h[9..12], b.as_str()), want, "{h}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// As nginx: a range asked of a response not stored yet is answered from it
+/// while the whole body is stored; one its headers keep out is sent whole.
+#[test]
+fn ranges_while_storing() {
+    for (headers, stored) in [
+        ("Accept-Ranges: bytes\r\nETag: \"v1\"\r\n", true),
+        ("Accept-Ranges: bytes\r\nCache-Control: no-store\r\n", false),
+    ] {
+        let (up, hits) = backend(headers, "hello");
+        let (addr, _s) = start(&snapshot(
+            &dir(if stored { "fill-range" } else { "fill-whole" }),
+            up,
+            ir::Cache {
+                valid: valid(60),
+                ..Default::default()
+            },
+        ));
+        let (h, b) = request(addr, "GET", "Range: bytes=9-\r\n");
+        assert!(!stored || h.starts_with("HTTP/1.1 416"), "{h}");
+        assert!(!stored || h.contains("Content-Range: bytes */5"), "{h}");
+        assert_eq!(b.contains("416 Requested Range"), stored, "{b}");
+        let (h, b) = request(addr, "GET", "Range: bytes=1-2\r\n");
+        let want = if stored {
+            ("206", "el")
+        } else {
+            ("200", "hello")
+        };
+        assert_eq!((&h[9..12], b.as_str()), want, "{h}");
+        assert_eq!(h.contains("Accept-Ranges"), !stored, "{h}");
+        // The 416 stored nothing, the 206 the whole body.
+        let (h, b) = request(addr, "GET", "");
+        assert_eq!(b, "hello");
+        assert_eq!(h.matches("Accept-Ranges: bytes").count(), 1, "{h}");
+        assert_eq!(hits.load(Ordering::SeqCst), if stored { 2 } else { 3 });
+        if stored {
+            let (h, b) = request(addr, "GET", "Range: bytes=9-\r\n");
+            assert!(h.starts_with("HTTP/1.1 416"), "{h}");
+            assert!(h.contains("Content-Type: text/html"), "{h}");
+            assert!(!h.contains("ETag"), "{h}");
+            assert!(b.contains("416 Requested Range"), "{b}");
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
 /// An upstream serving `body` with Range support, counting requests.
 fn ranged(body: &'static [u8]) -> (SocketAddr, Arc<AtomicUsize>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -304,5 +388,50 @@ fn slices_are_fetched_and_stored_apart() {
     let (_, b) = request(addr, "GET", "Range: bytes=8-21\r\n");
     assert_eq!(b, "89abcdefghijkl");
     assert_eq!(hits.load(Ordering::SeqCst), 4, "all from the store");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// nginx proxy_cache_bypass and proxy_no_cache: any argument that is not
+/// empty or "0" counts, and no_cache sees the upstream's response.
+#[test]
+fn variables_bypass_and_keep_out_of_the_cache() {
+    let (up, hits) = backend("X-Keep-Out: 0\r\n", "x");
+    let d = dir("when");
+    let (addr, _s) = start(&snapshot(
+        &d,
+        up,
+        ir::Cache {
+            valid: valid(60),
+            bypass_when: vec!["$cookie_a$http_x_skip".into(), "$http_x_other".into()],
+            no_store_when: vec!["$upstream_http_x_keep_out".into()],
+            ..Default::default()
+        },
+    ));
+    let count = |extra: &str| {
+        request(addr, "GET", extra);
+        hits.load(Ordering::SeqCst)
+    };
+    assert_eq!(count(""), 1);
+    assert_eq!(count(""), 1, "stored: the header is 0");
+    assert_eq!(count("X-Skip: 0\r\n"), 1, "0 does not bypass");
+    assert_eq!(count("X-Skip: 1\r\n"), 2);
+    assert_eq!(count("X-Other: yes\r\n"), 3);
+    assert_eq!(count("X-Skip: 0\r\nCookie: a=0\r\n"), 4, "00 is not 0");
+    let _ = std::fs::remove_dir_all(&d);
+
+    let (up, hits) = backend("X-Keep-Out: 1\r\n", "x");
+    let d = dir("when-out");
+    let (addr, _s) = start(&snapshot(
+        &d,
+        up,
+        ir::Cache {
+            valid: valid(60),
+            no_store_when: vec!["$upstream_http_x_keep_out".into()],
+            ..Default::default()
+        },
+    ));
+    request(addr, "GET", "");
+    request(addr, "GET", "");
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "not stored");
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -660,9 +660,8 @@ impl Conn {
         self.gateway_request(g, streamed)?;
         self.x.ignore_abort = p.ignore_client_abort;
         self.x.unbuffered = p.unbuffered;
-        // Not while the response is stored: the cache takes the whole body.
-        self.x.force_ranges =
-            p.force_ranges && route.cache.is_none() && !crate::proxy::stores(route);
+        // Not while proxy_store saves the response.
+        self.x.force_ranges = p.force_ranges && !crate::proxy::stores(route);
         let ups = &active.upstreams[p.upstream as usize];
         let Some(_admitted) = ups.admit() else {
             return Err(503);
