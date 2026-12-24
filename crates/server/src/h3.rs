@@ -139,6 +139,7 @@ impl Server {
         let host_key = active.quic_listener(addr).map(|l| &*l.quic.host_key);
         let endpoint_cfg = endpoint_config(host_key.unwrap_or_default());
         drop(active);
+        let mut current = Arc::new(cfg.clone());
         let endpoint = quinn::Endpoint::new(
             endpoint_cfg,
             Some(cfg),
@@ -152,11 +153,13 @@ impl Server {
                 incoming = endpoint.accept() => {
                     let Some(incoming) = incoming else { break };
                     // A snapshot swap changes certificates: new handshakes use
-                    // the active snapshot's settings.
+                    // the active snapshot's settings. `incoming` has those the
+                    // endpoint had when it came, so it is told.
                     let active = self.active();
                     if active.quic_generation() != generation {
                         generation = active.quic_generation();
                         if let Some(cfg) = active.quic_config(addr) {
+                            current = Arc::new(cfg.clone());
                             endpoint.set_server_config(Some(cfg));
                         }
                     }
@@ -168,7 +171,7 @@ impl Server {
                         let _ = incoming.retry();
                         continue;
                     }
-                    tokio::spawn(self.clone().quic_connection(addr, incoming));
+                    tokio::spawn(self.clone().quic_connection(addr, incoming, current.clone()));
                 }
                 () = drain::started() => {
                     // No new connections; open ones finish their requests.
@@ -180,12 +183,17 @@ impl Server {
         Ok(())
     }
 
-    async fn quic_connection(self: Arc<Self>, addr: SocketAddr, incoming: quinn::Incoming) {
+    async fn quic_connection(
+        self: Arc<Self>,
+        addr: SocketAddr,
+        incoming: quinn::Incoming,
+        config: Arc<quinn::ServerConfig>,
+    ) {
         let peer = incoming.remote_address();
         // With 0-RTT accepted, requests are served while the handshake goes
         // on; quinn ends the connection when it fails.
         let handshake = async {
-            let mut connecting = incoming.accept().ok()?;
+            let mut connecting = incoming.accept_with(config).ok()?;
             let hs = connecting.handshake_data().await.ok()?;
             let hs = *hs.downcast::<Handshake>().ok()?;
             let conn = if hs.early {

@@ -116,6 +116,18 @@ fn start_tls(
     tls: ListenerTls,
     response_headers: Option<ir::HeaderOps>,
 ) -> SocketAddr {
+    start_changing(upstream, quic, text, tls, response_headers, |_| None)
+}
+
+/// `start_tls`, then what `change` makes of the snapshot, applied over it.
+fn start_changing(
+    upstream: SocketAddr,
+    quic: Option<ir::Quic>,
+    text: Option<&str>,
+    tls: ListenerTls,
+    response_headers: Option<ir::HeaderOps>,
+    change: impl FnOnce(ir::Snapshot) -> Option<ir::Snapshot>,
+) -> SocketAddr {
     let addr = common::free_addr();
     let snap = ir::Snapshot {
         revision: 1,
@@ -185,6 +197,13 @@ fn start_tls(
         .unwrap();
     let mut listeners = Listeners::new(vec![workers.handle().clone()], false);
     listeners.apply(&server, rt).unwrap();
+    if let Some(next) = change(snap) {
+        // The endpoint has started with the first one.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        listeners
+            .apply(&server, Runtime::build(&next).unwrap())
+            .unwrap();
+    }
     // The runtime and sockets live for the rest of the test process.
     std::mem::forget(listeners);
     std::mem::forget(workers);
@@ -695,6 +714,26 @@ async fn client_certificates_over_http3() {
     for name in [Some("client-bad"), Some("ocsp-good"), None] {
         assert_eq!(get(reject, name).await, None, "{name:?}");
     }
+}
+
+/// The first connection after a change is under the new settings already.
+#[tokio::test]
+async fn new_settings_hold_from_the_first_connection() {
+    let addr = start_changing(
+        echo(),
+        None,
+        Some("in"),
+        ListenerTls::default(),
+        None,
+        |mut s| {
+            s.revision = 2;
+            s.listeners[0].tls.as_mut().unwrap().client_auth =
+                Some(client_auth(ir::client_auth::Mode::Require));
+            Some(s)
+        },
+    );
+    let conn = with_cert(None).connect(addr, "example.com").unwrap();
+    assert_eq!(try_get(conn.await.unwrap()).await.unwrap().0, 400);
 }
 
 /// ssl_ocsp over HTTP/3: a check that cannot be made fails the certificate.
