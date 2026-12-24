@@ -508,6 +508,16 @@ pub(crate) fn assume(
     Ok(())
 }
 
+/// nginx auth_request_set: `up_head` holds the header lines of the service's
+/// answer, `status` is its status.
+fn set_vars(x: &mut Exchange, f: &ForwardAuth, status: u16) {
+    let before = std::mem::replace(&mut x.sent.upstream_status, status);
+    for (var, value) in &f.sets {
+        crate::vars::set_var(x, *var, value);
+    }
+    x.sent.upstream_status = before;
+}
+
 impl Conn {
     /// Asks the services of `site` about this request, before its route is
     /// chosen. `Err` is as for [`Conn::forward_auth`].
@@ -537,6 +547,12 @@ impl Conn {
             0 => Vec::new(),
             max => self.peek_within(max).await?.unwrap_or_default(),
         };
+        // What the variables are when the service does not answer.
+        if !f.sets.is_empty() {
+            let before = std::mem::take(&mut self.x.up_head);
+            set_vars(&mut self.x, f, 502);
+            self.x.up_head = before;
+        }
         let r = if f.grpc {
             Box::pin(self.check_grpc(active, f, body)).await
         } else {
@@ -665,6 +681,12 @@ impl Conn {
         }
         ups.succeeded(i);
         let status = self.resp.status;
+        if !f.sets.is_empty() {
+            let before = std::mem::take(&mut self.x.up_head);
+            self.keep_up_head();
+            set_vars(&mut self.x, f, status);
+            self.x.up_head = before;
+        }
         let allowed = (200..300).contains(&status);
         let failed = status >= 500 && f.failure_mode_allow;
         let pass = f.pass_denial && !allowed && !failed;

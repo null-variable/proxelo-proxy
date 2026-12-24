@@ -2196,6 +2196,12 @@ impl Runtime {
                 .iter()
                 .enumerate()
                 .map(|(i, f)| {
+                    if !f.sets.is_empty() {
+                        return Err(b.err(
+                            format!("forward_auths[{i}].sets"),
+                            "does not apply before routing",
+                        ));
+                    }
                     access::forward_auth(f, snap.upstreams.len(), b.names)
                         .map_err(|(f, e)| b.err(format!("forward_auths[{i}].{f}"), e))
                 })

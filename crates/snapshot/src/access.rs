@@ -162,6 +162,8 @@ pub struct ForwardAuth {
     pub original: bool,
     /// Any answer but 2xx is the client's as it is.
     pub pass_denial: bool,
+    /// Lookup slots given these values from the service's answer.
+    pub sets: Box<[(u32, Template)]>,
 }
 
 /// The access settings of one route, in nginx phase order.
@@ -490,6 +492,25 @@ pub(crate) fn forward_auth(
     if f.upstream as usize >= upstreams {
         return Err(("upstream".into(), "no such upstream".into()));
     }
+    if f.grpc && !f.sets.is_empty() {
+        return Err(("sets".into(), "does not apply with grpc".into()));
+    }
+    let sets = f
+        .sets
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let var = names.iter().position(|n| **n == *s.name).ok_or_else(|| {
+                (
+                    format!("sets[{i}].name"),
+                    format!("${} is not a set variable", s.name),
+                )
+            })?;
+            let value =
+                Template::parse_in(&s.value, names).map_err(|e| (format!("sets[{i}].value"), e))?;
+            Ok((var as u32, value))
+        })
+        .collect::<Result<_, Invalid>>()?;
     Ok(ForwardAuth {
         upstream: f.upstream,
         uri: Template::parse_in(&f.uri, names).map_err(|e| ("uri".to_string(), e))?,
@@ -505,6 +526,7 @@ pub(crate) fn forward_auth(
         failure_mode_allow: f.failure_mode_allow,
         original: f.original,
         pass_denial: f.pass_denial,
+        sets,
     })
 }
 

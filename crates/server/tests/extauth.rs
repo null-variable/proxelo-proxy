@@ -162,10 +162,22 @@ fn start_with(
     auth: ForwardAuth,
     change: impl FnOnce(&mut Site),
 ) -> SocketAddr {
+    start_vars(rt, services, auth, &[], change)
+}
+
+/// As `start_with`, with set variables declared.
+fn start_vars(
+    rt: &tokio::runtime::Handle,
+    services: &[SocketAddr],
+    auth: ForwardAuth,
+    variables: &[&str],
+    change: impl FnOnce(&mut Site),
+) -> SocketAddr {
     let addr = common::free_addr();
     let (up, _) = http_service(echo);
     let mut snap = ir::Snapshot {
         revision: 1,
+        variables: variables.iter().map(|v| v.to_string()).collect(),
         listeners: vec![Listener {
             address: addr.to_string(),
             ..Default::default()
@@ -395,6 +407,59 @@ fn http_passes_the_answer_on() {
     );
     assert!(r.starts_with("HTTP/1.1 413"), "{r}");
     assert_eq!(seen.lock().unwrap().len(), asked);
+}
+
+/// nginx auth_request_set: the variables come from the service's answer,
+/// also when it denies or there is none.
+#[test]
+fn variables_from_the_answer() {
+    use ir::{HeaderOps, HeaderValue, RewriteSet};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, _) = http_service(|req| {
+        if has(req, "GET /auth/deny") {
+            b"HTTP/1.1 403 Forbidden\r\nX-User: mallory\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        } else if has(req, "GET /auth/gone") {
+            Vec::new()
+        } else {
+            b"HTTP/1.1 204 No Content\r\nX-User: alice\r\nSet-Cookie: sid=s1; Path=/\r\nConnection: close\r\n\r\n".to_vec()
+        }
+    });
+    let set = |name: &str, value: &str| RewriteSet {
+        name: name.into(),
+        value: value.into(),
+    };
+    let addr = start_vars(
+        rt.handle(),
+        &[svc],
+        ForwardAuth {
+            uri: "/auth$uri".into(),
+            sets: vec![
+                set("user", "$upstream_http_x_user"),
+                set("seen", "$user/$upstream_cookie_sid/$upstream_status"),
+            ],
+            ..Default::default()
+        },
+        &["user", "seen"],
+        |site| {
+            site.routes[0].response_headers = Some(HeaderOps {
+                set: vec![HeaderValue {
+                    name: "X-Seen".into(),
+                    value: "$seen".into(),
+                    always: true,
+                }],
+                ..Default::default()
+            });
+        },
+    );
+    for (path, status, seen) in [
+        ("/ok", 200, "alice/s1/204"),
+        ("/deny", 403, "mallory//403"),
+        ("/gone", 500, "//502"),
+    ] {
+        let r = send(addr, &format!("GET {path}"), "\r\n");
+        assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{r}");
+        assert!(r.contains(&format!("\r\nX-Seen: {seen}\r\n")), "{r}");
+    }
 }
 
 /// Services of the site are asked in order before the route is chosen, each
