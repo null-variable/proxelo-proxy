@@ -485,3 +485,118 @@ fn site_services_guard_a_site_without_routes() {
     let r = send(addr, "GET /", "\r\n");
     assert!(r.starts_with("HTTP/1.1 404"), "{r}");
 }
+
+/// The simulator routes by the answers it is given for the site's services.
+#[test]
+fn simulated_site_services() {
+    use proxelo_api::sim::v1::{AuthAnswer, Header, HttpRequest};
+    let build = |auth: ForwardAuth| {
+        let route = |id: &str, tier: Option<&str>| Route {
+            id: id.into(),
+            path: Some(PathMatch {
+                kind: path_match::Kind::Prefix as i32,
+                value: "/".into(),
+            }),
+            headers: tier
+                .map(|v| ir::ValueMatch {
+                    name: "x-tier".into(),
+                    op: ir::value_match::Op::Equals as i32,
+                    value: v.into(),
+                })
+                .into_iter()
+                .collect(),
+            action: Some(Action {
+                kind: Some(action::Kind::Return(ir::ReturnAction {
+                    status: 200,
+                    text: id.into(),
+                })),
+            }),
+            ..Default::default()
+        };
+        Runtime::build(&ir::Snapshot {
+            revision: 1,
+            listeners: vec![Listener {
+                address: "127.0.0.1:80".into(),
+                default_site: Some(0),
+                ..Default::default()
+            }],
+            upstreams: vec![Upstream {
+                targets: vec![Target {
+                    address: "127.0.0.1:1".into(),
+                    weight: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            sites: vec![Site {
+                listeners: vec![0],
+                forward_auths: vec![auth],
+                routes: vec![route("gold", Some("gold")), route("rest", None)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let run = |rt: &Runtime, answers: Vec<AuthAnswer>| {
+        let r = proxelo_server::simulate(
+            rt,
+            &HttpRequest {
+                target: "/".into(),
+                headers: vec![Header {
+                    name: "X-Tier".into(),
+                    value: "gold".into(),
+                }],
+                forward_auths: answers,
+                ..Default::default()
+            },
+        );
+        (r.status, r.route)
+    };
+    let answer = |status, name: &str| AuthAnswer {
+        status,
+        headers: vec![Header {
+            name: name.into(),
+            value: "gold".into(),
+        }],
+    };
+    let auth = ForwardAuth {
+        timeout_ms: 1000,
+        uri: "/check".into(),
+        copy_headers: vec!["x-tier".into()],
+        ..Default::default()
+    };
+    let http = build(auth.clone());
+    // The client's own header does not count; the service's does.
+    assert_eq!(run(&http, vec![]), (200, "rest".into()));
+    assert_eq!(run(&http, vec![answer(0, "X-Tier")]), (200, "gold".into()));
+    assert_eq!(run(&http, vec![answer(403, "X-Tier")]).0, 403);
+    assert_eq!(run(&http, vec![answer(302, "X-Tier")]).0, 500);
+    assert_eq!(run(&http, vec![answer(700, "X-Tier")]).0, 400);
+    let pass = build(ForwardAuth {
+        pass_denial: true,
+        ..auth.clone()
+    });
+    assert_eq!(run(&pass, vec![answer(302, "X-Tier")]).0, 302);
+    let open = build(ForwardAuth {
+        failure_mode_allow: true,
+        ..auth
+    });
+    assert_eq!(
+        run(&open, vec![answer(503, "X-Tier")]),
+        (200, "rest".into())
+    );
+    // Over gRPC the service sets any header.
+    let grpc = build(ForwardAuth {
+        upstream: 0,
+        ..grpc(ForwardAuth {
+            timeout_ms: 1000,
+            ..Default::default()
+        })
+    });
+    assert_eq!(
+        run(&grpc, vec![answer(200, "x-tier")]),
+        (200, "gold".into())
+    );
+    assert_eq!(run(&grpc, vec![answer(402, "x-tier")]).0, 402);
+}

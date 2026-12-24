@@ -465,6 +465,49 @@ fn commit(x: &mut Exchange) {
     x.lookup_vals.fill(None);
 }
 
+/// Drops the client's versions of the headers `f` copies, whatever the
+/// service says.
+fn drop_copied(x: &mut Exchange, f: &ForwardAuth) {
+    for n in &f.copy_headers {
+        x.auth_names.extend_from_slice(n);
+        x.auth_names.push(b'\n');
+    }
+}
+
+/// Takes `status` and `headers` as the answer of the site's service `f`, for
+/// the simulator. `Err` is as for [`Conn::forward_auth`].
+pub(crate) fn assume(
+    x: &mut Exchange,
+    f: &ForwardAuth,
+    status: u16,
+    headers: &[(&str, &str)],
+) -> Result<(), u16> {
+    drop_copied(x, f);
+    if (200..300).contains(&status) {
+        for (n, v) in headers {
+            let n = n.as_bytes();
+            if f.grpc && settable(n) {
+                x.auth_names.extend_from_slice(n);
+                x.auth_names.push(b'\n');
+            } else if !f.copy_headers.iter().any(|c| c.eq_ignore_ascii_case(n)) {
+                continue;
+            }
+            push_line(&mut x.auth_resp, n, v.as_bytes());
+        }
+    } else if f.grpc || (f.pass_denial && !(status >= 500 && f.failure_mode_allow)) {
+        x.denied = true;
+        return Err(status);
+    } else if !(status >= 500 && f.failure_mode_allow) {
+        return Err(if matches!(status, 401 | 403) {
+            status
+        } else {
+            500
+        });
+    }
+    commit(x);
+    Ok(())
+}
+
 impl Conn {
     /// Asks the services of `site` about this request, before its route is
     /// chosen. `Err` is as for [`Conn::forward_auth`].
@@ -474,11 +517,7 @@ impl Conn {
         site: &proxelo_snapshot::Site,
     ) -> Result<(), u16> {
         for f in &site.forward_auths {
-            // The client's versions are dropped whatever the service says.
-            for n in &f.copy_headers {
-                self.x.auth_names.extend_from_slice(n);
-                self.x.auth_names.push(b'\n');
-            }
+            drop_copied(&mut self.x, f);
             self.forward_auth(active, f).await?;
             commit(&mut self.x);
         }

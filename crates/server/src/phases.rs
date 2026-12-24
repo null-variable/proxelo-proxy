@@ -143,6 +143,11 @@ impl<'s> Phases<'s> {
         self.next = Next::Route(r, true);
     }
 
+    /// The site's forward auth refused the request: the error pages apply.
+    pub fn refused(&mut self, status: u16) {
+        self.next = Next::Error(status);
+    }
+
     /// A proxy outcome failed with 502 or 504: the error pages apply.
     pub fn fail(&mut self, status: u16) {
         self.note(|| format!("upstream failed: {status}"));

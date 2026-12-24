@@ -120,14 +120,46 @@ pub fn simulate(rt: &Runtime, r: &HttpRequest) -> SimResult {
             out.trace.push(format!("real_ip {}", x.peer.ip()));
         }
     }
-    if !site.forward_auths.is_empty() {
-        out.trace
-            .push("the site's forward auth not simulated".into());
-    }
     let mut phases = Phases::new(site, true);
+    // The site's services are not asked: the request says what they answer.
+    let mut denied = None;
+    for (i, f) in site.forward_auths.iter().enumerate() {
+        let given = r.forward_auths.get(i);
+        let status = match given.map_or(0, |a| a.status) {
+            0 => 200,
+            s => match u16::try_from(s) {
+                Ok(s @ 200..=599) => s,
+                _ => {
+                    out.trace.push(format!("bad forward auth status {s}"));
+                    return page(out, 400);
+                }
+            },
+        };
+        let headers: Vec<_> = given
+            .iter()
+            .flat_map(|a| &a.headers)
+            .map(|h| (h.name.as_str(), h.value.as_str()))
+            .collect();
+        out.trace.push(format!(
+            "site forward auth {}: {status} {}",
+            i + 1,
+            if given.is_some() { "given" } else { "assumed" }
+        ));
+        if let Err(s) = crate::extauth::assume(&mut x, f, status, &headers) {
+            if x.denied {
+                denied = Some(s);
+            } else {
+                phases.refused(s);
+            }
+            break;
+        }
+    }
     // The access phase runs what needs no network; limits and forward auth
     // are noted and assumed to pass.
     let outcome = loop {
+        if let Some(s) = denied {
+            break Outcome::Page(s);
+        }
         match phases.run(&mut x) {
             Outcome::Access(r) => {
                 let a = &site.routes[r as usize].access;

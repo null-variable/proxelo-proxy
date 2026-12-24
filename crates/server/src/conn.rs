@@ -887,7 +887,7 @@ impl Conn {
                 self.extra(&site.response_headers, status, None);
                 return self.page(status).await;
             }
-            phases.fail(status);
+            phases.refused(status);
         }
         // client_max_body_size is checked once, against the first location
         // found (nginx's find_config phase); error_page redirects do not
