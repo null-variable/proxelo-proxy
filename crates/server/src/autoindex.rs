@@ -77,7 +77,7 @@ fn status(e: &io::Error) -> u16 {
 /// `root` + `path`. False when it has none or cannot be read.
 pub(crate) fn random_file(x: &mut Exchange, root: &[u8], alias: u32) -> bool {
     let dir = &mut x.scratch;
-    if !crate::phases::push_file(dir, root, alias, &x.path) {
+    if crate::phases::push_file(dir, root, alias, &x.path).is_err() {
         return false;
     }
     let Ok(rd) = fs::read_dir(OsStr::from_bytes(dir)) else {

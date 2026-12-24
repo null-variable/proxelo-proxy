@@ -53,7 +53,7 @@ pub use runtime::{
     Proxy, Quic, Resolved, Return, Rewrite, RewriteCond, RewriteFlag, RewriteIf, RewriteRule,
     Route, Runtime, Site, Slashes, SocketOpts, Stapling, StaticHandlers, Sticky, StickyCookie,
     StickyLearn, Stream, StreamContent, StreamRoute, SuccessRate, Target, TargetAddr, TimeMetric,
-    Tracer, TryFiles, Upstream, UpstreamTls, Zones, alias_rest, discovered_key, parse_size,
+    Tracer, TryFiles, Upstream, UpstreamTls, Zones, alias_rest, climbs, discovered_key, parse_size,
     resolve_key,
 };
 pub use template::{

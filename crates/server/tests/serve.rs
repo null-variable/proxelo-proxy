@@ -2290,6 +2290,74 @@ fn canonical_slashes() {
     }
 }
 
+/// Removing a prefix from a normalized path can leave a `..` segment.
+#[test]
+fn stripped_prefix_stays_in_root() {
+    use ir::static_action::Slashes;
+    use path_match::Kind::{Prefix, Regex};
+    let root = www();
+    let docs = root.join("docs");
+    let files = |kind, prefix: &str, st: StaticAction| {
+        route(
+            kind,
+            prefix,
+            action::Kind::Static(StaticAction {
+                index: vec!["index.html".into()],
+                ..st
+            }),
+        )
+    };
+    let under = |slashes: Slashes| StaticAction {
+        root: docs.display().to_string(),
+        slashes: slashes.into(),
+        ..Default::default()
+    };
+    let mut routes = Vec::new();
+    for (prefix, slashes) in [("/n", Slashes::Unspecified), ("/c", Slashes::Canonical)] {
+        let mut r = files(Prefix, prefix, under(slashes));
+        r.rewrites = vec![ir::Rewrite {
+            regex: format!("^{prefix}/?(.*)$"),
+            replacement: "/$1".into(),
+            flag: ir::rewrite::Flag::Break.into(),
+            ..Default::default()
+        }];
+        routes.push(r);
+    }
+    routes.push(files(
+        Prefix,
+        "/a",
+        StaticAction {
+            root: format!("{}/", docs.display()),
+            alias: 2,
+            ..Default::default()
+        },
+    ));
+    routes.push(files(
+        Regex,
+        "^/r(.*)$",
+        StaticAction {
+            root: format!("{}/$1", docs.display()),
+            alias_regex: true,
+            ..Default::default()
+        },
+    ));
+    let (_server, addr) = start(&snapshot(routes, vec![]));
+    let ask = |path: &str| {
+        get(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n"),
+        )
+    };
+    for prefix in ["/n", "/c", "/a", "/r"] {
+        let (h, body) = ask(&format!("{prefix}/index.html"));
+        assert_eq!((status(&h), &body[..]), (200, &b"docs"[..]), "{prefix}");
+        for up in ["../index.html", "..%2findex.html", "../docs/index.html"] {
+            let (h, _) = ask(&format!("{prefix}{up}"));
+            assert_eq!(status(&h), 404, "{prefix}{up}");
+        }
+    }
+}
+
 #[test]
 fn error_page_recursion_and_conditionals() {
     use path_match::Kind::Prefix;

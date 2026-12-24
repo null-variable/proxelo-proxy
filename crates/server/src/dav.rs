@@ -145,9 +145,7 @@ impl Conn {
         // The route's root and alias, a regex location's root expanded.
         let alias = self.x.doc_alias;
         let root: &[u8] = &self.x.doc_root.clone();
-        let Some(rest) = proxelo_snapshot::alias_rest(alias, &self.x.path) else {
-            return Err(500);
-        };
+        let rest = proxelo_snapshot::alias_rest(alias, &self.x.path)?;
         let file = path(root, rest);
         let (status, location) = match m {
             DavMethod::Put => {
@@ -369,9 +367,7 @@ impl Conn {
             return Err(403);
         }
         // nginx maps the destination like the URI: under the same alias.
-        let Some(rest) = proxelo_snapshot::alias_rest(alias, &t) else {
-            return Err(500);
-        };
+        let rest = proxelo_snapshot::alias_rest(alias, &t)?;
         let dst = path(root, rest);
         let (overwrite, dst_dir) = match fs::symlink_metadata(&dst) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (false, false),

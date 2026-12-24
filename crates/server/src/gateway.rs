@@ -433,6 +433,10 @@ impl Conn {
     /// status to answer.
     fn gateway_request(&mut self, g: &Gateway, streamed: Option<u64>) -> Result<(), u16> {
         let proto = g.protocol;
+        // The application would look for the script outside its root.
+        if proxelo_snapshot::climbs(&self.x.path) {
+            return Err(404);
+        }
         // $document_root, $fastcgi_script_name and $fastcgi_path_info.
         self.x.doc_root.clear();
         self.x.doc_root.extend_from_slice(&g.document_root);

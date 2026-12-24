@@ -1101,12 +1101,21 @@ pub const ALIAS_ALL: u32 = u32::MAX;
 
 /// The part of `uri` that follows the root under `alias`: all of it
 /// without alias, none of it with [`ALIAS_ALL`], else what follows the
-/// location prefix. None, as nginx's 500, when uri is shorter than that.
-pub fn alias_rest(alias: u32, uri: &[u8]) -> Option<&[u8]> {
-    match alias {
-        ALIAS_ALL => Some(b""),
-        a => uri.get(a as usize..),
-    }
+/// location prefix. Else the status to answer: 500, as nginx, when uri is
+/// shorter than that, and 404 when the part would leave the root.
+pub fn alias_rest(alias: u32, uri: &[u8]) -> Result<&[u8], u16> {
+    let rest = match alias {
+        ALIAS_ALL => return Ok(b""),
+        a => uri.get(a as usize..).ok_or(500u16)?,
+    };
+    if climbs(rest) { Err(404) } else { Ok(rest) }
+}
+
+/// Whether `path` has a `..` segment. Request paths are normalized, but
+/// removing a prefix, by a rewrite or an alias, can make one: `/s../x`
+/// without `/s`.
+pub fn climbs(path: &[u8]) -> bool {
+    path.split(|&c| c == b'/').any(|s| s == b"..")
 }
 
 /// nginx mp4 settings.

@@ -13,9 +13,9 @@ use std::io;
 
 use proxelo_http1::Method;
 use proxelo_snapshot::{
-    ALIAS_ALL, Action, ErrorPage, ErrorTarget, Fallback, FileTest, MatchError, Return, Rewrite,
-    RewriteCond, RewriteFlag, RewriteRule, Site, Slashes, StaticHandlers, Template, TryFiles,
-    alias_rest,
+    ALIAS_ALL, Action, ErrorPage, ErrorTarget, Fallback, FileTest, MatchError, Part, Return,
+    Rewrite, RewriteCond, RewriteFlag, RewriteRule, Site, Slashes, StaticHandlers, Template,
+    TryFiles, alias_rest,
 };
 
 use crate::exchange::{Exchange, to_get};
@@ -406,6 +406,14 @@ impl<'s> Phases<'s> {
                 let root: &[u8] = match root_template {
                     Some(t) => {
                         expand(x, t);
+                        // A capture can hold a `..` segment, as alias_rest.
+                        let own = t
+                            .parts()
+                            .iter()
+                            .any(|p| matches!(p, Part::Lit(l) if proxelo_snapshot::climbs(l)));
+                        if !own && proxelo_snapshot::climbs(&x.tmpl) {
+                            return Err(Next::Error(404));
+                        }
                         x.doc_root.clone_from(&x.tmpl);
                         expanded = x.tmpl.clone();
                         &expanded
@@ -713,6 +721,9 @@ impl<'s> Phases<'s> {
             if prefix != 0 && x.tmpl.starts_with(&x.path[..prefix]) {
                 x.tmpl.drain(..prefix);
             }
+            if proxelo_snapshot::climbs(&x.tmpl) {
+                continue;
+            }
             file.clear();
             file.extend_from_slice(root);
             file.extend_from_slice(&x.tmpl);
@@ -860,9 +871,7 @@ fn canonical_in(
             _ => 500,
         })
     };
-    if !push_file(file, root, alias, &x.path) {
-        return Err(Next::Error(500));
-    }
+    push_file(file, root, alias, &x.path).map_err(Next::Error)?;
     if file.len() > 1 && file.ends_with(b"/") {
         file.pop();
     }
@@ -957,16 +966,14 @@ fn flv_start(x: &Exchange) -> Option<u64> {
 }
 
 /// The file system path of `uri`: nginx root + uri, or with alias the root
-/// in place of the first `alias` bytes of uri. False, as nginx's 500, when
-/// uri is shorter than the aliased part.
-pub(crate) fn push_file(out: &mut Vec<u8>, root: &[u8], alias: u32, uri: &[u8]) -> bool {
-    let Some(rest) = alias_rest(alias, uri) else {
-        return false;
-    };
+/// in place of the first `alias` bytes of uri. The error is the status to
+/// answer ([`alias_rest`]).
+pub(crate) fn push_file(out: &mut Vec<u8>, root: &[u8], alias: u32, uri: &[u8]) -> Result<(), u16> {
+    let rest = alias_rest(alias, uri)?;
     out.clear();
     out.extend_from_slice(root);
     out.extend_from_slice(rest);
-    true
+    Ok(())
 }
 
 /// nginx `root` + `index`. The file system path is left in `scratch`.
@@ -984,8 +991,8 @@ fn resolve_in(
     alias: u32,
     index: &[Box<[u8]>],
 ) -> Static {
-    if !push_file(file, root, alias, &x.path) {
-        return Static::Status(500);
+    if let Err(status) = push_file(file, root, alias, &x.path) {
+        return Static::Status(status);
     }
     if x.path.ends_with(b"/") {
         let dir = file.len();
