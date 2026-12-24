@@ -1081,6 +1081,19 @@ pub struct StaticHandlers {
     /// The root is then kept as written, trailing `/` included.
     /// [`ALIAS_ALL`] in a regex location.
     pub alias: u32,
+    pub slashes: Slashes,
+}
+
+/// How a trailing slash that does not fit the file is treated.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Slashes {
+    /// nginx: 301 for a directory without one, 404 for a file with one.
+    #[default]
+    Nginx,
+    /// Caddy `file_server`: 308 to the client's path with or without it.
+    Canonical,
+    /// Caddy `disable_canonical_uris`: the file is served either way.
+    Any,
 }
 
 /// [`StaticHandlers::alias`] when the expanded root replaces the whole path.
@@ -1155,6 +1168,9 @@ pub struct ErrorPage {
     pub target: ErrorTarget,
     /// `None` keeps the original code, `Some(0)` the redirected request's.
     pub status: Option<u16>,
+    /// An error while answering with this page is answered with the original
+    /// status.
+    pub keep_status: bool,
 }
 
 #[derive(Debug)]
@@ -2791,6 +2807,11 @@ impl SiteBuilder<'_> {
                             start_key_frame: m.start_key_frame,
                         }),
                         alias: if st.alias_regex { ALIAS_ALL } else { st.alias },
+                        slashes: match st.slashes() {
+                            ir::static_action::Slashes::Unspecified => Slashes::Nginx,
+                            ir::static_action::Slashes::Canonical => Slashes::Canonical,
+                            ir::static_action::Slashes::Any => Slashes::Any,
+                        },
                     }),
                     root_template: if st.alias_regex {
                         Some(self.template(&st.root, &format!("{at}.root"))?)
@@ -3160,6 +3181,7 @@ impl SiteBuilder<'_> {
                     codes: e.codes.iter().map(|&c| c as u16).collect(),
                     target,
                     status: e.status.map(|s| s as u16),
+                    keep_status: e.keep_status,
                 })
             })
             .collect()

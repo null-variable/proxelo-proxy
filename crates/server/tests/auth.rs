@@ -407,6 +407,7 @@ fn authorization_after_a_redirect() {
         })),
     });
     first.error_pages = vec![ir::ErrorPage {
+        keep_status: false,
         codes: vec![404],
         target: Some(ir::error_page::Target::Uri("/in/".into())),
         status: Some(0),

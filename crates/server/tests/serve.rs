@@ -1646,6 +1646,7 @@ fn proxy_header_edits() {
         p.intercept_errors = true;
     }
     intercepted.error_pages = vec![ir::ErrorPage {
+        keep_status: false,
         codes: vec![404],
         target: Some(ir::error_page::Target::Uri("/app/page".into())),
         status: Some(410),
@@ -2189,6 +2190,7 @@ fn error_page_rewrites_by_status() {
     }];
     let mut r = route(Prefix, "/", static_root(&root));
     r.error_pages = vec![ir::ErrorPage {
+        keep_status: false,
         codes: vec![404],
         target: Some(ir::error_page::Target::Named(0)),
         status: None,
@@ -2205,6 +2207,90 @@ fn error_page_rewrites_by_status() {
 }
 
 #[test]
+fn canonical_slashes() {
+    use ir::static_action::Slashes;
+    use path_match::Kind::Prefix;
+    let root = www();
+    let files = |prefix: &str, slashes: Slashes| {
+        route(
+            Prefix,
+            prefix,
+            action::Kind::Static(StaticAction {
+                root: format!("{}/", root.display()),
+                index: vec!["index.html".into()],
+                alias: prefix.len() as u32,
+                slashes: slashes.into(),
+                ..Default::default()
+            }),
+        )
+    };
+    let mut page = files("/", Slashes::Canonical);
+    page.rewrites = vec![ir::Rewrite {
+        regex: "^.*$".into(),
+        replacement: "/err-$status.html".into(),
+        flag: ir::rewrite::Flag::Break.into(),
+        ..Default::default()
+    }];
+    let mut kept = files("/kept/", Slashes::Canonical);
+    kept.error_pages = vec![ir::ErrorPage {
+        codes: vec![404, 405],
+        target: Some(ir::error_page::Target::Named(0)),
+        status: None,
+        keep_status: true,
+    }];
+    let mut snap = snapshot(
+        vec![
+            files("/", Slashes::Canonical),
+            files("/any/", Slashes::Any),
+            kept,
+        ],
+        vec![],
+    );
+    snap.sites[0].named_routes = vec![page];
+    let (_server, addr) = start(&snap);
+    let ask = |method: &str, path: &str| {
+        let (h, body) = get(
+            addr,
+            &format!("{method} {path} HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n"),
+        );
+        let location = h
+            .lines()
+            .find_map(|l| l.strip_prefix("Location: "))
+            .unwrap_or_default()
+            .to_owned();
+        (status(&h), location, body)
+    };
+    for (method, path, code, location) in [
+        ("GET", "/docs", 308, "/docs/"),
+        ("GET", "/docs?a=1", 308, "/docs/?a=1"),
+        ("GET", "/index.html/", 308, "/index.html"),
+        ("GET", "/a%20b.txt/", 308, "/a%20b.txt"),
+        ("GET", "/empty", 404, ""),
+        ("GET", "/empty/", 404, ""),
+        ("POST", "/index.html", 405, ""),
+        ("POST", "/missing", 404, ""),
+        // The error page is missing too: the first error's status stays.
+        ("POST", "/kept/index.html", 405, ""),
+        ("GET", "/kept/missing", 404, ""),
+    ] {
+        let (got, to, _) = ask(method, path);
+        assert_eq!(got, code, "{method} {path}");
+        assert!(
+            to.ends_with(location) && to.is_empty() == location.is_empty(),
+            "{method} {path}: {to}"
+        );
+    }
+    for (path, want) in [
+        ("/docs/", &b"docs"[..]),
+        ("/any/docs", b"docs"),
+        ("/any/index.html/", b"<h1>home</h1>"),
+    ] {
+        let (got, _, body) = ask("GET", path);
+        assert_eq!((got, &body[..]), (200, want), "{path}");
+    }
+}
+
+#[test]
 fn error_page_recursion_and_conditionals() {
     use path_match::Kind::Prefix;
     let root = www();
@@ -2212,6 +2298,7 @@ fn error_page_recursion_and_conditionals() {
     // error_page only applies with recursive_error_pages.
     let page = |to: &str| {
         vec![ir::ErrorPage {
+            keep_status: false,
             codes: vec![404],
             target: Some(ir::error_page::Target::Uri(to.into())),
             status: None,
@@ -4314,6 +4401,7 @@ fn image_filter_like_nginx() {
     });
     let mut fallback = img("/fb/", mode(Mode::Resize, "10", "10"));
     fallback.error_pages = vec![ir::ErrorPage {
+        keep_status: false,
         codes: vec![415],
         target: Some(ir::error_page::Target::Uri("/test/a.jpg".into())),
         status: Some(0),
@@ -4709,6 +4797,7 @@ fn xslt_like_nginx() {
                     },
                 );
                 r.error_pages = vec![ir::ErrorPage {
+                    keep_status: false,
                     codes: vec![500],
                     target: Some(ir::error_page::Target::Uri("/ep/doc.xml".into())),
                     status: None,

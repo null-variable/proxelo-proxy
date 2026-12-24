@@ -14,7 +14,8 @@ use std::io;
 use proxelo_http1::Method;
 use proxelo_snapshot::{
     ALIAS_ALL, Action, ErrorPage, ErrorTarget, Fallback, FileTest, MatchError, Return, Rewrite,
-    RewriteCond, RewriteFlag, RewriteRule, Site, Template, TryFiles, alias_rest,
+    RewriteCond, RewriteFlag, RewriteRule, Site, Slashes, StaticHandlers, Template, TryFiles,
+    alias_rest,
 };
 
 use crate::exchange::{Exchange, to_get};
@@ -114,6 +115,9 @@ pub(crate) struct Phases<'s> {
     pub delay: Option<std::time::Duration>,
     /// Fault injection was decided; error pages do not decide again.
     faulted: bool,
+    /// The status an error on the error page in effect is answered with, 0
+    /// for its own.
+    kept: u16,
 }
 
 impl<'s> Phases<'s> {
@@ -128,6 +132,7 @@ impl<'s> Phases<'s> {
             mirrors: Vec::new(),
             delay: None,
             faulted: false,
+            kept: 0,
         }
     }
 
@@ -412,7 +417,9 @@ impl<'s> Phases<'s> {
                 {
                     return Ok(Outcome::Dav);
                 }
-                if !matches!(x.req.method, Method::Get | Method::Head) {
+                if handlers.slashes == Slashes::Nginx
+                    && !matches!(x.req.method, Method::Get | Method::Head)
+                {
                     let alias = x.doc_alias;
                     // POST to a directory: nginx index takes it; with no
                     // index file every handler declines and the answer is
@@ -458,6 +465,9 @@ impl<'s> Phases<'s> {
                 }
                 // try_files may have put the file's name in the path.
                 let alias = x.doc_alias;
+                if handlers.slashes != Slashes::Nginx {
+                    return canonical(x, root, alias, index, handlers);
+                }
                 if handlers.random_index
                     && x.path.ends_with(b"/")
                     && crate::autoindex::random_file(x, root, alias)
@@ -525,9 +535,11 @@ impl<'s> Phases<'s> {
         };
         let page = match self.pages.iter().find(|p| p.codes.contains(&status)) {
             Some(p) if recursive || !x.error_paged => p,
+            _ if self.kept != 0 => return Ok(Outcome::Page(self.kept)),
             _ => return Ok(Outcome::Page(status)),
         };
         x.error_paged = true;
+        self.kept = if page.keep_status { status } else { 0 };
         if let ErrorTarget::Uri(u) = &page.target {
             expand(x, u);
             if !x.tmpl.starts_with(b"/") {
@@ -808,6 +820,131 @@ pub(crate) enum Static {
     /// A directory addressed without a trailing slash.
     Directory,
     Status(u16),
+}
+
+/// Caddy's file_server: an index file is served in place, without routing
+/// again, and a trailing slash that does not fit the file is redirected away
+/// from or ignored.
+fn canonical(
+    x: &mut Exchange,
+    root: &[u8],
+    alias: u32,
+    index: &[Box<[u8]>],
+    handlers: &StaticHandlers,
+) -> Step {
+    let mut file = std::mem::take(&mut x.scratch);
+    let r = canonical_in(x, &mut file, root, alias, index, handlers);
+    x.scratch = file;
+    match r? {
+        Outcome::File(f, m, _) => Ok(match gzip_static(x) {
+            Some((f, m)) => Outcome::File(f, m, true),
+            None => Outcome::File(f, m, false),
+        }),
+        o => Ok(o),
+    }
+}
+
+fn canonical_in(
+    x: &mut Exchange,
+    file: &mut Vec<u8>,
+    root: &[u8],
+    alias: u32,
+    index: &[Box<[u8]>],
+    handlers: &StaticHandlers,
+) -> Step {
+    let failed = |e: io::Error| {
+        Next::Error(match e.kind() {
+            _ if crate::symlinks::refused(&e) => 403,
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => 404,
+            io::ErrorKind::PermissionDenied => 403,
+            _ => 500,
+        })
+    };
+    if !push_file(file, root, alias, &x.path) {
+        return Err(Next::Error(500));
+    }
+    if file.len() > 1 && file.ends_with(b"/") {
+        file.pop();
+    }
+    let dir = crate::symlinks::metadata(x, file).map_err(failed)?.is_dir();
+    let mut found = None;
+    if dir {
+        if !file.ends_with(b"/") {
+            file.push(b'/');
+        }
+        let n = file.len();
+        for name in index {
+            file.extend_from_slice(name);
+            if crate::symlinks::metadata(x, file).is_ok_and(|m| !m.is_dir()) {
+                found = Some(name);
+                break;
+            }
+            file.truncate(n);
+        }
+        if found.is_none() && handlers.autoindex.is_none() {
+            return Err(Next::Error(404));
+        }
+    }
+    // A listing's links are relative, so it needs the slash either way.
+    if (handlers.slashes == Slashes::Canonical || (dir && found.is_none()))
+        && slash_redirect(x, dir)
+    {
+        return Ok(Outcome::Redirect(308));
+    }
+    if !matches!(x.req.method, Method::Get | Method::Head) {
+        return Err(Next::Error(405));
+    }
+    // The path names what is served, for its type and the variables.
+    if dir != x.path.ends_with(b"/") {
+        if dir {
+            x.path.push(b'/');
+        } else {
+            x.path.pop();
+        }
+        x.uri_changed = true;
+    }
+    if let Some(name) = found {
+        x.path.extend_from_slice(name);
+        x.uri_changed = true;
+    } else if dir {
+        return Ok(Outcome::Autoindex(handlers.autoindex.expect("checked")));
+    }
+    let f = crate::symlinks::open_for(x, file).map_err(failed)?;
+    let m = f.metadata().map_err(failed)?;
+    Ok(Outcome::File(f, m, false))
+}
+
+/// Leaves in `tmpl` the client's path with a trailing slash for a directory
+/// and without one for a file. False when it is so already, or when a rewrite
+/// changed its last element: a redirect could then loop.
+fn slash_redirect(x: &mut Exchange, dir: bool) -> bool {
+    fn base(p: &[u8]) -> &[u8] {
+        let end = p.iter().rposition(|&c| c != b'/').map_or(0, |i| i + 1);
+        let start = p[..end].iter().rposition(|&c| c == b'/');
+        &p[start.map_or(0, |i| i + 1)..end]
+    }
+    let mut path = Vec::new();
+    if proxelo_http1::normalize_path_with(x.req.path.get(&x.head), &mut path, !x.keep_slashes)
+        .is_err()
+        || path.ends_with(b"/") == dir
+        || base(&path) != base(&x.path)
+    {
+        return false;
+    }
+    if dir {
+        path.push(b'/');
+    } else {
+        path.pop();
+    }
+    // "//host" would lead to another site.
+    let lead = path.iter().take_while(|&&c| c == b'/').count();
+    x.tmpl.clear();
+    crate::reply::push_uri_path(&mut x.tmpl, &path[lead.saturating_sub(1)..]);
+    if !x.args.is_empty() {
+        x.tmpl.push(b'?');
+        x.tmpl.extend_from_slice(&x.args);
+    }
+    true
 }
 
 /// The `start` argument of an FLV request when it is a positive offset.
