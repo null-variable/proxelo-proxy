@@ -59,9 +59,9 @@ impl Transport for crate::io::Prefixed<SslStream<TcpStream>> {
     }
 }
 
-impl Transport for TcpStream {
+impl Transport for crate::io::Prefixed<TcpStream> {
     fn tcp(&self) -> &TcpStream {
-        self
+        self.inner_ref()
     }
 }
 

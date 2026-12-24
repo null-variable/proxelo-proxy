@@ -662,10 +662,8 @@ async fn websocket_over_extended_connect() {
     }
 }
 
-/// A plain listener serves HTTP/2 to a client that opens with the preface
-/// (h2c prior knowledge, as gRPC clients do) and HTTP/1.1 to the rest.
-#[tokio::test]
-async fn cleartext_prior_knowledge() {
+/// Starts a proxy with one plain listener before an upstream answering ok.
+fn start_plain() -> SocketAddr {
     let (up, _) = slow_upstream(Duration::ZERO);
     let addr = common::free_addr();
     let snap = ir::Snapshot {
@@ -714,7 +712,14 @@ async fn cleartext_prior_knowledge() {
         .unwrap();
     std::mem::forget(listeners);
     std::mem::forget(workers);
+    addr
+}
 
+/// A plain listener serves HTTP/2 to a client that opens with the preface
+/// (h2c prior knowledge, as gRPC clients do) and HTTP/1.1 to the rest.
+#[tokio::test]
+async fn cleartext_prior_knowledge() {
+    let addr = start_plain();
     let tcp = TcpStream::connect(addr).await.unwrap();
     let (mut send, conn) = h2::client::handshake(tcp).await.unwrap();
     tokio::spawn(conn);
@@ -740,6 +745,51 @@ async fn cleartext_prior_knowledge() {
         "{}",
         String::from_utf8_lossy(&out)
     );
+}
+
+/// The first bytes of a plain connection may come in pieces: the preface is
+/// still HTTP/2, a request that starts like it is still HTTP/1.1, and nothing
+/// read to tell them apart is lost.
+#[tokio::test]
+async fn cleartext_first_bytes_in_pieces() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = start_plain();
+    let pieces = |parts: Vec<Vec<u8>>| async move {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.set_nodelay(true).unwrap();
+        for p in parts {
+            tcp.write_all(&p).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        tcp
+    };
+
+    // The preface in three pieces, the last with an empty SETTINGS frame.
+    let settings = b"\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    let mut tcp = pieces(vec![b"P".to_vec(), b"RI * HTTP/2.0\r\n".to_vec(), settings]).await;
+    let mut head = [0; 9];
+    tcp.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[3], 4, "a SETTINGS frame first: {head:?}");
+
+    // HTTP/1.1 whose method starts like the preface.
+    let rest =
+        b"OST / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi";
+    let mut tcp = pieces(vec![b"P".to_vec(), rest.to_vec()]).await;
+    let mut out = Vec::new();
+    tcp.read_to_end(&mut out).await.unwrap();
+    assert!(
+        out.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+
+    // A client that closes after a part of the preface is let go at once.
+    let mut tcp = pieces(vec![b"PRI".to_vec()]).await;
+    tcp.shutdown().await.unwrap();
+    let mut out = Vec::new();
+    let end = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut out)).await;
+    end.expect("closed").unwrap();
+    assert!(out.is_empty(), "{out:?}");
 }
 
 /// Responses of many streams at once, larger than the flow control windows

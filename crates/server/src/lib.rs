@@ -368,13 +368,16 @@ impl Server {
             .map(|c| c.mode);
         let early_data = listener_tls.is_some_and(|t| t.early_data);
         let Some(acceptor) = acceptor else {
-            let head_timeout = index.map(|i| active.rt.listeners[i].head.timeout);
+            let head = index.map(|i| active.rt.listeners[i].head);
             drop(active);
             // A client that opens with the HTTP/2 preface speaks HTTP/2
             // without TLS (h2c prior knowledge, as gRPC clients do).
-            if let Some(limit) = head_timeout {
-                match h2c_preface(&stream, limit).await {
+            let mut buf = buf::Buf::new();
+            if let Some(h) = head {
+                match h2c_preface(&mut stream, &mut buf, h.buffer_size, h.timeout).await {
                     Some(true) => {
+                        buf.data.truncate(buf.end);
+                        let stream = io::Prefixed::new(buf.data, stream);
                         h2::serve(self, addr, stream, local, peer, None, proxy).await;
                         return;
                     }
@@ -386,6 +389,7 @@ impl Server {
             }
             let me = self.clone();
             let mut c = conn::Conn::new(io::Stream::tcp(stream), addr, local, peer);
+            c.buf = buf;
             c.x.proxy = proxy;
             c.serve(move || me.active()).await;
             return;
@@ -434,27 +438,37 @@ impl Server {
 /// The client preface of HTTP/2 (RFC 9113 3.4).
 use h2_early::H2_PREFACE;
 
-/// Peeks whether the client opens with the HTTP/2 preface, waiting up to
-/// `limit` for as many bytes as it needs to tell. An HTTP/1.x request
-/// differs within its first bytes, so this costs it nothing. None: the
-/// client sent nothing to tell by in time, or the socket failed.
-async fn h2c_preface(stream: &tokio::net::TcpStream, limit: Duration) -> Option<bool> {
+/// Reads the first bytes of a plain connection into `buf`, until they tell
+/// whether the client opens with the HTTP/2 preface. An HTTP/1.x request
+/// differs within its first bytes, so its head is read once, as without the
+/// check. None: the client sent nothing to tell by within `limit`, closed
+/// without a byte, or the socket failed.
+async fn h2c_preface(
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut buf::Buf,
+    initial: usize,
+    limit: Duration,
+) -> Option<bool> {
     let check = async {
-        let mut buf = [0u8; H2_PREFACE.len()];
         loop {
-            let n = stream.peek(&mut buf).await.ok()?;
-            if n == 0 || buf[..n] != H2_PREFACE[..n] {
+            // Room for the whole preface, however small the head buffer.
+            let size = initial.max(H2_PREFACE.len());
+            let n = buf.fill(stream, size, size).await.ok()?;
+            if n == 0 {
+                // The end of the stream after a part of the preface is for
+                // the HTTP/1.1 head read to find.
+                return (buf.end > 0).then_some(false);
+            }
+            let seen = buf.end.min(H2_PREFACE.len());
+            if buf.filled()[..seen] != H2_PREFACE[..seen] {
                 return Some(false);
             }
-            if n == H2_PREFACE.len() {
+            if seen == H2_PREFACE.len() {
                 return Some(true);
             }
-            // A partial match: wait for more of it.
-            stream.readable().await.ok()?;
-            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
-    tokio::time::timeout(limit, check).await.ok().flatten()
+    io::timed(limit, check).await.ok().flatten()
 }
 
 /// nginx listen so_keepalive on an accepted connection.
