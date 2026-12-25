@@ -144,12 +144,8 @@ impl Server {
         let endpoint_cfg = endpoint_config(host_key.unwrap_or_default());
         drop(active);
         let mut current = Arc::new(cfg.clone());
-        let endpoint = quinn::Endpoint::new(
-            endpoint_cfg,
-            Some(cfg),
-            socket,
-            Arc::new(quinn::TokioRuntime),
-        )?;
+        let endpoint =
+            quinn::Endpoint::new(endpoint_cfg, Some(cfg), socket, Arc::new(Turns::default()))?;
         let guard = EndpointGuard(endpoint.clone());
         let mut generation = self.active().quic_generation();
         loop {
@@ -341,6 +337,63 @@ impl Active {
     /// Distinguishes snapshots, so endpoints pick up new certificates.
     fn quic_generation(&self) -> usize {
         Arc::as_ptr(&self.rt) as usize
+    }
+}
+
+/// Tokio for quinn, with the connections' tasks taking their [`Turn`].
+#[derive(Debug, Default)]
+struct Turns {
+    /// The endpoint's own task was spawned; it is the first.
+    endpoint: AtomicBool,
+}
+
+impl quinn::Runtime for Turns {
+    fn new_timer(&self, i: std::time::Instant) -> Pin<Box<dyn quinn::AsyncTimer>> {
+        quinn::TokioRuntime.new_timer(i)
+    }
+
+    fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        if self.endpoint.swap(true, Ordering::Relaxed) {
+            tokio::spawn(Turn {
+                future,
+                waited: false,
+            });
+        } else {
+            tokio::spawn(future);
+        }
+    }
+
+    fn wrap_udp_socket(
+        &self,
+        s: std::net::UdpSocket,
+    ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        quinn::TokioRuntime.wrap_udp_socket(s)
+    }
+
+    fn now(&self) -> std::time::Instant {
+        quinn::TokioRuntime.now()
+    }
+}
+
+/// A connection's task. A stream that writes wakes it, and tokio runs a task
+/// just woken before those already queued: each response would go out by
+/// itself. Woken, it goes behind the queued tasks once, so what they write
+/// shares packets and sends, as for HTTP/2.
+struct Turn {
+    future: Pin<Box<dyn Future<Output = ()> + Send>>,
+    waited: bool,
+}
+
+impl Future for Turn {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.waited = !self.waited;
+        if self.waited {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        self.future.as_mut().poll(cx)
     }
 }
 
