@@ -376,7 +376,10 @@ impl Conn {
         let tcp = match &mut self.client.io {
             crate::io::Io::Tcp(s) => s,
             crate::io::Io::Tls(s) => s.get_mut(),
-            crate::io::Io::H2(_) | crate::io::Io::Pipe(_) | crate::io::Io::Quic(_) => return,
+            crate::io::Io::H2(_)
+            | crate::io::Io::H3(_)
+            | crate::io::Io::Pipe(_)
+            | crate::io::Io::Quic(_) => return,
         };
         if tcp.shutdown().await.is_err() {
             return;

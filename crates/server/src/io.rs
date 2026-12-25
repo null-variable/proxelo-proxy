@@ -1,5 +1,5 @@
 //! The client side of a connection: plain TCP, TLS, an HTTP/2 stream, or
-//! the in-memory pipe an HTTP/3 stream or a subrequest is served through.
+//! an HTTP/3 stream, or the in-memory pipe a subrequest is served through.
 
 use std::io;
 use std::pin::Pin;
@@ -44,8 +44,9 @@ pub(crate) enum Io {
     Tls(Box<SslStream<TcpStream>>),
     /// One HTTP/2 stream, read and written as an HTTP/1.1 exchange.
     H2(Box<crate::h2::H2Io>),
-    /// An in-memory pipe: an HTTP/3 stream bridged as an HTTP/1.1 exchange,
-    /// or a subrequest.
+    /// One HTTP/3 stream, read and written as an HTTP/1.1 exchange.
+    H3(Box<crate::h3::H3Io>),
+    /// An in-memory pipe: a subrequest.
     Pipe(DuplexStream),
     /// One QUIC stream of hq-interop, which carries HTTP/1.x as it is.
     Quic(Box<(quinn::SendStream, quinn::RecvStream)>),
@@ -62,6 +63,10 @@ impl Stream {
 
     pub fn h2(s: crate::h2::H2Io) -> Self {
         Self::new(Io::H2(Box::new(s)))
+    }
+
+    pub fn h3(s: crate::h3::H3Io) -> Self {
+        Self::new(Io::H3(Box::new(s)))
     }
 
     pub fn pipe(s: DuplexStream) -> Self {
@@ -125,7 +130,7 @@ impl Stream {
         match &self.io {
             Io::Tcp(s) => Some(s),
             Io::Tls(s) => Some(s.get_ref()),
-            Io::H2(_) | Io::Pipe(_) | Io::Quic(_) => None,
+            Io::H2(_) | Io::H3(_) | Io::Pipe(_) | Io::Quic(_) => None,
         }
     }
 
@@ -227,6 +232,7 @@ impl AsyncRead for Stream {
             Io::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Io::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
             Io::H2(s) => Pin::new(&mut **s).poll_read(cx, buf),
+            Io::H3(s) => Pin::new(&mut **s).poll_read(cx, buf),
             Io::Pipe(s) => Pin::new(s).poll_read(cx, buf),
             Io::Quic(s) => Pin::new(&mut s.1).poll_read(cx, buf),
         }
@@ -264,6 +270,7 @@ impl AsyncWrite for Stream {
             Io::Tcp(s) => Pin::new(s).poll_flush(cx),
             Io::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
             Io::H2(s) => Pin::new(&mut **s).poll_flush(cx),
+            Io::H3(s) => Pin::new(&mut **s).poll_flush(cx),
             Io::Pipe(s) => Pin::new(s).poll_flush(cx),
             Io::Quic(s) => Pin::new(&mut s.0).poll_flush(cx),
         }
@@ -274,6 +281,7 @@ impl AsyncWrite for Stream {
             Io::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Io::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
             Io::H2(s) => Pin::new(&mut **s).poll_shutdown(cx),
+            Io::H3(s) => Pin::new(&mut **s).poll_shutdown(cx),
             Io::Pipe(s) => Pin::new(s).poll_shutdown(cx),
             Io::Quic(s) => Pin::new(&mut s.0).poll_shutdown(cx),
         }
@@ -319,6 +327,7 @@ impl Stream {
             Io::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Io::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
             Io::H2(s) => Pin::new(&mut **s).poll_write(cx, buf),
+            Io::H3(s) => Pin::new(&mut **s).poll_write(cx, buf),
             Io::Pipe(s) => Pin::new(s).poll_write(cx, buf),
             Io::Quic(s) => Pin::new(&mut s.0)
                 .poll_write(cx, buf)

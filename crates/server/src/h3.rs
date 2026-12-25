@@ -1,24 +1,28 @@
 //! HTTP/3 over QUIC on TLS listeners that ask for it, with `quinn` and `h3`.
 //!
-//! As with HTTP/2, each request stream is written as an HTTP/1.1 message
-//! into an in-memory pipe and served by a [`Conn`], so phases, proxying,
-//! logs and metrics are those of HTTP/1.1. The TLS handshake is OpenSSL's,
+//! As with HTTP/2, each request stream is read and written as an HTTP/1.1
+//! exchange by a [`Conn`], so phases, proxying, logs and metrics are those
+//! of HTTP/1.1. The TLS handshake is OpenSSL's,
 //! with the listener's settings ([`crate::quic_tls`]).
 
+use std::collections::VecDeque;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::task::{Context, Poll, ready};
 
 use bytes::{Buf as _, Bytes};
 use h3::server::RequestStream;
-use http::{HeaderName, HeaderValue, Request, Response, StatusCode};
-use proxelo_http1::{Body, ChunkedDecoder, Response as Head, parse_response};
+use http::{HeaderMap, Request, Response, StatusCode};
+use proxelo_http1::{Body, ChunkedDecoder};
 use proxelo_snapshot::Runtime;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::buf::Buf;
 use crate::conn::Conn;
-use crate::io::Stream;
+use crate::h2::HeadIn;
+use crate::io::{Io, Stream};
 use crate::quic_tls::{Config, Handshake, Identity};
 use crate::tls::TlsInfo;
 use crate::{Active, Server, drain};
@@ -29,8 +33,8 @@ const MAX_STREAMS: u32 = 128;
 const MAX_UNI_STREAMS: u32 = 3;
 /// nginx's hq-interop ALPN protocol.
 pub(crate) const HQ: &[u8] = b"hq-interop";
-const PIPE: usize = 64 * 1024;
-const MAX_HEAD: usize = 64 * 1024;
+/// The largest DATA frame sent.
+const MAX_DATA: usize = 64 * 1024;
 /// nginx quic idle timeout (keepalive_timeout).
 const IDLE: std::time::Duration = std::time::Duration::from_secs(75);
 
@@ -262,9 +266,13 @@ impl Server {
             let info = info.clone();
             let early = !done.load(Ordering::Relaxed);
             tokio::spawn(async move {
-                if let Ok((req, stream)) = resolver.resolve_request().await {
-                    request(server, addr, local, peer, (info, early), req, stream).await;
-                }
+                // Boxed as for HTTP/2: spawning does not copy the state.
+                crate::boxed(|| async move {
+                    if let Ok((req, stream)) = resolver.resolve_request().await {
+                        request(server, addr, local, peer, (info, early), req, stream).await;
+                    }
+                })
+                .await;
                 drop(counted);
             });
         }
@@ -394,178 +402,313 @@ async fn request(
 ) {
     let is_head = req.method() == http::Method::HEAD;
     let (send, mut recv) = stream.split();
-    // The request body, if any, is read before the head is written: HTTP/3
-    // has no Content-Length obligation, and the first DATA frame tells
-    // whether there is a body.
+    // The first DATA frame tells whether there is a body, before the head
+    // is written: HTTP/3 has no Content-Length obligation.
     let first = match recv.recv_data().await {
         Ok(d) => d.map(|mut b| b.copy_to_bytes(b.remaining())),
         Err(_) => return,
     };
-    let (mut ours, theirs) = tokio::io::duplex(PIPE);
-    let mut c = Conn::new(Stream::pipe(theirs), listener, local, peer);
+    let mut start = Vec::with_capacity(512);
+    head(&req, &mut start);
+    if first.is_some() {
+        start.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+    }
+    // One request per stream.
+    start.extend_from_slice(b"Connection: close\r\n\r\n");
+    let io = H3Io::new(start, first, recv, send, is_head);
+    let mut c = Conn::new(Stream::h3(io), listener, local, peer);
+    crate::h2::lend_buffers(&mut c);
     c.buf.set_all_early(early);
     c.x.tls = Some(info);
     c.x.h3 = true;
-    let active = move || -> Arc<Active> { server.active() };
-    let served = tokio::spawn(async move { c.serve(active).await });
-
-    let mut start = Vec::with_capacity(512);
-    head(&req, &mut start);
-    let chunked = first.is_some();
-    if chunked {
-        start.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+    c.out.reserve(2048);
+    c.serve(move || -> Arc<Active> { server.active() }).await;
+    if let Io::H3(s) = &mut c.client.io {
+        s.end().await;
     }
-    start.extend_from_slice(b"Connection: close\r\n\r\n");
-    let (mut rd, mut wr) = tokio::io::split(&mut ours);
-    let body = async {
-        wr.write_all(&start).await?;
-        let mut next = first;
-        while let Some(data) = next {
-            if !data.is_empty() {
-                wr.write_all(format!("{:x}\r\n", data.len()).as_bytes())
-                    .await?;
-                wr.write_all(&data).await?;
-                wr.write_all(b"\r\n").await?;
-            }
-            next = recv
-                .recv_data()
-                .await
-                .map_err(std::io::Error::other)?
-                .map(|mut b| b.copy_to_bytes(b.remaining()));
-        }
-        if chunked {
-            wr.write_all(b"0\r\n\r\n").await?;
-        }
-        Ok::<_, std::io::Error>(())
-    };
-    let mut send = send;
-    let out = relay(&mut rd, &mut send, is_head);
-    let (_, sent) = tokio::join!(body, out);
-    if sent.is_err() {
-        send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
-    }
-    drop(ours);
-    let _ = served.await;
+    crate::h2::keep_buffers(&mut c);
 }
 
-/// Reads the HTTP/1.1 response from the pipe and sends it as HTTP/3.
-async fn relay<R: tokio::io::AsyncRead + Unpin>(
-    rd: &mut R,
-    send: &mut RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
-    is_head: bool,
-) -> Result<(), ()> {
-    let mut buf = Buf::new();
-    let mut resp = Head::default();
-    loop {
-        if buf.end > 0 && parse_response(buf.filled(), is_head, &mut resp).map_err(|_| ())? {
-            if resp.status >= 200 {
-                break;
-            }
+type Recv = RequestStream<h3_quinn::RecvStream, Bytes>;
+
+/// The sending side of a request stream. Dropped before the response is
+/// complete it resets the stream: quinn would end it as if it were.
+struct Out {
+    send: RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    done: bool,
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        if !self.done {
+            self.send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+        }
+    }
+}
+
+/// What one write to the stream sends, in this order.
+#[derive(Default)]
+struct Part {
+    head: Option<Response<()>>,
+    data: Bytes,
+    trailers: Option<HeaderMap>,
+    /// The response ends here.
+    end: bool,
+}
+
+impl Out {
+    async fn put(mut self, p: Part) -> io::Result<Self> {
+        let gone = |_| io::Error::from(io::ErrorKind::BrokenPipe);
+        if let Some(r) = p.head {
+            self.send.send_response(r).await.map_err(gone)?;
+        }
+        if !p.data.is_empty() {
+            self.send.send_data(p.data).await.map_err(gone)?;
+        }
+        if let Some(t) = p.trailers {
+            self.send.send_trailers(t).await.map_err(gone)?;
+        }
+        if p.end {
+            self.send.finish().await.map_err(gone)?;
+            self.done = true;
+        }
+        Ok(self)
+    }
+}
+
+/// A write waiting for the client's flow control, and the bytes it took.
+type Busy = (Pin<Box<dyn Future<Output = io::Result<Out>> + Send>>, usize);
+
+/// One HTTP/3 stream as the byte stream of an HTTP/1.1 exchange: reads yield
+/// the request as HTTP/1.1, and the HTTP/1.1 response written is sent as
+/// HTTP/3 frames as it arrives.
+pub(crate) struct H3Io {
+    /// Request bytes ready to read: the head, then body pieces.
+    rd: VecDeque<Bytes>,
+    /// The request body still to come; `None` once it ended.
+    body: Option<Recv>,
+    /// `None` while a write is under way, and once one failed.
+    out: Option<Out>,
+    busy: Option<Busy>,
+    head: HeadIn,
+    /// The final response head was taken.
+    headed: bool,
+    /// Body bytes still due for a body of known length.
+    left: u64,
+    dec: ChunkedDecoder,
+    /// A chunked response's trailer section, sent as HTTP/3 trailers.
+    trailer: Vec<u8>,
+    /// The response is complete; anything written after it is dropped.
+    done: bool,
+}
+
+impl H3Io {
+    /// `first` is the first piece of the body, `None` without a body.
+    fn new(
+        head: Vec<u8>,
+        first: Option<Bytes>,
+        recv: Recv,
+        send: RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+        is_head: bool,
+    ) -> Self {
+        let mut rd = VecDeque::with_capacity(4);
+        rd.push_back(Bytes::from(head));
+        let body = first.is_some().then_some(recv);
+        if let Some(data) = first {
+            push_chunk(&mut rd, data);
+        }
+        Self {
+            rd,
+            body,
+            out: Some(Out { send, done: false }),
+            busy: None,
+            head: HeadIn::new(is_head),
+            headed: false,
+            left: 0,
+            dec: ChunkedDecoder::new(),
+            trailer: Vec::new(),
+            done: false,
+        }
+    }
+
+    /// Ends a response whose body ends with the connection. Any other one
+    /// that is not complete is reset when this is dropped.
+    async fn end(&mut self) {
+        if self.headed
+            && !self.done
+            && matches!(self.head.resp.body, Body::Close)
+            && let Some(out) = self.out.take()
+        {
+            let end = Part {
+                end: true,
+                ..Part::default()
+            };
+            _ = out.put(end).await;
+        }
+    }
+
+    /// Takes response bytes of `buf`, returning what they send and how many
+    /// they are.
+    fn take(&mut self, buf: &[u8]) -> io::Result<(Part, usize)> {
+        let mut part = Part::default();
+        let mut at = 0;
+        if !self.headed {
+            let (n, head) = self.head.take(buf)?;
+            at = n;
+            let Some((status, map)) = head else {
+                return Ok((part, at));
+            };
             // 103 Early Hints goes on (nginx early_hints, which the request
-            // code decided); an HTTP/3 response may follow interim ones.
-            if resp.status == 103 {
-                let mut r = Response::builder().status(StatusCode::EARLY_HINTS);
-                for h in resp.headers.iter() {
-                    if let (Ok(name), Ok(value)) = (
-                        HeaderName::from_bytes(h.name.get(&buf.data)),
-                        HeaderValue::from_bytes(h.value.get(&buf.data)),
-                    ) {
-                        r = r.header(name, value);
-                    }
-                }
-                if let Ok(r) = r.body(()) {
-                    send.send_response(r).await.map_err(|_| ())?;
-                }
+            // code decided); other interim responses do not.
+            if status < 200 && status != 103 {
+                return Ok((part, at));
             }
-            buf.consume(resp.head_len);
-            continue;
+            let mut r = Response::new(());
+            *r.status_mut() =
+                StatusCode::from_u16(status).map_err(|_| crate::h2::bad("bad status"))?;
+            *r.headers_mut() = map;
+            part.head = Some(r);
+            if status == 103 {
+                return Ok((part, at));
+            }
+            self.headed = true;
+            match self.head.resp.body {
+                Body::None | Body::Length(0) => {
+                    self.done = true;
+                    part.end = true;
+                    return Ok((part, at));
+                }
+                Body::Length(n) => self.left = n,
+                _ => {}
+            }
         }
-        if buf.end >= MAX_HEAD || buf.fill(rd, 4096, MAX_HEAD).await.map_err(|_| ())? == 0 {
-            return Err(());
+        let buf = &buf[at..];
+        let buf = &buf[..buf.len().min(MAX_DATA)];
+        if buf.is_empty() {
+            return Ok((part, at));
         }
-    }
-    let mut r = Response::builder().status(StatusCode::from_u16(resp.status).map_err(|_| ())?);
-    for h in resp.headers.iter() {
-        if h.kind.is_hop_by_hop() {
-            continue;
-        }
-        let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(h.name.get(&buf.data)),
-            HeaderValue::from_bytes(h.value.get(&buf.data)),
-        ) else {
-            continue;
-        };
-        r = r.header(name, value);
-    }
-    send.send_response(r.body(()).map_err(|_| ())?)
-        .await
-        .map_err(|_| ())?;
-    buf.consume(resp.head_len);
-    if matches!(resp.body, Body::None) {
-        return send.finish().await.map_err(|_| ());
-    }
-    let mut left = match resp.body {
-        Body::Length(n) => n,
-        _ => 0,
-    };
-    let mut dec = ChunkedDecoder::new();
-    let mut chunk = Vec::new();
-    let mut trailer = Vec::new();
-    loop {
-        chunk.clear();
-        let done = match resp.body {
+        at += match self.head.resp.body {
             Body::Length(_) => {
-                let take = left.min(buf.end as u64) as usize;
-                chunk.extend_from_slice(&buf.data[..take]);
-                buf.consume(take);
-                left -= take as u64;
-                left == 0
+                let n = self.left.min(buf.len() as u64) as usize;
+                self.left -= n as u64;
+                self.done = self.left == 0;
+                part.data = Bytes::copy_from_slice(&buf[..n]);
+                n
             }
             Body::Chunked => {
-                let data = &buf.data[..buf.end];
-                let take = dec
+                let mut data = Vec::with_capacity(buf.len());
+                let trailer = &mut self.trailer;
+                let n = self
+                    .dec
                     .advance_full(
-                        data,
-                        |r| chunk.extend_from_slice(&data[r]),
+                        buf,
+                        |r| data.extend_from_slice(&buf[r]),
                         |c| trailer.push(c),
                     )
-                    .map_err(|_| ())?;
-                buf.consume(take);
-                dec.is_done()
+                    .map_err(|_| crate::h2::bad("malformed chunked body"))?;
+                self.done = self.dec.is_done();
+                part.data = Bytes::from(data);
+                if self.done && !self.trailer.is_empty() {
+                    part.trailers = Some(crate::h2::trailer_map(&self.trailer));
+                }
+                n
             }
             _ => {
-                chunk.extend_from_slice(buf.filled());
-                buf.end = 0;
-                false
+                part.data = Bytes::copy_from_slice(buf);
+                buf.len()
             }
         };
-        if !chunk.is_empty() {
-            send.send_data(Bytes::copy_from_slice(&chunk))
-                .await
-                .map_err(|_| ())?;
-        }
-        if done {
-            if !trailer.is_empty() {
-                send.send_trailers(crate::h2::trailer_map(&trailer))
-                    .await
-                    .map_err(|_| ())?;
+        part.end = self.done;
+        Ok((part, at))
+    }
+}
+
+/// Queues `data` as a chunk of the request body.
+fn push_chunk(rd: &mut VecDeque<Bytes>, data: Bytes) {
+    if !data.is_empty() {
+        rd.push_back(Bytes::from(format!("{:x}\r\n", data.len())));
+        rd.push_back(data);
+        rd.push_back(Bytes::from_static(b"\r\n"));
+    }
+}
+
+impl AsyncRead for H3Io {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        loop {
+            if let Some(front) = me.rd.front_mut() {
+                let n = front.len().min(out.remaining());
+                out.put_slice(&front[..n]);
+                if n == front.len() {
+                    me.rd.pop_front();
+                } else {
+                    front.advance(n);
+                }
+                return Poll::Ready(Ok(()));
             }
-            return send.finish().await.map_err(|_| ());
-        }
-        let mut tmp = [0u8; 16 * 1024];
-        let n = rd.read(&mut tmp).await.map_err(|_| ())?;
-        if n == 0 {
-            return if matches!(resp.body, Body::Close) {
-                send.finish().await.map_err(|_| ())
-            } else {
-                Err(())
+            let Some(body) = &mut me.body else {
+                return Poll::Ready(Ok(()));
             };
+            match ready!(body.poll_recv_data(cx)) {
+                Ok(Some(mut data)) => {
+                    let data = data.copy_to_bytes(data.remaining());
+                    push_chunk(&mut me.rd, data);
+                }
+                Ok(None) => {
+                    me.body = None;
+                    me.rd.push_back(Bytes::from_static(b"0\r\n\r\n"));
+                }
+                // The client reset the stream.
+                Err(e) => {
+                    me.body = None;
+                    return Poll::Ready(Err(io::Error::other(e)));
+                }
+            }
         }
-        if buf.data.len() < buf.end + n {
-            buf.data.resize(buf.end + n, 0);
+    }
+}
+
+impl AsyncWrite for H3Io {
+    /// Pending while the client's flow control holds the bytes back, so the
+    /// request code waits for the client as it would for a slow socket.
+    /// They are taken by then: a pending write must be polled to its end or
+    /// be the last.
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let me = self.get_mut();
+        if me.busy.is_none() {
+            if me.done || buf.is_empty() {
+                return Poll::Ready(Ok(buf.len()));
+            }
+            let (part, taken) = me.take(buf)?;
+            if part.head.is_none() && part.data.is_empty() && !part.end {
+                return Poll::Ready(Ok(taken));
+            }
+            let out = me.out.take().ok_or(io::ErrorKind::BrokenPipe)?;
+            me.busy = Some((Box::pin(out.put(part)), taken));
         }
-        buf.data[buf.end..buf.end + n].copy_from_slice(&tmp[..n]);
-        buf.end += n;
+        let (put, taken) = me.busy.as_mut().expect("set above");
+        let taken = *taken;
+        let r = ready!(put.as_mut().poll(cx));
+        me.busy = None;
+        me.out = Some(r?);
+        Poll::Ready(Ok(taken))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Frames go out with the connection's next packets.
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 }
 

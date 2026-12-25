@@ -345,6 +345,176 @@ async fn requests_over_http3() {
     );
 }
 
+/// An upstream that answers every request with `answer` and closes.
+fn answering(answer: Vec<u8>) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let (mut s, answer) = (s.unwrap(), answer.clone());
+            thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut b = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => head.extend_from_slice(&b[..n]),
+                        _ => return,
+                    }
+                }
+                _ = s.write_all(&answer);
+            });
+        }
+    });
+    addr
+}
+
+/// An HTTP/3 answer: status, fields and body, whether the body ended
+/// cleanly, and the trailers.
+struct Answer {
+    status: u16,
+    headers: http::HeaderMap,
+    body: Vec<u8>,
+    whole: bool,
+    trailers: Option<http::HeaderMap>,
+}
+
+/// Asks for `method` / over HTTP/3, waiting `pause` before the body is read;
+/// None when the stream was reset without an answer.
+async fn ask(addr: SocketAddr, method: &str, pause: Duration) -> Option<Answer> {
+    let conn = client(b"h3").connect(addr, "example.com").unwrap();
+    let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(conn.await.unwrap()))
+        .await
+        .unwrap();
+    let drive = tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    let req = http::Request::builder()
+        .method(method)
+        .uri("https://example.com/")
+        .body(())
+        .unwrap();
+    let mut stream = send.send_request(req).await.unwrap();
+    stream.finish().await.unwrap();
+    let mut answer = None;
+    if let Ok(resp) = stream.recv_response().await {
+        tokio::time::sleep(pause).await;
+        let mut body = Vec::new();
+        let whole = loop {
+            match stream.recv_data().await {
+                Ok(Some(mut d)) => body.extend_from_slice(&d.copy_to_bytes(d.remaining())),
+                Ok(None) => break true,
+                Err(_) => break false,
+            }
+        };
+        let trailers = if whole {
+            stream.recv_trailers().await.unwrap()
+        } else {
+            None
+        };
+        answer = Some(Answer {
+            status: resp.status().as_u16(),
+            headers: resp.headers().clone(),
+            body,
+            whole,
+            trailers,
+        });
+    }
+    drop(send);
+    drive.abort();
+    answer
+}
+
+/// However the upstream delimits its body, the stream ends with it; a body
+/// cut short resets the stream rather than ending it.
+#[tokio::test]
+async fn response_bodies_over_http3() {
+    let now = Duration::ZERO;
+    let upstream = answering(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n\
+          5\r\nhello\r\n6\r\n world\r\n0\r\nX-Sum: 11\r\n\r\n"
+            .to_vec(),
+    );
+    let tls = ListenerTls::default();
+    let addr = start_changing(upstream, None, None, tls, None, |mut s| {
+        s.revision = 2;
+        let action = s.sites[0].routes[0].action.as_mut().unwrap();
+        action.kind = Some(action::Kind::Proxy(ProxyAction {
+            pass_trailers: true,
+            ..Default::default()
+        }));
+        Some(s)
+    });
+    let a = ask(addr, "GET", now).await.unwrap();
+    assert!(a.whole);
+    assert_eq!(a.body, b"hello world");
+    assert!(!a.headers.contains_key("transfer-encoding"));
+    assert_eq!(a.trailers.unwrap()["x-sum"], "11");
+
+    let addr = start(answering(b"HTTP/1.1 200 OK\r\n\r\nto the end".to_vec()));
+    let a = ask(addr, "GET", now).await.unwrap();
+    assert!(a.whole);
+    assert_eq!(a.body, b"to the end");
+
+    let addr = start(answering(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort".to_vec(),
+    ));
+    // The reset may overtake the head and what there was of the body.
+    if let Some(a) = ask(addr, "GET", now).await {
+        assert!(b"short".starts_with(&a.body[..]));
+        assert!(!a.whole, "a body cut short must not look complete");
+    }
+
+    let addr = start(answering(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n".to_vec(),
+    ));
+    let a = ask(addr, "HEAD", now).await.unwrap();
+    assert!(a.whole);
+    assert_eq!((a.status, a.body.len()), (200, 0));
+    assert_eq!(a.headers["content-length"], "10");
+
+    let addr = start(answering(
+        b"HTTP/1.1 204 No Content\r\nX-A: b\r\n\r\n".to_vec(),
+    ));
+    let a = ask(addr, "GET", now).await.unwrap();
+    assert!(a.whole);
+    assert_eq!((a.status, a.body.len()), (204, 0));
+    assert_eq!(a.headers["x-a"], "b");
+}
+
+/// A body larger than the client's flow control windows, read late, arrives
+/// whole and in order.
+#[tokio::test]
+async fn large_response_waits_for_the_client() {
+    let body: Vec<u8> = (0..20_000_000u32).map(|i| (i / 7 % 251) as u8).collect();
+    let mut answer =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    answer.extend_from_slice(&body);
+    let addr = start(answering(answer));
+    let a = ask(addr, "GET", Duration::from_millis(300)).await.unwrap();
+    assert!(a.whole);
+    assert!(a.body == body, "{} of {} bytes", a.body.len(), body.len());
+}
+
+/// return 444 answers nothing: the stream is reset.
+#[tokio::test]
+async fn no_answer_resets_the_stream() {
+    let addr = start_changing(
+        echo(),
+        None,
+        Some("x"),
+        ListenerTls::default(),
+        None,
+        |mut s| {
+            s.revision = 2;
+            let action = s.sites[0].routes[0].action.as_mut().unwrap();
+            action.kind = Some(action::Kind::Return(ir::ReturnAction {
+                status: 444,
+                text: String::new(),
+            }));
+            Some(s)
+        },
+    );
+    assert!(ask(addr, "GET", Duration::ZERO).await.is_none());
+}
+
 /// The variables of a request name its own protocol, not that of the
 /// HTTP/1.1 bridge its stream is served through.
 #[tokio::test]

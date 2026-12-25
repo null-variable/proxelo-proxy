@@ -464,7 +464,7 @@ async fn stream(
     // A stream is a whole connection's worth of buffers for one request:
     // those of the worker's last stream are taken over instead of grown
     // anew, and given back when this one ends.
-    SPARE.with_borrow_mut(|s| s.lend(&mut c));
+    lend_buffers(&mut c);
     c.buf.set_all_early(from.early);
     c.x.tls = from.info;
     c.x.proxy = from.proxy;
@@ -474,7 +474,17 @@ async fn stream(
     // body at once, rather than regrowing per stream.
     c.out.reserve(2048);
     c.serve(move || -> Arc<Active> { server.active() }).await;
-    SPARE.with_borrow_mut(|s| s.keep(&mut c));
+    keep_buffers(&mut c);
+}
+
+/// Gives a new stream's connection the buffers of one that ended.
+pub(crate) fn lend_buffers(c: &mut Conn) {
+    SPARE.with_borrow_mut(|s| s.lend(c));
+}
+
+/// Keeps the buffers of a stream's connection for the next one.
+pub(crate) fn keep_buffers(c: &mut Conn) {
+    SPARE.with_borrow_mut(|s| s.keep(c));
 }
 
 thread_local! {
@@ -571,10 +581,7 @@ pub(crate) struct H2Io {
     /// The body goes to the request code chunked (it has no length).
     chunked: bool,
     respond: SendResponse<Bytes>,
-    is_head: bool,
-    /// Response head bytes of earlier writes, while the head is incomplete.
-    head: Vec<u8>,
-    resp: Head,
+    head: HeadIn,
     /// Set once the response head went out with a body to follow.
     send: Option<SendStream<Bytes>>,
     /// Body bytes still due for a body of known length.
@@ -604,9 +611,7 @@ impl H2Io {
             body: (!ended).then_some(body),
             chunked,
             respond,
-            is_head,
-            head: Vec::new(),
-            resp: Head::default(),
+            head: HeadIn::new(is_head),
             send: None,
             left: 0,
             dec: ChunkedDecoder::new(),
@@ -619,55 +624,21 @@ impl H2Io {
     /// Takes the response head in `buf`; returns how many bytes of `buf`
     /// belong to it (all of them while it is incomplete).
     fn write_head(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let before = self.head.len();
-        if before == 0
-            && let Some((status, body, len, map)) = quick_head(buf, self.is_head)
-        {
-            self.resp.status = status;
-            self.resp.body = body;
-            self.resp.head_len = len;
-            self.send_head(status, map)?;
-            return Ok(len);
+        let (taken, head) = self.head.take(buf)?;
+        if let Some((status, map)) = head {
+            self.start(status, map)?;
         }
-        let parsed = if before == 0 {
-            parse_response(buf, self.is_head, &mut self.resp)
-        } else {
-            self.head.extend_from_slice(buf);
-            parse_response(&self.head, self.is_head, &mut self.resp)
-        };
-        if !parsed.map_err(|_| bad("malformed response head"))? {
-            if before == 0 {
-                self.head.extend_from_slice(buf);
-            }
-            if self.head.len() >= MAX_HEAD {
-                return Err(bad("response head too large"));
-            }
-            return Ok(buf.len());
-        }
-        let len = self.resp.head_len;
-        if before == 0 {
-            self.start(&buf[..len])?;
-        } else {
-            let head = std::mem::take(&mut self.head);
-            let r = self.start(&head[..len]);
-            self.head = head;
-            self.head.clear();
-            r?;
-        }
-        Ok(len - before)
+        Ok(taken)
     }
 
-    /// Sends the parsed response head `raw`.
-    fn start(&mut self, raw: &[u8]) -> io::Result<()> {
-        let status = self.resp.status;
+    /// Sends the response head of `status` with the fields `map`.
+    fn start(&mut self, status: u16, mut map: http::HeaderMap) -> io::Result<()> {
         if status == 101 && self.tunnel {
             // Switched: a 200 opens the tunnel, whose bytes then go both
             // ways as DATA until either side ends the stream. The accept
             // value answered a key the client never sent.
-            let mut map = http::HeaderMap::new();
-            fill_headers(&mut map, &self.resp, raw);
             map.remove(http::header::SEC_WEBSOCKET_ACCEPT);
-            self.resp.body = Body::Close;
+            self.head.resp.body = Body::Close;
             return self.send_head(200, map);
         }
         if self.tunnel && (200..300).contains(&status) {
@@ -682,13 +653,11 @@ impl H2Io {
             if status == 103 {
                 let mut r = Response::new(());
                 *r.status_mut() = StatusCode::EARLY_HINTS;
-                fill_headers(r.headers_mut(), &self.resp, raw);
+                *r.headers_mut() = map;
                 let _ = self.respond.send_informational(r);
             }
             return Ok(());
         }
-        let mut map = http::HeaderMap::new();
-        fill_headers(&mut map, &self.resp, raw);
         self.send_head(status, map)
     }
 
@@ -697,7 +666,7 @@ impl H2Io {
         let mut r = Response::new(());
         *r.status_mut() = StatusCode::from_u16(status).map_err(|_| bad("bad status"))?;
         *r.headers_mut() = map;
-        let end = matches!(self.resp.body, Body::None | Body::Length(0));
+        let end = matches!(self.head.resp.body, Body::None | Body::Length(0));
         let send = self
             .respond
             .send_response(r, end)
@@ -705,7 +674,7 @@ impl H2Io {
         if end {
             self.done = true;
         } else {
-            if let Body::Length(n) = self.resp.body {
+            if let Body::Length(n) = self.head.resp.body {
                 self.left = n;
             }
             self.send = Some(send);
@@ -733,7 +702,7 @@ impl H2Io {
         }
         let buf = &buf[..buf.len().min(room)];
         let broken = |_| io::Error::from(io::ErrorKind::BrokenPipe);
-        let taken = match self.resp.body {
+        let taken = match self.head.resp.body {
             Body::Length(_) => {
                 let n = (self.left.min(buf.len() as u64)) as usize;
                 self.left -= n as u64;
@@ -774,6 +743,60 @@ impl H2Io {
             }
         };
         Poll::Ready(Ok(taken))
+    }
+}
+
+/// The head of an HTTP/1.1 response that comes in pieces.
+pub(crate) struct HeadIn {
+    is_head: bool,
+    /// Bytes of earlier writes, while the head is incomplete.
+    held: Vec<u8>,
+    pub resp: Head,
+}
+
+impl HeadIn {
+    /// `is_head`: the response is to a HEAD request.
+    pub fn new(is_head: bool) -> Self {
+        Self {
+            is_head,
+            held: Vec::new(),
+            resp: Head::default(),
+        }
+    }
+
+    /// Takes the head in `buf`: how many bytes of `buf` belong to it, all of
+    /// them while it is incomplete, and once it is complete its status and
+    /// end-to-end fields. After an interim response the next head follows.
+    pub fn take(&mut self, buf: &[u8]) -> io::Result<(usize, Option<(u16, http::HeaderMap)>)> {
+        let before = self.held.len();
+        if before == 0
+            && let Some((status, body, len, map)) = quick_head(buf, self.is_head)
+        {
+            self.resp.status = status;
+            self.resp.body = body;
+            self.resp.head_len = len;
+            return Ok((len, Some((status, map))));
+        }
+        if before > 0 {
+            self.held.extend_from_slice(buf);
+        }
+        let raw = if before > 0 { &self.held } else { buf };
+        if !parse_response(raw, self.is_head, &mut self.resp)
+            .map_err(|_| bad("malformed response head"))?
+        {
+            if before == 0 {
+                self.held.extend_from_slice(buf);
+            }
+            if self.held.len() >= MAX_HEAD {
+                return Err(bad("response head too large"));
+            }
+            return Ok((buf.len(), None));
+        }
+        let len = self.resp.head_len;
+        let mut map = http::HeaderMap::new();
+        fill_headers(&mut map, &self.resp, &raw[..len]);
+        self.held.clear();
+        Ok((len - before, Some((self.resp.status, map))))
     }
 }
 
@@ -878,7 +901,7 @@ fn quick_head(buf: &[u8], is_head: bool) -> Option<(u16, Body, usize, http::Head
     Some((status, body, end, map))
 }
 
-fn bad(what: &'static str) -> io::Error {
+pub(crate) fn bad(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
@@ -987,7 +1010,7 @@ impl Drop for H2Io {
         }
         match &mut self.send {
             // A body that ends with the connection ends with the stream.
-            Some(send) if matches!(self.resp.body, Body::Close) => {
+            Some(send) if matches!(self.head.resp.body, Body::Close) => {
                 let _ = send.send_data(Bytes::new(), true);
             }
             // Truncated: reset so the client sees it.
