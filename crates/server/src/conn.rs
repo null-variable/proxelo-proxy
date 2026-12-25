@@ -555,9 +555,7 @@ impl Conn {
             if self.buf.end > 0 && parse_request_with(self.buf.filled(), &mut self.x.req, &rules)? {
                 self.x.started = Instant::now();
                 // nginx: a request read before the handshake ended.
-                if let Some(t) = &mut self.x.tls {
-                    t.early_data = self.x.req.head_len <= self.buf.early;
-                }
+                self.x.early_data = self.x.tls.is_some() && self.x.req.head_len <= self.buf.early;
                 return Ok(true);
             }
             if self.buf.end >= self.head.max_size {

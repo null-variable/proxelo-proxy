@@ -599,8 +599,6 @@ pub(crate) struct TlsInfo {
     /// $ssl_ech_outer_server_name.
     pub ech_status: &'static str,
     pub ech_outer_name: Box<str>,
-    /// The request came in TLS early data ($ssl_early_data).
-    pub early_data: bool,
     /// $ssl_client_fingerprint (SHA-1, hex), $ssl_client_v_start and
     /// $ssl_client_v_end, and the end as seconds since the epoch for
     /// $ssl_client_v_remain.

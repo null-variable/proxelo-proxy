@@ -420,6 +420,7 @@ impl Server {
         };
         let mut info = tls::TlsInfo::of(tls.ssl(), client_auth);
         info.check_ocsp(crate::ocsp::client_query(tls.ssl())).await;
+        let info = Arc::new(info);
         match tls.ssl().selected_alpn_protocol() {
             Some(b"h2") => {
                 let tls = io::Prefixed::new(early, tls);

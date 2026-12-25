@@ -217,6 +217,7 @@ impl Server {
             info = i.info;
             info.check_ocsp(i.ocsp).await;
         }
+        let info = Arc::new(info);
         let done = hs.done;
         let hq = *hs.alpn == *HQ;
         let local = conn
@@ -285,7 +286,7 @@ impl Server {
         addr: SocketAddr,
         local: SocketAddr,
         peer: SocketAddr,
-        (info, done): (TlsInfo, Arc<AtomicBool>),
+        (info, done): (Arc<TlsInfo>, Arc<AtomicBool>),
         conn: quinn::Connection,
     ) {
         loop {
@@ -449,7 +450,7 @@ async fn request(
     local: SocketAddr,
     peer: SocketAddr,
     // Whether it came before the handshake ended, too.
-    (info, early): (TlsInfo, bool),
+    (info, early): (Arc<TlsInfo>, bool),
     req: Request<()>,
     stream: Stream3,
 ) {

@@ -61,7 +61,9 @@ pub(crate) struct Exchange {
     /// An error page turned the request into a GET; its body is not sent on.
     pub as_get: bool,
     /// Over TLS, with what the handshake chose.
-    pub tls: Option<TlsInfo>,
+    pub tls: Option<std::sync::Arc<TlsInfo>>,
+    /// The request came in TLS early data ($ssl_early_data).
+    pub early_data: bool,
     /// An L4 session, for the stream variables.
     pub session: Option<crate::stream::Session>,
     /// Served through HTTP/2.
@@ -344,6 +346,7 @@ impl Exchange {
             paged_status: 0,
             as_get: false,
             tls: None,
+            early_data: false,
             session: None,
             h2: false,
             h3: false,

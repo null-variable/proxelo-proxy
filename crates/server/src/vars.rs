@@ -528,7 +528,7 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
             }
         }
         Var::SslEarlyData => {
-            if x.tls.as_ref().is_some_and(|t| t.early_data) {
+            if x.early_data {
                 out.push(b'1');
             }
         }

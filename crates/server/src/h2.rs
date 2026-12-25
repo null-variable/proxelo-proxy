@@ -73,7 +73,7 @@ pub(crate) async fn serve<T: Transport>(
     tls: T,
     local: SocketAddr,
     peer: SocketAddr,
-    info: Option<TlsInfo>,
+    info: Option<Arc<TlsInfo>>,
     proxy: Option<crate::pp::Header>,
 ) {
     // nginx http2_max_concurrent_streams, and keepalive_requests, which
@@ -214,7 +214,7 @@ impl<T: Transport> AsyncWrite for Batched<T> {
 async fn accept<T: Transport>(
     conn: &mut H2Conn<T>,
     server: &Arc<Server>,
-    info: &Option<TlsInfo>,
+    info: &Option<Arc<TlsInfo>>,
     addrs: (SocketAddr, SocketAddr, SocketAddr),
     // The PROXY protocol header and the socket, for `$tcpinfo_*`.
     (proxy, tcp): (Option<crate::pp::Header>, Option<Arc<std::net::TcpStream>>),
@@ -440,7 +440,7 @@ struct From {
     listener: SocketAddr,
     local: SocketAddr,
     peer: SocketAddr,
-    info: Option<TlsInfo>,
+    info: Option<Arc<TlsInfo>>,
     proxy: Option<crate::pp::Header>,
     /// The connection's socket, for `$tcpinfo_*`.
     tcp: Option<Arc<std::net::TcpStream>>,

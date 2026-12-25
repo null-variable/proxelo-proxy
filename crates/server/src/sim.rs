@@ -4,6 +4,7 @@
 //! reports the upstream; static files are looked up on this file system.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use proxelo_api::sim::v1::{Header, HttpRequest, Result as SimResult, result::Kind};
 use proxelo_http1::parse_request;
@@ -11,7 +12,6 @@ use proxelo_snapshot::{MatchError, Runtime};
 
 use crate::exchange::Exchange;
 use crate::phases::{Outcome, Phases};
-use crate::tls::TlsInfo;
 
 fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
@@ -49,7 +49,7 @@ pub fn simulate(rt: &Runtime, r: &HttpRequest) -> SimResult {
     x.lookups = std::sync::Arc::clone(&rt.lookups);
     x.compressions = std::sync::Arc::clone(&rt.compressions);
     if r.tls {
-        x.tls = Some(TlsInfo::default());
+        x.tls = Some(Arc::default());
     }
 
     // The request as a client would send it, read by the serving parser.

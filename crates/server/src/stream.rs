@@ -1107,7 +1107,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         info.check_ocsp(crate::ocsp::client_query(tls.ssl())).await;
         // nginx stream ssl_verify_client closes the session.
         let rejected = info.client_error().is_some();
-        x.tls = Some(info);
+        x.tls = Some(Arc::new(info));
         if rejected {
             return Ended::Status(400);
         }
