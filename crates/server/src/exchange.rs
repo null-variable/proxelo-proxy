@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
 use proxelo_http1::{Method, Request, normalize_path_with};
-use proxelo_snapshot::{Captures, Facts, Http, IfModifiedSince};
+use proxelo_snapshot::{Captures, Facts, Http, IfModifiedSince, Listener, MatchError};
 
 use crate::tls::TlsInfo;
 
@@ -588,6 +588,17 @@ impl Exchange {
     /// $request_port: the port of the host the request names.
     pub fn request_port(&self) -> Option<u16> {
         host_port(self.req.host?.get(&self.head))
+    }
+
+    /// The site for the request: by the destination in the connection's PROXY
+    /// protocol header, or else by its host.
+    pub fn site(&self, listener: &Listener) -> Result<Option<u32>, MatchError> {
+        if let Some(h) = &self.proxy
+            && let Some(site) = listener.destination_site(h.dst, h.source_namespace())
+        {
+            return Ok(Some(site));
+        }
+        listener.request_site(self.host())
     }
 
     pub fn host(&self) -> Option<&[u8]> {

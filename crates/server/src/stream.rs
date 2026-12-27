@@ -893,7 +893,7 @@ impl Server {
         let s = &active.rt.streams[si];
         let peer = x.peer;
         // nginx stream realip.
-        if let Some(h) = x.proxy
+        if let Some(h) = &x.proxy
             && s.real_ip_from.iter().any(|c| c.contains(peer.ip()))
         {
             x.peer = h.src;

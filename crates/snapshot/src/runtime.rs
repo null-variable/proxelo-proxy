@@ -477,6 +477,8 @@ pub struct Listener {
     /// Index into `streams` of the TLS passthrough stream: a connection
     /// whose SNI name one of its routes matches goes to it untouched.
     pub passthrough: Option<u32>,
+    /// Sites by the PROXY protocol destination they serve.
+    destinations: HashMap<SocketAddr, Destination>,
     hosts: Hosts,
     /// The site answering requests whose host matches no site. nginx uses the
     /// first server of a listen socket when none is marked default.
@@ -594,6 +596,15 @@ impl Buffers {
     pub fn is_empty(&self) -> bool {
         *self == Buffers::default()
     }
+}
+
+/// The sites of one PROXY protocol destination.
+#[derive(Debug, Default)]
+struct Destination {
+    /// For clients of a namespace.
+    namespaces: HashMap<Box<str>, u32>,
+    /// For every other client.
+    any: Option<u32>,
 }
 
 /// The server names of one listener, in nginx server_name lookup order.
@@ -2156,6 +2167,7 @@ impl Runtime {
                 quic: Quic::build(l.quic.as_ref()),
                 head: RequestHead::build(l.head.as_ref()),
                 passthrough: l.passthrough,
+                destinations: HashMap::new(),
                 hosts: Hosts::default(),
                 default_site: l.default_site,
             });
@@ -2176,9 +2188,34 @@ impl Runtime {
                     regex_hosts.push(Arc::new(p));
                 }
             }
+            let destinations = site
+                .destinations
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    d.parse::<SocketAddr>().map_err(|e| BuildError::Site {
+                        site: s,
+                        field: format!("destinations[{i}]"),
+                        error: e.to_string(),
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             for &li in &site.listeners {
                 let l = &mut listeners[li as usize];
-                l.default_site.get_or_insert(s as u32);
+                for to in &destinations {
+                    let d = l.destinations.entry(*to).or_default();
+                    if site.source_namespace.is_empty() {
+                        d.any.get_or_insert(s as u32);
+                    } else {
+                        d.namespaces
+                            .entry(site.source_namespace.as_str().into())
+                            .or_insert(s as u32);
+                    }
+                }
+                // Traffic to one destination must not end at another's site.
+                if destinations.is_empty() {
+                    l.default_site.get_or_insert(s as u32);
+                }
                 l.hosts.add(&site.hostnames, &regex_hosts, s as u32);
             }
 
@@ -3353,6 +3390,16 @@ impl Listener {
         Ok(found.or(self.default_site))
     }
 
+    /// The site for connections to `to`, the destination of their PROXY
+    /// protocol header, from a client of `namespace`.
+    pub fn destination_site(&self, to: SocketAddr, namespace: Option<&str>) -> Option<u32> {
+        let d = self.destinations.get(&to)?;
+        namespace
+            .and_then(|n| d.namespaces.get(n))
+            .copied()
+            .or(d.any)
+    }
+
     /// Finds the site for a request: by its host, or for one without a
     /// host the site named "" (nginx looks the empty name up), else the
     /// default site.
@@ -3557,6 +3604,41 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn destination_sites() {
+        let to = |addr: &str, namespace: &str| IrSite {
+            destinations: vec![addr.into()],
+            source_namespace: namespace.into(),
+            ..site(vec![0], &[], vec![])
+        };
+        let snap = snapshot(
+            vec![
+                to("10.96.0.9:80", ""),
+                to("10.96.0.9:80", "shop"),
+                to("10.96.0.9:80", ""),
+                to("[fd00::9]:80", "shop"),
+            ],
+            None,
+        );
+        let rt = Runtime::build(&snap).unwrap();
+        let l = &rt.listeners[0];
+        let v4 = "10.96.0.9:80".parse().unwrap();
+        assert_eq!(l.destination_site(v4, None), Some(0));
+        assert_eq!(l.destination_site(v4, Some("other")), Some(0));
+        assert_eq!(l.destination_site(v4, Some("shop")), Some(1));
+        let v6 = "[fd00::9]:80".parse().unwrap();
+        assert_eq!(l.destination_site(v6, Some("shop")), Some(3));
+        assert_eq!(l.destination_site(v6, None), None);
+        let port = "10.96.0.9:81".parse().unwrap();
+        assert_eq!(l.destination_site(port, None), None);
+        // Another destination's traffic does not end at one of them.
+        assert_eq!(l.request_site(Some(b"other")), Ok(None));
+
+        let snap = snapshot(vec![to("10.96.0.9", "")], None);
+        let error = Runtime::build(&snap).unwrap_err().to_string();
+        assert!(error.contains("destinations[0]"), "{error}");
     }
 
     #[test]

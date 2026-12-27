@@ -279,6 +279,7 @@ async fn accept<T: Transport>(
         let server = server.clone();
         let info = info.clone();
         let tcp = tcp.clone();
+        let proxy = proxy.clone();
         let early = respond.stream_id().as_u32() <= last_early;
         tokio::spawn(async move {
             let from = From {

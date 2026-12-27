@@ -3052,6 +3052,56 @@ fn listen_proxy_protocol() {
     assert!(buf.is_empty(), "{:?}", String::from_utf8_lossy(&buf));
 }
 
+/// Mesh traffic: the site is that of the Service the client called, whatever
+/// the Host, and a client's namespace can have its own.
+#[test]
+fn sites_by_proxy_protocol_destination() {
+    use path_match::Kind::Prefix;
+    let text = |t: &str| {
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: t.into(),
+        })
+    };
+    let mut snap = snapshot(vec![route(Prefix, "/", text("any"))], vec![]);
+    snap.listeners[0].proxy_protocol = true;
+    snap.listeners[0].default_site = None;
+    snap.sites[0].hostnames.clear();
+    let mut shop = snap.sites[0].clone();
+    snap.sites[0].destinations = vec!["10.96.0.9:80".into()];
+    shop.id = "shop".into();
+    shop.destinations = vec!["10.96.0.9:80".into()];
+    shop.source_namespace = "shop".into();
+    shop.routes = vec![route(Prefix, "/", text("shop"))];
+    snap.sites.push(shop);
+    let (_, addr) = start(&snap);
+
+    let send = |dst: [u8; 4], id: &str| {
+        let mut v = b"\r\n\r\n\0\r\nQUIT\n\x21\x11".to_vec();
+        let tlv = if id.is_empty() { 0 } else { 3 + id.len() };
+        v.extend((12 + tlv as u16).to_be_bytes());
+        v.extend([10, 0, 0, 1]);
+        v.extend(dst);
+        v.extend([0x1b, 0x58, 0, 80]);
+        if !id.is_empty() {
+            v.push(0xD0);
+            v.extend((id.len() as u16).to_be_bytes());
+            v.extend(id.as_bytes());
+        }
+        v.extend(b"GET / HTTP/1.1\r\nHost: whatever\r\nConnection: close\r\n\r\n");
+        let mut s = client(addr);
+        s.write_all(&v).unwrap();
+        let (h, b) = read_response(&mut s);
+        (status(&h), String::from_utf8_lossy(&b).into_owned())
+    };
+    let svc = [10, 96, 0, 9];
+    assert_eq!(send(svc, ""), (200, "any".into()));
+    let id = |ns: &str| format!("spiffe://cluster.local/ns/{ns}/sa/web");
+    assert_eq!(send(svc, &id("other")), (200, "any".into()));
+    assert_eq!(send(svc, &id("shop")), (200, "shop".into()));
+    assert_eq!(send([10, 96, 0, 10], &id("shop")).0, 404);
+}
+
 #[test]
 fn stream_proxy_protocol_and_realip() {
     // The upstream answers with the first line it got: the PROXY header the

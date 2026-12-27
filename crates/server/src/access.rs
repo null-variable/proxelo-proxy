@@ -86,7 +86,7 @@ pub(crate) fn real_ip(x: &mut Exchange, ri: &RealIp) {
     let changed = if &*ri.header == b"proxy_protocol" {
         // nginx real_ip_header proxy_protocol: the header's source, port
         // included, when the connection comes from a trusted address.
-        match x.proxy {
+        match &x.proxy {
             Some(h) if ri.trusted(addr.ip()) => {
                 addr = h.src;
                 true
@@ -433,14 +433,15 @@ mod tests {
         let header = crate::pp::Header {
             src: "203.0.113.7:4000".parse().unwrap(),
             dst: "10.0.0.9:443".parse().unwrap(),
+            identity: None,
         };
         let mut x = exchange("10.0.0.1:5000", &[("X-Real-IP", "1.1.1.1")]);
-        x.proxy = Some(header);
+        x.proxy = Some(header.clone());
         real_ip(&mut x, &ri(&["10.0.0.0/8"], "proxy_protocol", false));
         assert_eq!(x.peer, header.src);
         // Untrusted, or no header read: kept.
         let mut x = exchange("192.0.2.1:5000", &[]);
-        x.proxy = Some(header);
+        x.proxy = Some(header.clone());
         real_ip(&mut x, &ri(&["10.0.0.0/8"], "proxy_protocol", false));
         assert_eq!(x.peer, "192.0.2.1:5000".parse().unwrap());
         let mut x = exchange("10.0.0.1:5000", &[]);

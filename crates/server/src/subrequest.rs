@@ -171,7 +171,7 @@ fn conn(x: &Exchange) -> (DuplexStream, Conn) {
     let mut c = Conn::new(Stream::pipe(theirs), x.listener, x.local, x.peer);
     c.x.tls.clone_from(&x.tls);
     c.x.early_data = x.early_data;
-    c.x.proxy = x.proxy;
+    c.x.proxy = x.proxy.clone();
     c.x.h2 = x.h2;
     c.x.h3 = x.h3;
     c.x.hq = x.hq;

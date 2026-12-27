@@ -111,7 +111,7 @@ fn request(s: &Session<'_>) -> Vec<u8> {
     if !s.host.is_empty() {
         line(&mut r, "Client-Host", s.host.as_bytes());
     }
-    if let Some(h) = s.pp {
+    if let Some(h) = &s.pp {
         line(
             &mut r,
             "Proxy-Protocol-Addr",

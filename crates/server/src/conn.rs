@@ -817,7 +817,7 @@ impl Conn {
         {
             return self.page(421).await;
         }
-        let site_index = match listener.request_site(self.x.host()) {
+        let site_index = match self.x.site(listener) {
             Ok(Some(site)) => site,
             Ok(None) => return self.page(404).await,
             Err(MatchError) => return self.page(500).await,

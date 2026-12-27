@@ -2,6 +2,7 @@
 //! the start of a connection (nginx listen proxy_protocol).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
@@ -15,10 +16,41 @@ const V1_MAX: usize = 107;
 const V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
 
 /// The addresses a PROXY protocol header carried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
     pub src: SocketAddr,
     pub dst: SocketAddr,
+    /// The client's identity, a SPIFFE ID, when Istio's ztunnel sent one.
+    pub identity: Option<Arc<str>>,
+}
+
+impl Header {
+    /// The Kubernetes namespace of the client's identity,
+    /// `spiffe://<trust domain>/ns/<namespace>/sa/<account>`.
+    pub fn source_namespace(&self) -> Option<&str> {
+        let id = self.identity.as_deref()?.strip_prefix("spiffe://")?;
+        let mut parts = id.split('/').skip(1);
+        (parts.next() == Some("ns"))
+            .then(|| parts.next())
+            .flatten()
+            .filter(|ns| !ns.is_empty())
+    }
+}
+
+/// The TLV Istio's ztunnel puts the client's identity in.
+const IDENTITY_TLV: u8 = 0xD0;
+
+/// The identity among the TLVs `b`; broken ones hold none.
+fn identity(mut b: &[u8]) -> Option<Arc<str>> {
+    while let [kind, hi, lo, rest @ ..] = b {
+        let len = usize::from(u16::from_be_bytes([*hi, *lo]));
+        let value = rest.get(..len)?;
+        if *kind == IDENTITY_TLV {
+            return std::str::from_utf8(value).ok().map(Arc::from);
+        }
+        b = &rest[len..];
+    }
+    None
 }
 
 /// What a header at the start of `buf` holds.
@@ -89,6 +121,7 @@ fn v1(buf: &[u8]) -> Parsed {
             Some(Header {
                 src: SocketAddr::new(s, sp),
                 dst: SocketAddr::new(d, dp),
+                identity: None,
             }),
         ),
         _ => Parsed::Bad,
@@ -96,7 +129,7 @@ fn v1(buf: &[u8]) -> Parsed {
 }
 
 /// The binary form: signature, version and command, family and transport,
-/// length, addresses, TLVs (ignored).
+/// length, addresses, TLVs (only the identity is read).
 fn v2(buf: &[u8]) -> Parsed {
     if buf.len() < 16 {
         return Parsed::Partial;
@@ -130,6 +163,7 @@ fn v2(buf: &[u8]) -> Parsed {
             Header {
                 src: SocketAddr::new(ip(0), port(8)),
                 dst: SocketAddr::new(ip(4), port(10)),
+                identity: identity(&body[12..]),
             }
         }
         2 if body.len() >= 36 => {
@@ -142,6 +176,7 @@ fn v2(buf: &[u8]) -> Parsed {
             Header {
                 src: SocketAddr::new(ip(0), port(32)),
                 dst: SocketAddr::new(ip(16), port(34)),
+                identity: identity(&body[36..]),
             }
         }
         1 | 2 => return Parsed::Bad,
@@ -183,6 +218,7 @@ mod tests {
         Some(Header {
             src: src.parse().unwrap(),
             dst: dst.parse().unwrap(),
+            identity: None,
         })
     }
 
@@ -260,5 +296,27 @@ mod tests {
         let mut v = v2_header(1, 0x11, &body);
         v[12] = 0x11;
         assert_eq!(parse(&v), Parsed::Bad);
+    }
+
+    #[test]
+    fn v2_identity() {
+        let id = b"spiffe://cluster.local/ns/shop/sa/web";
+        let mut body = vec![10, 0, 0, 1, 10, 96, 0, 9, 0, 7, 0, 80];
+        body.extend([0x04, 0, 2, 9, 9]);
+        body.extend([0xD0, 0, id.len() as u8]);
+        body.extend(id);
+        let Parsed::Done(_, Some(header)) = parse(&v2_header(1, 0x11, &body)) else {
+            panic!("no header");
+        };
+        assert_eq!(header.dst, "10.96.0.9:80".parse().unwrap());
+        assert_eq!(header.source_namespace(), Some("shop"));
+
+        // A TLV longer than the header holds no identity.
+        body.pop();
+        let Parsed::Done(_, Some(header)) = parse(&v2_header(1, 0x11, &body)) else {
+            panic!("no header");
+        };
+        assert_eq!(header.identity, None);
+        assert_eq!(header.source_namespace(), None);
     }
 }

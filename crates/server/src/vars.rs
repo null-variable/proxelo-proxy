@@ -472,22 +472,22 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         Var::RealipRemoteAddr => push_ip(out, x.conn_peer.ip()),
         Var::RealipRemotePort => push_u64(out, u64::from(x.conn_peer.port())),
         Var::ProxyProtocolAddr => {
-            if let Some(h) = x.proxy {
+            if let Some(h) = &x.proxy {
                 push_ip(out, h.src.ip());
             }
         }
         Var::ProxyProtocolPort => {
-            if let Some(h) = x.proxy {
+            if let Some(h) = &x.proxy {
                 push_u64(out, u64::from(h.src.port()));
             }
         }
         Var::ProxyProtocolServerAddr => {
-            if let Some(h) = x.proxy {
+            if let Some(h) = &x.proxy {
                 push_ip(out, h.dst.ip());
             }
         }
         Var::ProxyProtocolServerPort => {
-            if let Some(h) = x.proxy {
+            if let Some(h) = &x.proxy {
                 push_u64(out, u64::from(h.dst.port()));
             }
         }

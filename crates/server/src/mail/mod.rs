@@ -64,7 +64,7 @@ impl Server {
                 Err(()) => return,
             }
             // nginx mail realip.
-            if let Some(h) = pp
+            if let Some(h) = &pp
                 && m.real_ip_from.iter().any(|c| c.contains(peer.ip()))
             {
                 peer = h.src;
