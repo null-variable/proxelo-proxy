@@ -200,6 +200,8 @@ pub(crate) struct Stream {
     pub response_body: Vec<u8>,
     /// ("request","path") and the like, joined with NUL.
     pub properties: HashMap<Vec<u8>, Vec<u8>>,
+    /// The reason phrase the plugin set for the response.
+    pub reason: Option<Vec<u8>>,
     /// A response the plugin asked to send instead.
     pub local: Option<Local>,
     /// Lines the plugin logged at [`LOG_LEVEL`] or above.
@@ -1253,7 +1255,21 @@ fn add_host(l: &mut Linker<Host>) -> wasmtime::Result<()> {
     l.func_wrap(
         env,
         "proxy_set_property",
-        |_: C<'_>, _a: i32, _b: i32, _c: i32, _d: i32| -> i32 { UNIMPLEMENTED },
+        // Only the reason phrase of the response, which HTTP/1.1 clients get:
+        // it is no header, so the ABI has no call for it.
+        |mut c: C<'_>, p: i32, n: i32, vp: i32, vn: i32| -> i32 {
+            let (Some(path), Some(value)) = (read(&mut c, p, n), read(&mut c, vp, vn)) else {
+                return INVALID_MEMORY_ACCESS;
+            };
+            if path.strip_suffix(b"\0").unwrap_or(&path) != b"response\0reason" {
+                return UNIMPLEMENTED;
+            }
+            if value.iter().any(|b| b.is_ascii_control() && *b != b'\t') {
+                return BAD_ARGUMENT;
+            }
+            c.data_mut().stream.reason = Some(value);
+            OK
+        },
     )?;
     l.func_wrap(
         env,

@@ -1404,12 +1404,18 @@ impl Conn {
         let ctype = plan.ctype.take();
         let out = &mut self.out;
         out.clear();
+        let reason = self
+            .wasm
+            .iter_mut()
+            .rev()
+            .find_map(|s| s.stream().reason.take());
         let status_line = if self.x.err_status != 0 {
             (self.x.err_status, &b""[..])
         } else if window.is_some() {
             (206, &b""[..])
         } else {
-            (self.resp.status, self.resp.reason.get(&self.ubuf.data))
+            let upstream = self.resp.reason.get(&self.ubuf.data);
+            (self.resp.status, reason.as_deref().unwrap_or(upstream))
         };
         // A passed Date or Server replaces the proxy's own.
         let own = |kind: HeaderKind, name: &[u8]| {

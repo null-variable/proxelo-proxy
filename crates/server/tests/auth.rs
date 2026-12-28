@@ -1000,8 +1000,12 @@ fn wasm_bodies() {
     (func $set (param i32 i32 i32 i32 i32) (result i32)))
   (import "env" "proxy_remove_header_map_value"
     (func $remove (param i32 i32 i32) (result i32)))
+  (import "env" "proxy_set_property"
+    (func $property (param i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 1)
   (data (i32.const 0) "{text}")
+  (data (i32.const 32) "response\00reason")
+  (data (i32.const 48) "Fine\0d\0a")
   (data (i32.const 16) "content-length")
   (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 1024))
   (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
@@ -1015,6 +1019,9 @@ fn wasm_bodies() {
     (i32.const 0))
   (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32)
     (drop (call $remove (i32.const 2) (i32.const 16) (i32.const 14)))
+    (drop (call $property (i32.const 32) (i32.const 15) (i32.const 48) (i32.const 4)))
+    ;; Refused: it would end the line.
+    (drop (call $property (i32.const 32) (i32.const 15) (i32.const 48) (i32.const 6)))
     (i32.const 0))
   (func (export "proxy_on_response_body") (param i32 i32 i32) (result i32)
     (drop (call $set (i32.const 1) (i32.const 0) (i32.const {size}) (i32.const 0) (i32.const {n})))
@@ -1075,6 +1082,7 @@ fn wasm_bodies() {
     let one = |path: &str| talk(addr, &post(path, "hi", true));
 
     let r = one("/");
+    assert!(r.starts_with("HTTP/1.1 200 Fine\r\n"), "{r}");
     assert_eq!(header(&r, "content-length"), ["10"], "{r}");
     assert!(r.ends_with("\r\n\r\n<<got <<hi"), "{r}");
     let r = one("/chunked");
