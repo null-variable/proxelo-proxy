@@ -334,9 +334,9 @@ impl Plugin {
         store.epoch_deadline_trap();
         let inst = linker
             .instantiate(&mut store, module)
-            .map_err(|e| format!("wasm {}: {e}", self.name))?;
-        let ex = exports(&inst, &mut store).map_err(|e| format!("wasm {}: {e}", self.name))?;
-        let err = |e: wasmtime::Error| format!("wasm {}: {e}", self.name);
+            .map_err(|e| format!("wasm {}: {e:#}", self.name))?;
+        let ex = exports(&inst, &mut store).map_err(|e| format!("wasm {}: {e:#}", self.name))?;
+        let err = |e: wasmtime::Error| format!("wasm {}: {e:#}", self.name);
         if let Some(Extern::Func(f)) = inst.get_export(&mut store, "_initialize") {
             f.typed::<(), ()>(&store)
                 .map_err(err)?
@@ -453,7 +453,7 @@ impl Session {
             Err(e) => {
                 // A trapped instance is in an unknown state.
                 self.vm = None;
-                Err(Failed(format!("wasm {}: {e}", self.plugin.name)))
+                Err(Failed(format!("wasm {}: {e:#}", self.plugin.name)))
             }
         }
     }
@@ -1233,6 +1233,58 @@ fn add_wasi(l: &mut Linker<Host>) -> wasmtime::Result<()> {
          _fdflags: i32,
          _ret: i32|
          -> i32 { ENOTSUP },
+    )?;
+    // Go waits with it when it has nothing to run. Only clocks can be waited
+    // for, and a callback has nothing to gain from it: they are due at once.
+    l.func_wrap(
+        w,
+        "poll_oneoff",
+        |mut c: C<'_>, subs: i32, events: i32, n: i32, np: i32| -> i32 {
+            if !(1..=1024).contains(&n) {
+                return EINVAL;
+            }
+            for i in 0..n {
+                let Some(sub) = read(&mut c, subs.wrapping_add(i * 48), 48) else {
+                    return EFAULT;
+                };
+                let mut event = [0u8; 32];
+                event[..8].copy_from_slice(&sub[..8]);
+                if sub[8] != 0 {
+                    event[8] = EBADF as u8;
+                }
+                event[10] = sub[8];
+                if !write(&mut c, events.wrapping_add(i * 32), &event) {
+                    return EFAULT;
+                }
+            }
+            if write_u32(&mut c, np, n as u32) {
+                ESUCCESS
+            } else {
+                EFAULT
+            }
+        },
+    )?;
+    // There are no files.
+    l.func_wrap(w, "fd_filestat_get", |_: C<'_>, _: i32, _: i32| -> i32 {
+        EBADF
+    })?;
+    l.func_wrap(
+        w,
+        "fd_fdstat_set_flags",
+        |_: C<'_>, _: i32, _: i32| -> i32 { EBADF },
+    )?;
+    l.func_wrap(
+        w,
+        "path_filestat_get",
+        |_: C<'_>, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { EBADF },
+    )?;
+    for name in ["path_remove_directory", "path_unlink_file"] {
+        l.func_wrap(w, name, |_: C<'_>, _: i32, _: i32, _: i32| -> i32 { EBADF })?;
+    }
+    l.func_wrap(
+        w,
+        "path_rename",
+        |_: C<'_>, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { EBADF },
     )?;
     l.func_wrap(w, "sched_yield", |_: C<'_>| -> i32 { ESUCCESS })?;
     l.func_wrap(

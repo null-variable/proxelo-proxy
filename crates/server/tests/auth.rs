@@ -624,6 +624,7 @@ fn wasm_phases() {
     std::fs::create_dir_all(&dir).unwrap();
     proxelo_server::set_wasm_dir(dir.clone());
     wasm_start();
+    wasm_wasi();
     let token = format!("Bearer {}", sign(r#"{"sub":"u1"}"#));
     let modules: Vec<_> = [
         header_plugin("x-late", "1"),
@@ -726,4 +727,45 @@ fn wasm_start() {
     assert_eq!(run("root", false, false), "200");
     assert_eq!(run("other", true, false), "500");
     assert_eq!(run("other", true, true), "200");
+}
+
+/// What modules built with Go ask of WASI at start: a clock is due at once,
+/// and the event has the subscription's userdata. A trap's cause is told.
+fn wasm_wasi() {
+    let bytes = wat::parse_str(
+        r#"(module
+  (import "wasi_snapshot_preview1" "poll_oneoff"
+    (func $poll (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_filestat_get"
+    (func $stat (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_rename"
+    (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 4096))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32)
+    (i64.store (i32.const 0) (i64.const 77))
+    (if (call $poll (i32.const 0) (i32.const 64) (i32.const 1) (i32.const 128))
+      (then (return (i32.const 0))))
+    (if (i64.ne (i64.load (i32.const 64)) (i64.const 77)) (then (return (i32.const 0))))
+    (if (i32.ne (call $stat (i32.const 1) (i32.const 0)) (i32.const 8))
+      (then (return (i32.const 0))))
+    (i32.eq (i32.load (i32.const 128)) (i32.const 1)))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32) (i32.const 0))
+  (func (export "proxy_on_request_body") (param i32 i32 i32) (result i32) (i32.const 0))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32) (i32.const 0)))"#,
+    )
+    .unwrap();
+    let sha256 = proxelo_snapshot::hex(&openssl::sha::sha256(&bytes));
+    proxelo_server::store_wasm_module(&sha256, &bytes).unwrap();
+    let access = Access {
+        wasm: vec![ir::WasmFilter {
+            name: "p".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let addr = start_modules(vec![answer("ok", access)], vec![ir::WasmModule { sha256 }]);
+    assert_eq!(&get(addr, "/", "").0[9..12], "200");
 }
