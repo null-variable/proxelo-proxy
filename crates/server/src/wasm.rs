@@ -441,7 +441,9 @@ impl Plugin {
             broken,
             name: f.name.as_ref().into(),
             vm_config: f.vm_configuration.as_ref().into(),
-            environment: f.environment.as_ref().into(),
+            environment: environment(&f.environment, &f.host_environment, |n| {
+                std::env::var(n).ok()
+            }),
             root_id: f.root_id.as_ref().into(),
             plugin_config: f.configuration.as_ref().into(),
             max_memory: usize::try_from(f.max_memory).unwrap_or(usize::MAX),
@@ -2187,8 +2189,40 @@ impl Conn {
     }
 }
 
+/// The variables of a plugin's VM: its own, then those of the proxy named in
+/// `names`, except the proxy's credential.
+fn environment(
+    own: &[Box<str>],
+    names: &[Box<str>],
+    host: impl Fn(&str) -> Option<String>,
+) -> Arc<[Box<str>]> {
+    let mut out = own.to_vec();
+    for name in names {
+        let set = out
+            .iter()
+            .any(|e| e.split_once('=').is_some_and(|(n, _)| n == name.as_ref()));
+        if set || name.as_ref() == "PROXELO_NODE_TOKEN" {
+            continue;
+        }
+        if let Some(v) = host(name) {
+            out.push(format!("{name}={v}").into());
+        }
+    }
+    out.into()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plugins_get_named_host_variables_but_not_the_token() {
+        let names = ["A", "B", "MISSING", "PROXELO_NODE_TOKEN"].map(Box::from);
+        let got = super::environment(&["A=1".into()], &names, |n| {
+            (n != "MISSING").then(|| "host".into())
+        });
+        let got: Vec<&str> = got.iter().map(|e| e.as_ref()).collect();
+        assert_eq!(got, ["A=1", "B=host"]);
+    }
+
     use super::*;
 
     #[test]

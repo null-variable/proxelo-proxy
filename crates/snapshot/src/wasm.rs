@@ -38,6 +38,8 @@ pub struct WasmFilter {
     pub vm_configuration: Box<[u8]>,
     /// Environment variables, each "NAME=value".
     pub environment: Box<[Box<str>]>,
+    /// Names of the proxy's own variables the plugin gets too.
+    pub host_environment: Box<[Box<str>]>,
     pub root_id: Box<str>,
     pub fail_open: bool,
     /// A plugin that does not start fails its requests, not the snapshot.
@@ -103,6 +105,11 @@ pub(crate) fn filter(
         configuration: f.configuration.as_slice().into(),
         vm_configuration: f.vm_configuration.as_slice().into(),
         environment: f.environment.iter().map(|e| e.as_str().into()).collect(),
+        host_environment: f
+            .host_environment
+            .iter()
+            .map(|e| e.as_str().into())
+            .collect(),
         root_id: f.root_id.as_str().into(),
         fail_open: f.fail_open,
         fail_late: f.fail_late,
