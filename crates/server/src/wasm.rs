@@ -189,6 +189,11 @@ fn compiled(m: &WasmModule) -> Result<Module, String> {
 
 pub(crate) use l4::{Chain, Tap, Way};
 
+/// The property the plugins of a request share: each finds what the one before
+/// it left, from the request to the trailers of the response.
+const DYNAMIC_METADATA: &[u8] = b"dynamic_metadata";
+const MAX_DYNAMIC_METADATA: usize = 64 << 10;
+
 /// A header map as proxy-wasm passes it.
 pub(crate) type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -1272,13 +1277,21 @@ fn add_host(l: &mut Linker<Host>) -> wasmtime::Result<()> {
     l.func_wrap(
         env,
         "proxy_set_property",
-        // Only the reason phrase of the response, which HTTP/1.1 clients get:
-        // it is no header, so the ABI has no call for it.
+        // Only what the ABI has no call for: the reason phrase of the
+        // response, which HTTP/1.1 clients get, and DYNAMIC_METADATA.
         |mut c: C<'_>, p: i32, n: i32, vp: i32, vn: i32| -> i32 {
             let (Some(path), Some(value)) = (read(&mut c, p, n), read(&mut c, vp, vn)) else {
                 return INVALID_MEMORY_ACCESS;
             };
-            if path.strip_suffix(b"\0").unwrap_or(&path) != b"response\0reason" {
+            let path = path.strip_suffix(b"\0").unwrap_or(&path);
+            if path == DYNAMIC_METADATA {
+                if value.len() > MAX_DYNAMIC_METADATA {
+                    return BAD_ARGUMENT;
+                }
+                c.data_mut().stream.properties.insert(path.to_vec(), value);
+                return OK;
+            }
+            if path != b"response\0reason" {
                 return UNIMPLEMENTED;
             }
             if value.iter().any(|b| b.is_ascii_control() && *b != b'\t') {
@@ -1806,6 +1819,17 @@ fn u64_le(v: u64) -> Vec<u8> {
     v.to_le_bytes().to_vec()
 }
 
+/// Hands [`DYNAMIC_METADATA`] on to the plugin that runs next.
+fn share(shared: &Option<Vec<u8>>, st: &mut Stream) {
+    if let Some(v) = shared {
+        st.properties.insert(DYNAMIC_METADATA.to_vec(), v.clone());
+    }
+}
+
+fn shared(st: &Stream) -> Option<Vec<u8>> {
+    st.properties.get(DYNAMIC_METADATA).cloned()
+}
+
 /// The properties of the request in `x`, as Envoy names them.
 fn properties(x: &mut Exchange) -> HashMap<Vec<u8>, Vec<u8>> {
     let mut p = HashMap::new();
@@ -2069,14 +2093,17 @@ impl Conn {
         let read = body.clone();
         let mut headers = request_pairs(&self.x);
         let props = properties(&mut self.x);
+        // An earlier phase may have left some.
+        let mut meta = self.wasm.last_mut().and_then(|s| shared(s.stream()));
         let mut current = headers.clone();
         for p in plugins() {
-            let stream = Stream {
+            let mut stream = Stream {
                 request_headers: current.clone(),
                 request_body: body.clone().unwrap_or_default(),
                 properties: props.clone(),
                 ..Stream::default()
             };
+            share(&meta, &mut stream);
             let given = body
                 .as_ref()
                 .is_some_and(|b| p.request_body.is_some_and(|m| b.len() as u64 <= m));
@@ -2090,6 +2117,7 @@ impl Conn {
                         Ok(step) => {
                             let st = s.stream();
                             current = std::mem::take(&mut st.request_headers);
+                            meta = shared(st);
                             if given {
                                 body = Some(std::mem::take(&mut st.request_body));
                             }
@@ -2229,6 +2257,7 @@ impl Conn {
         }
         let mut body = held.as_ref().map(|h| h.body.clone());
         let mut current = headers.clone();
+        let mut meta = self.wasm.last_mut().and_then(|s| shared(s.stream()));
         let mut i = 0;
         while i < self.wasm.len() {
             let s = &mut self.wasm[i];
@@ -2241,6 +2270,7 @@ impl Conn {
             let st = s.stream();
             st.response_body = given.unwrap_or_default();
             st.response_headers = std::mem::take(&mut current);
+            share(&meta, st);
             st.properties
                 .insert(b"response\0code".to_vec(), u64_le(status.into()));
             let r = match s.response_headers(!has_body).await {
@@ -2251,6 +2281,7 @@ impl Conn {
                 Ok(step) => {
                     let st = s.stream();
                     current = std::mem::take(&mut st.response_headers);
+                    meta = shared(st);
                     if has_body {
                         body = Some(std::mem::take(&mut st.response_body));
                     }
@@ -2307,15 +2338,18 @@ impl Conn {
                 ));
             }
         }
+        let mut meta = self.wasm.last_mut().and_then(|s| shared(s.stream()));
         let mut i = 0;
         while i < self.wasm.len() {
             let s = &mut self.wasm[i];
             s.stream().response_trailers = current.clone();
+            share(&meta, s.stream());
             match s.response_trailers().await {
                 Ok(_) => {
                     let st = s.stream();
                     st.local = None;
                     current = std::mem::take(&mut st.response_trailers);
+                    meta = shared(st);
                     i += 1;
                 }
                 Err(Failed(e)) => {

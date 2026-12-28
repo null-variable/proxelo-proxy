@@ -638,6 +638,7 @@ fn wasm_phases() {
     wasm_bodies();
     wasm_path();
     wasm_empty_answer();
+    wasm_shared_metadata();
     let token = format!("Bearer {}", sign(r#"{"sub":"u1"}"#));
     let modules: Vec<_> = [
         header_plugin("x-late", "1"),
@@ -814,6 +815,81 @@ fn call_origin() -> SocketAddr {
         }
     });
     addr
+}
+
+/// Plugins find the metadata the one before them left, also one of an earlier
+/// phase, and all of them what the request left when the response comes.
+fn wasm_shared_metadata() {
+    use ir::wasm_filter::Phase;
+    let wat = r#"(module
+  (import "env" "proxy_get_property"
+    (func $get (param i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_set_property"
+    (func $set (param i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_add_header_map_value"
+    (func $add (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "dynamic_metadata")
+  (data (i32.const 16) "x-seen")
+  (data (i32.const 32) "ab")
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 1024))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    (if (call $get (i32.const 0) (i32.const 16) (i32.const 64) (i32.const 68))
+      (then (drop (call $set (i32.const 0) (i32.const 16) (i32.const 32) (i32.const 1))))
+      (else (drop (call $set (i32.const 0) (i32.const 16) (i32.const 32) (i32.const 2)))))
+    (i32.const 0))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32)
+    (drop (call $get (i32.const 0) (i32.const 16) (i32.const 64) (i32.const 68)))
+    (drop (call $add (i32.const 2) (i32.const 16) (i32.const 6)
+      (i32.load (i32.const 64)) (i32.load (i32.const 68))))
+    (i32.const 0)))"#;
+    let bytes = wat::parse_str(wat).unwrap();
+    let sha256 = proxelo_snapshot::hex(&openssl::sha::sha256(&bytes));
+    proxelo_server::store_wasm_module(&sha256, &bytes).unwrap();
+    for phases in [
+        [Phase::Unspecified, Phase::Unspecified],
+        [Phase::Authn, Phase::Unspecified],
+    ] {
+        let mut route = answer(
+            "",
+            Access {
+                wasm: phases
+                    .iter()
+                    .map(|&phase| ir::WasmFilter {
+                        name: "p".into(),
+                        phase: phase as i32,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        route.action = Some(Action {
+            kind: Some(action::Kind::Proxy(ir::ProxyAction::default())),
+        });
+        let addr = start_upstreams(
+            vec![route],
+            vec![ir::WasmModule {
+                sha256: sha256.clone(),
+            }],
+            vec![ir::Upstream {
+                targets: vec![ir::Target {
+                    address: target_origin().to_string(),
+                    weight: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        );
+        // Nothing is left of an earlier request.
+        for _ in 0..2 {
+            let (head, _) = get(addr, "/", "");
+            assert_eq!(header(&head, "x-seen"), ["ab", "ab"], "{head}");
+        }
+    }
 }
 
 /// A plugin's own answer without a body has none: no default page.
