@@ -216,6 +216,56 @@ async fn keepalive_requests_bounds_streams() {
         .unwrap();
 }
 
+/// keepalive_timeout closes a connection without streams, but not under one
+/// that takes longer; keepalive_time and a timeout of 0 make a stream the last.
+#[tokio::test]
+async fn keepalive_ends_connections() {
+    let site = |delay: u64, http| {
+        let (up, _) = slow_upstream(Duration::from_millis(delay));
+        start_site(up, 0, Vec::new(), None, Some(http))
+    };
+    let ends = |conn: tokio::task::JoinHandle<Result<(), h2::Error>>| async {
+        tokio::time::timeout(Duration::from_secs(5), conn)
+            .await
+            .expect("the connection stays open")
+            .unwrap()
+            .unwrap();
+    };
+    let addr = site(
+        1200,
+        ir::Http {
+            keepalive_timeout_ms: 400,
+            ..Default::default()
+        },
+    );
+    let (mut send, conn) = connect(addr).await;
+    let (resp, _) = send.send_request(get(), true).unwrap();
+    assert_eq!(resp.await.unwrap().status(), 200);
+    let done = std::time::Instant::now();
+    ends(conn).await;
+    assert!(done.elapsed() > Duration::from_millis(300));
+    // One that never sent a request.
+    let (_send, conn) = connect(addr).await;
+    ends(conn).await;
+
+    for http in [
+        ir::Http {
+            keepalive_time_ms: 1,
+            ..Default::default()
+        },
+        ir::Http {
+            no_keepalive: true,
+            ..Default::default()
+        },
+    ] {
+        let (mut send, conn) = connect(site(0, http)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (resp, _) = send.send_request(get(), true).unwrap();
+        assert_eq!(resp.await.unwrap().status(), 200);
+        ends(conn).await;
+    }
+}
+
 /// Streams the client resets stop counting against its stream limit, but
 /// their requests keep running. The server refuses streams beyond the limit
 /// until they finish, and closes a connection that keeps pushing.

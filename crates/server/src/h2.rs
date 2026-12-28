@@ -12,9 +12,10 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -91,7 +92,7 @@ pub(crate) async fn serve<T: Transport>(
             .map(|s| Arc::clone(&rt.sites[s as usize].http));
         (l.map_or(128, |l| l.h2_streams), http)
     };
-    let keepalive_requests = http.as_ref().map_or(1000, |h| h.keepalive_requests);
+    let keepalive = Keepalive::new(http.as_deref());
     // The socket again, for the lingering close once h2 is done with it.
     let linger = http
         .filter(|h| h.lingering_close != LingeringClose::Off)
@@ -129,7 +130,7 @@ pub(crate) async fn serve<T: Transport>(
         (listener, local, peer),
         (proxy, tcp),
         max_streams,
-        keepalive_requests,
+        keepalive,
         early,
         hold,
     )
@@ -208,6 +209,31 @@ impl<T: Transport> AsyncWrite for Batched<T> {
     }
 }
 
+/// How long a connection lasts, as in nginx.
+struct Keepalive {
+    started: tokio::time::Instant,
+    /// keepalive_timeout: without a stream for this long it closes.
+    idle: Duration,
+    /// keepalive_time: the first stream after it is the last.
+    time: Duration,
+    /// keepalive_requests: this many streams at most.
+    requests: u64,
+}
+
+impl Keepalive {
+    fn new(http: Option<&Http>) -> Self {
+        let default = Http::default();
+        let h = http.unwrap_or(&default);
+        Self {
+            started: tokio::time::Instant::now(),
+            idle: h.keepalive_timeout.unwrap_or(Duration::from_secs(75)),
+            time: h.keepalive_time,
+            // keepalive_timeout 0 ends it with the first.
+            requests: h.keepalive_timeout.map_or(1, |_| h.keepalive_requests),
+        }
+    }
+}
+
 /// Takes the streams of `conn` until it ends; `addrs` is the listener,
 /// local and peer address.
 #[allow(clippy::too_many_arguments)]
@@ -219,7 +245,7 @@ async fn accept<T: Transport>(
     // The PROXY protocol header and the socket, for `$tcpinfo_*`.
     (proxy, tcp): (Option<crate::pp::Header>, Option<Arc<std::net::TcpStream>>),
     max_streams: u32,
-    keepalive_requests: u64,
+    keepalive: Keepalive,
     // The last stream that came in TLS early data.
     last_early: u32,
     hold: Arc<Hold>,
@@ -230,6 +256,9 @@ async fn accept<T: Transport>(
     // running. Streams in flight here are counted until their task ends, so
     // resets cannot pile up work beyond the stream limit.
     let in_flight = Arc::new(AtomicU32::new(0));
+    let idle_since = Arc::new(Mutex::new(keepalive.started));
+    let idle = tokio::time::sleep_until(keepalive.started + keepalive.idle);
+    tokio::pin!(idle);
     let mut accepted = 0u64;
     let mut refused = 0u32;
     let mut closing = false;
@@ -249,6 +278,22 @@ async fn accept<T: Transport>(
                     closing = true;
                     continue;
                 }
+                () = &mut idle => {
+                    let now = tokio::time::Instant::now();
+                    let end = if in_flight.load(Ordering::Acquire) > 0 {
+                        now + keepalive.idle
+                    } else {
+                        *idle_since.lock().unwrap() + keepalive.idle
+                    };
+                    if end > now {
+                        idle.as_mut().reset(end);
+                    } else {
+                        // Without waiting for the client, which may be gone.
+                        conn.abrupt_shutdown(h2::Reason::NO_ERROR);
+                        closing = true;
+                    }
+                    continue;
+                }
             }
         };
         let Some(next) = next else {
@@ -258,8 +303,10 @@ async fn accept<T: Transport>(
             return;
         };
         accepted += 1;
-        if accepted == keepalive_requests && !closing {
-            // nginx keepalive_requests: GOAWAY, then finish open streams.
+        if !closing
+            && (accepted >= keepalive.requests || keepalive.started.elapsed() > keepalive.time)
+        {
+            // GOAWAY, then finish open streams.
             conn.graceful_shutdown();
             closing = true;
         }
@@ -275,7 +322,7 @@ async fn accept<T: Transport>(
         // to finish is not pushing.
         refused = 0;
         in_flight.fetch_add(1, Ordering::Relaxed);
-        let done = InFlight(in_flight.clone());
+        let done = InFlight(in_flight.clone(), idle_since.clone());
         let server = server.clone();
         let info = info.clone();
         let tcp = tcp.clone();
@@ -365,11 +412,13 @@ async fn linger_close(s: std::net::TcpStream, h: &Http) {
 }
 
 /// Counts a stream as in flight until dropped.
-struct InFlight(Arc<AtomicU32>);
+struct InFlight(Arc<AtomicU32>, Arc<Mutex<tokio::time::Instant>>);
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        // Set first: whoever sees no stream left sees since when.
+        *self.1.lock().unwrap() = tokio::time::Instant::now();
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
