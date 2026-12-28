@@ -3007,7 +3007,7 @@ impl SiteBuilder<'_> {
                     transcoder: g
                         .transcoder
                         .as_ref()
-                        .map(|t| crate::Transcoder::build(&t.descriptors, &t.services))
+                        .map(crate::Transcoder::from_snapshot)
                         .transpose()
                         .map_err(|e| self.err(format!("{at}.action.grpc.transcoder"), e))?
                         .map(Arc::new),

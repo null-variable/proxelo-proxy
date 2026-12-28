@@ -85,11 +85,16 @@ impl AsyncRead for Chunked<'_> {
             if me.trailers {
                 let t = ready!(me.body.poll_trailers(cx)).map_err(io::Error::other)?;
                 if let Some(l) = &me.lines {
-                    let last = l.end(&t.unwrap_or_default()).map_err(|()| bad())?;
+                    let t = t.unwrap_or_default();
+                    let last = l.end(&t).map_err(|()| bad())?;
                     if !last.is_empty() {
                         push_chunk(&mut me.pending, &last);
                     }
-                    me.pending.extend_from_slice(b"0\r\n\r\n");
+                    me.pending.extend_from_slice(b"0\r\n");
+                    if l.status_in_trailers() {
+                        push_fields(&mut me.pending, &t);
+                    }
+                    me.pending.extend_from_slice(b"\r\n");
                     me.done = true;
                     continue;
                 }
@@ -284,10 +289,17 @@ impl Conn {
                 .is_some_and(crate::grpcweb::is_grpc)
         {
             let method = self.x.req.method_span.get(&self.x.head);
-            let m = t.find(method, &self.x.path).ok_or(404u16)?;
-            let message = m.request(&self.x.args, &self.gw_body).ok_or(400u16)?;
-            self.gw_body = transcode::framed(&message).ok_or(413u16)?;
-            rule = Some(m.rule);
+            match t.find(method, &self.x.path, &self.x.args) {
+                Some(m) if m.unknown_query && t.pass_unmatched => {}
+                Some(m) if m.unknown_query => return Err(400),
+                Some(m) => {
+                    let message = m.request(&self.x.args, &self.gw_body).ok_or(400u16)?;
+                    self.gw_body = transcode::framed(&message).ok_or(413u16)?;
+                    rule = Some(m.rule);
+                }
+                None if t.pass_unmatched => {}
+                None => return Err(404),
+            }
         }
         // nginx grpc_pass passes the upstream's trailers (grpc-status).
         self.x.pass_trailers = true;
@@ -428,7 +440,7 @@ impl Conn {
                 }
             }
             // The client's status; `st` stays the upstream's.
-            let answer = json.as_ref().map_or(st, |(s, _)| *s);
+            let answer = json.as_ref().map_or(st, |a| a.status);
             let head = &mut self.gw_body;
             head.clear();
             head.extend_from_slice(b"HTTP/1.1 ");
@@ -451,12 +463,20 @@ impl Conn {
                 head.extend_from_slice(value);
                 head.extend_from_slice(b"\r\n");
             }
-            if rule.is_some() {
-                head.extend_from_slice(b"Content-Type: application/json\r\n");
+            if let Some(r) = rule {
+                head.extend_from_slice(b"Content-Type: ");
+                head.extend_from_slice(transcode::content_type(r));
+                head.extend_from_slice(b"\r\n");
             }
-            if let Some((_, json)) = &json {
+            if let Some(a) = &json {
+                for (name, value) in &a.fields {
+                    head.extend_from_slice(name.as_bytes());
+                    head.extend_from_slice(b": ");
+                    head.extend_from_slice(value.as_bytes());
+                    head.extend_from_slice(b"\r\n");
+                }
                 head.extend_from_slice(b"Content-Length: ");
-                push_u64(head, json.len() as u64);
+                push_u64(head, a.body.len() as u64);
                 head.extend_from_slice(b"\r\n\r\n");
             } else if end {
                 head.extend_from_slice(b"Content-Length: 0\r\n\r\n");
@@ -484,7 +504,7 @@ impl Conn {
             let mut rd = Chunked {
                 body,
                 done: end || json.is_some(),
-                pending: json.map(|(_, json)| json).unwrap_or_default(),
+                pending: json.map(|a| a.body).unwrap_or_default(),
                 at: 0,
                 trailers: false,
                 web: web.map(|(w, _)| w),

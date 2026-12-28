@@ -9,11 +9,38 @@ use prost_reflect::{
     DescriptorPool, DeserializeOptions, DynamicMessage, FieldDescriptor, Kind, MessageDescriptor,
     MethodDescriptor, SerializeOptions, Value,
 };
+use proxelo_api::snapshot::v1 as pb;
 use serde_json::{Map, Value as Json};
 
 #[derive(Debug, Clone)]
 pub struct Transcoder {
     rules: Vec<Rule>,
+    /// A request no rule matches goes on as it came.
+    pub pass_unmatched: bool,
+    /// The query parameters to ignore; `None` ignores every unknown one.
+    ignored_query: Option<Vec<String>>,
+}
+
+/// How answers become JSON.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    pub omit_defaults: bool,
+    pub enums_as_ints: bool,
+    pub proto_names: bool,
+    pub stream: StreamStyle,
+    /// Errors keep their gRPC headers and have no body.
+    pub plain_errors: bool,
+}
+
+/// How the messages of a server stream are sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StreamStyle {
+    /// Lines of `{"result": ...}`, then `{"error": ...}` for a failure.
+    #[default]
+    Results,
+    Array,
+    Lines,
+    Events,
 }
 
 /// One HTTP binding of a method.
@@ -30,6 +57,7 @@ pub struct Rule {
     input: MessageDescriptor,
     output: MessageDescriptor,
     pub server_streaming: bool,
+    pub options: Options,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,12 +90,19 @@ enum Body {
 pub struct Matched<'a> {
     pub rule: &'a Rule,
     vars: Vec<(&'a [FieldDescriptor], String)>,
+    /// The query has a parameter that is refused.
+    pub unknown_query: bool,
 }
 
 impl Transcoder {
     /// From a serialized `FileDescriptorSet` with its imports, for the
     /// methods of `services`, or of every service when there are none.
     pub fn build(descriptors: &[u8], services: &[String]) -> Result<Self, String> {
+        Self::with_rules(descriptors, services, false)
+    }
+
+    /// With `auto`, methods without a rule are served by their gRPC path.
+    fn with_rules(descriptors: &[u8], services: &[String], auto: bool) -> Result<Self, String> {
         let pool = DescriptorPool::decode(descriptors).map_err(|e| e.to_string())?;
         let mut rules = Vec::new();
         let chosen: Vec<_> = if services.is_empty() {
@@ -83,11 +118,13 @@ impl Transcoder {
         };
         let http = pool.get_extension_by_name("google.api.http");
         for method in chosen.iter().flat_map(|s| s.methods()) {
-            let Some(http) = &http else { break };
             let options = method.options();
-            if !options.has_extension(http) {
+            let Some(http) = http.as_ref().filter(|h| options.has_extension(h)) else {
+                if auto && !method.is_client_streaming() {
+                    rules.push(Rule::auto(&method));
+                }
                 continue;
-            }
+            };
             let value = options.get_extension(http);
             let Some(rule) = value.as_message() else {
                 continue;
@@ -101,12 +138,38 @@ impl Transcoder {
         if rules.is_empty() {
             return Err("no method has a google.api.http rule".into());
         }
-        Ok(Self { rules })
+        Ok(Self {
+            rules,
+            pass_unmatched: false,
+            ignored_query: None,
+        })
+    }
+
+    pub(crate) fn from_snapshot(t: &pb::GrpcTranscoder) -> Result<Self, String> {
+        let options = Options {
+            omit_defaults: t.omit_defaults,
+            enums_as_ints: t.enums_as_ints,
+            proto_names: t.proto_names,
+            stream: match t.stream() {
+                pb::TranscoderStream::Unspecified => StreamStyle::Results,
+                pb::TranscoderStream::Array => StreamStyle::Array,
+                pb::TranscoderStream::Lines => StreamStyle::Lines,
+                pb::TranscoderStream::Events => StreamStyle::Events,
+            },
+            plain_errors: t.plain_errors,
+        };
+        let mut out = Self::with_rules(&t.descriptors, &t.services, t.auto_mapping)?;
+        out.pass_unmatched = t.pass_unmatched;
+        out.ignored_query = t.strict_query.then(|| t.ignored_query.clone());
+        for r in &mut out.rules {
+            r.options = options;
+        }
+        Ok(out)
     }
 
     /// The rule for a request; literal segments win over `*`, and `*` over
     /// `**`. `path` is decoded.
-    pub fn find(&self, http_method: &[u8], path: &[u8]) -> Option<Matched<'_>> {
+    pub fn find(&self, http_method: &[u8], path: &[u8], query: &[u8]) -> Option<Matched<'_>> {
         let path = std::str::from_utf8(path).ok()?.strip_prefix('/')?;
         self.rules
             .iter()
@@ -115,7 +178,15 @@ impl Transcoder {
             // The first of equals, as max_by_key takes the last.
             .rev()
             .max_by_key(|(r, _)| r.rank())
-            .map(|(rule, vars)| Matched { rule, vars })
+            .map(|(rule, vars)| Matched {
+                rule,
+                vars,
+                unknown_query: self.ignored_query.as_ref().is_some_and(|ignored| {
+                    form(query).into_iter().any(|(name, _)| {
+                        !ignored.contains(&name) && resolve(&rule.input, &name).is_none()
+                    })
+                }),
+            })
     }
 }
 
@@ -176,7 +247,29 @@ impl Rule {
             input,
             output,
             server_streaming: method.is_server_streaming(),
+            options: Options::default(),
         })
+    }
+
+    /// `POST /package.Service/Method` with the message as the body.
+    fn auto(method: &MethodDescriptor) -> Self {
+        let service = method.parent_service().full_name().to_owned();
+        Self {
+            http_method: "POST".into(),
+            path: format!("/{service}/{}", method.name()),
+            segments: vec![
+                Segment::Literal(service),
+                Segment::Literal(method.name().into()),
+            ],
+            verb: String::new(),
+            vars: Vec::new(),
+            body: Body::All,
+            response_body: None,
+            input: method.input(),
+            output: method.output(),
+            server_streaming: method.is_server_streaming(),
+            options: Options::default(),
+        }
     }
 
     /// Ordered as the more specific is greater.
@@ -272,13 +365,20 @@ impl Rule {
     /// The JSON of a response message; `None` when it does not decode.
     pub fn response(&self, message: &[u8]) -> Option<Vec<u8>> {
         let m = DynamicMessage::decode(self.output.clone(), message).ok()?;
-        let options = SerializeOptions::new().skip_default_fields(false);
+        let options = SerializeOptions::new()
+            .skip_default_fields(self.options.omit_defaults)
+            .use_enum_numbers(self.options.enums_as_ints)
+            .use_proto_field_name(self.options.proto_names);
         let mut v = m
             .serialize_with_options(serde_json::value::Serializer, &options)
             .ok()?;
         if let Some(f) = &self.response_body {
             v = v
-                .get_mut(f.json_name())
+                .get_mut(if self.options.proto_names {
+                    f.name()
+                } else {
+                    f.json_name()
+                })
                 .map(Json::take)
                 .unwrap_or(Json::Null);
         }

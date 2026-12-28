@@ -27,7 +27,7 @@ fn message(name: &str) -> prost_reflect::MessageDescriptor {
 /// The method's path and the request message as JSON without defaults.
 fn call(method: &str, path: &str, query: &str, body: &str) -> Option<(String, Value)> {
     let t = Transcoder::build(&descriptors(), &[]).unwrap();
-    let m = t.find(method.as_bytes(), path.as_bytes())?;
+    let m = t.find(method.as_bytes(), path.as_bytes(), b"")?;
     let bytes = m.request(query.as_bytes(), body.as_bytes())?;
     let input = match m.rule.path.rsplit('/').next().unwrap() {
         "GetBook" | "GetSpecial" | "Watch" => "GetBookRequest",
@@ -124,7 +124,7 @@ fn refused() {
     ] {
         let t = Transcoder::build(&descriptors(), &[]).unwrap();
         assert!(
-            t.find(method.as_bytes(), path.as_bytes()).is_none(),
+            t.find(method.as_bytes(), path.as_bytes(), b"").is_none(),
             "{method} {path}"
         );
     }
@@ -160,13 +160,13 @@ fn responses() {
     let json = |b: Vec<u8>| serde_json::from_slice::<Value>(&b).unwrap();
     // Defaults are printed, 64-bit numbers are strings.
     let full = json!({"name": "n", "pageTitle": "", "pages": "7", "genre": "GENRE_UNSPECIFIED"});
-    let rule = t.find(b"GET", b"/v1/watch/n").unwrap().rule;
+    let rule = t.find(b"GET", b"/v1/watch/n", b"").unwrap().rule;
     assert!(rule.server_streaming);
     let book = parse("library.v1.Book", json!({"name": "n", "pages": 7}));
     assert_eq!(json(rule.response(&book).unwrap()), full);
     assert_eq!(rule.response(b"\xff"), None);
 
-    let rule = t.find(b"GET", b"/v1/shelves/1/books").unwrap().rule;
+    let rule = t.find(b"GET", b"/v1/shelves/1/books", b"").unwrap().rule;
     let books = parse(
         "library.v1.ListBooksResponse",
         json!({"books": [{"name": "n", "pages": 7}]}),

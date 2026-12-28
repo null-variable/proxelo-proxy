@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use bytes::Bytes;
 use proxelo_api::snapshot::v1::{
     self as ir, Action, GrpcAction, GrpcTranscoder, HostMatch, Listener, PathMatch, ProxyAction,
-    Route, Site, Target, Upstream, action, host_match, path_match,
+    Route, Site, Target, TranscoderStream, Upstream, action, host_match, path_match,
 };
 use proxelo_server::{Listeners, Server};
 use proxelo_snapshot::Runtime;
@@ -87,7 +87,7 @@ fn library(rt: &tokio::runtime::Handle) -> SocketAddr {
     addr
 }
 
-fn start(rt: &tokio::runtime::Handle) -> SocketAddr {
+fn start(rt: &tokio::runtime::Handle, options: GrpcTranscoder) -> SocketAddr {
     let protos = concat!(env!("CARGO_MANIFEST_DIR"), "/../snapshot/tests/protos");
     let mut c = protox::Compiler::new([protos]).unwrap();
     c.include_imports(true).open_file("library.proto").unwrap();
@@ -116,6 +116,7 @@ fn start(rt: &tokio::runtime::Handle) -> SocketAddr {
                         transcoder: Some(GrpcTranscoder {
                             descriptors: c.encode_file_descriptor_set(),
                             services: vec!["library.v1.Library".into()],
+                            ..options
                         }),
                     })),
                 }),
@@ -162,7 +163,7 @@ fn transcoding() {
         .enable_all()
         .build()
         .unwrap();
-    let addr = start(workers.handle());
+    let addr = start(workers.handle(), GrpcTranscoder::default());
     workers.block_on(async {
         let hs = "Accept: application/json\r\nX-User: u\r\n";
         let (head, body) = call(addr, "GET /v1/shelves/1/books/a%20b?x=1", hs, "").await;
@@ -238,4 +239,112 @@ fn transcoding() {
         );
         assert!(body.contains("grpc-status: 0"), "{body}");
     });
+}
+
+/// The answers with the options of Envoy's filter.
+#[test]
+fn options() {
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let with = |stream: TranscoderStream| {
+        start(
+            workers.handle(),
+            GrpcTranscoder {
+                pass_unmatched: true,
+                omit_defaults: true,
+                proto_names: true,
+                plain_errors: true,
+                strict_query: true,
+                ignored_query: vec!["key".into()],
+                auto_mapping: true,
+                stream: stream as i32,
+                ..Default::default()
+            },
+        )
+    };
+    let array = with(TranscoderStream::Array);
+    let lines = with(TranscoderStream::Lines);
+    let events = with(TranscoderStream::Events);
+    workers.block_on(async {
+        // Default values are left out, and names are the proto's.
+        let ct = "Content-Type: application/json\r\n";
+        let line = "POST /v1/shelves/1/books/2:archive";
+        let (_, body) = call(array, line, ct, r#"{"pageTitle":"t"}"#).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"name": "shelves/1/books/2", "page_title": "t"})
+        );
+
+        // An error keeps its gRPC headers, from the head or the trailers.
+        let (head, body) = call(array, "GET /v1/shelves/1/books/denied", "", "").await;
+        assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+        assert!(head.contains("grpc-status: 7\r\n"), "{head}");
+        assert!(head.contains("grpc-message: not%20yours\r\n"), "{head}");
+        assert_eq!(body, "");
+        let (head, body) = call(array, "GET /v1/shelves/1/books/missing", "", "").await;
+        assert!(head.starts_with("HTTP/1.1 404 "), "{head}");
+        assert!(head.contains("grpc-status: 5\r\n"), "{head}");
+        assert_eq!(body, "");
+
+        // A request without a rule reaches the upstream as it is.
+        let (head, _) = call(array, "GET /v1/nothing", "", "").await;
+        assert!(head.contains("x-got: GET /v1/nothing "), "{head}");
+
+        // Nor does one with a query parameter the message lacks.
+        let line = "GET /v1/shelves/1/books/2?key=1&shelf=2";
+        let (head, _) = call(array, line, "", "").await;
+        assert!(head.contains("x-got: GET /v1/shelves/1/"), "{head}");
+        let line = "GET /v1/shelves/1/books/2?key=1";
+        let (head, _) = call(array, line, "", "").await;
+        assert!(head.contains("x-got: POST /library.v1."), "{head}");
+
+        // A method without a rule is served by its gRPC path.
+        let line = "POST /library.v1.Library/Hidden";
+        let (head, body) = call(array, line, ct, r#"{"name":"h"}"#).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert_eq!(body, r#"{"name":"h"}"#);
+
+        let book = r#"{"name":"b"}"#;
+        for (addr, kind, want) in [
+            (
+                array,
+                "application/json",
+                vec![format!("[{book}"), format!(",{book}"), "]".into()],
+            ),
+            (lines, "application/json", vec![format!("{book}\n{book}\n")]),
+            (
+                events,
+                "text/event-stream",
+                vec![format!("data: {book}\n\ndata: {book}\n\n")],
+            ),
+        ] {
+            let (head, body) = call(addr, "GET /v1/watch/b", "", "").await;
+            assert!(
+                head.contains(&format!("Content-Type: {kind}\r\n")),
+                "{head}"
+            );
+            // Without the chunk sizes, which depend on the reads.
+            let data = dechunked(&body);
+            assert_eq!(data, want.concat(), "{body}");
+            assert!(body.contains("grpc-status: 0\r\n"), "{body}");
+        }
+    });
+}
+
+/// The data of a chunked body.
+fn dechunked(mut body: &str) -> String {
+    let mut out = String::new();
+    while let Some((size, rest)) = body.split_once("\r\n") {
+        let n = usize::from_str_radix(size, 16).unwrap();
+        if n == 0 {
+            break;
+        }
+        out.push_str(&rest[..n]);
+        body = &rest[n + 2..];
+    }
+    out
 }

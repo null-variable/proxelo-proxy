@@ -5,8 +5,8 @@
 use std::time::Duration;
 
 use h2::RecvStream;
-use http::HeaderMap;
-use proxelo_snapshot::TranscodeRule;
+use http::{HeaderMap, HeaderValue};
+use proxelo_snapshot::{StreamStyle, TranscodeRule};
 use tokio::time::timeout;
 
 /// The longest response message; it is held in memory.
@@ -94,10 +94,12 @@ fn message(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, ()> {
     Ok(Some(m))
 }
 
-/// A server stream as lines of `{"result": ...}`.
+/// A server stream in the rule's [`StreamStyle`].
 pub(crate) struct Lines<'a> {
     rule: &'a TranscodeRule,
     buf: Vec<u8>,
+    /// A message was sent.
+    begun: bool,
 }
 
 impl<'a> Lines<'a> {
@@ -105,6 +107,7 @@ impl<'a> Lines<'a> {
         Self {
             rule,
             buf: Vec::new(),
+            begun: false,
         }
     }
 
@@ -113,32 +116,70 @@ impl<'a> Lines<'a> {
         self.buf.extend_from_slice(data);
         let mut out = Vec::new();
         while let Some(m) = message(&mut self.buf)? {
-            out.extend_from_slice(b"{\"result\":");
+            let (before, after) = match self.rule.options.stream {
+                StreamStyle::Results => (&b"{\"result\":"[..], &b"}\n"[..]),
+                StreamStyle::Array if self.begun => (&b","[..], &b""[..]),
+                StreamStyle::Array => (&b"["[..], &b""[..]),
+                StreamStyle::Lines => (&b""[..], &b"\n"[..]),
+                StreamStyle::Events => (&b"data: "[..], &b"\n\n"[..]),
+            };
+            out.extend_from_slice(before);
             out.extend_from_slice(&self.rule.response(&m).ok_or(())?);
-            out.extend_from_slice(b"}\n");
+            out.extend_from_slice(after);
+            self.begun = true;
         }
         Ok(out)
     }
 
-    /// What follows the last message: nothing for OK. `Err` for a stream
-    /// cut off inside a message or without a status.
+    /// What follows the last message. `Err` for a stream cut off inside a
+    /// message or without a status.
     pub fn end(&self, trailers: &HeaderMap) -> Result<Vec<u8>, ()> {
         match Status::of(trailers).ok_or(())? {
-            Some(s) => Ok(s.line()),
-            None if self.buf.is_empty() => Ok(Vec::new()),
-            None => Err(()),
+            None if !self.buf.is_empty() => Err(()),
+            Some(s) if self.rule.options.stream == StreamStyle::Results => Ok(s.line()),
+            _ => Ok(self.close().to_vec()),
         }
+    }
+
+    fn close(&self) -> &'static [u8] {
+        match self.rule.options.stream {
+            StreamStyle::Array if self.begun => b"]",
+            StreamStyle::Array => b"[]",
+            _ => b"",
+        }
+    }
+
+    /// The gRPC status goes in the trailers: the body does not tell it.
+    pub fn status_in_trailers(&self) -> bool {
+        self.rule.options.stream != StreamStyle::Results
     }
 }
 
-/// Reads a unary answer: its HTTP status and JSON. `Err` carries the status
+/// The answer to a call that is not streamed.
+pub(crate) struct Answer {
+    pub status: u16,
+    pub body: Vec<u8>,
+    /// The gRPC status, for a rule with `plain_errors`.
+    pub fields: Vec<(&'static str, HeaderValue)>,
+}
+
+/// The type of a rule's answers.
+pub(crate) fn content_type(rule: &TranscodeRule) -> &'static [u8] {
+    if rule.server_streaming && rule.options.stream == StreamStyle::Events {
+        b"text/event-stream"
+    } else {
+        b"application/json"
+    }
+}
+
+/// Reads a unary answer, or that of a stream without messages. `Err` carries the status
 /// to answer when it is not a whole gRPC answer.
 pub(crate) async fn unary(
     rule: &TranscodeRule,
     head: &HeaderMap,
     body: &mut RecvStream,
     read_timeout: Duration,
-) -> Result<(u16, Vec<u8>), u16> {
+) -> Result<Answer, u16> {
     let mut buf = Vec::new();
     while let Some(data) = timeout(read_timeout, body.data())
         .await
@@ -155,12 +196,33 @@ pub(crate) async fn unary(
         .await
         .map_err(|_| 504u16)?
         .map_err(|_| 502u16)?;
-    let status = trailers.as_ref().and_then(Status::of);
-    if let Some(s) = status.or_else(|| Status::of(head)).ok_or(502u16)? {
-        return Ok((s.http(), s.json()));
+    let from = trailers
+        .as_ref()
+        .filter(|t| Status::of(t).is_some())
+        .unwrap_or(head);
+    let answer = |status, body| Answer {
+        status,
+        body,
+        fields: Vec::new(),
+    };
+    if let Some(s) = Status::of(from).ok_or(502u16)? {
+        if !rule.options.plain_errors {
+            return Ok(answer(s.http(), s.json()));
+        }
+        let field = |n| from.get(n).map(|v| (n, v.clone()));
+        return Ok(Answer {
+            fields: ["grpc-status", "grpc-message"]
+                .into_iter()
+                .filter_map(field)
+                .collect(),
+            ..answer(s.http(), Vec::new())
+        });
+    }
+    if rule.server_streaming && buf.is_empty() {
+        return Ok(answer(200, Lines::new(rule).close().to_vec()));
     }
     let m = message(&mut buf).ok().flatten().ok_or(502u16)?;
-    Ok((200, rule.response(&m).ok_or(502u16)?))
+    Ok(answer(200, rule.response(&m).ok_or(502u16)?))
 }
 
 /// Request headers about the client's JSON body, or gRPC compression, which
