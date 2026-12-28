@@ -605,7 +605,7 @@ impl Conn {
         if !ops.is_empty() || !self.x.auth_resp.is_empty() {
             let mut lines = std::mem::take(&mut self.out);
             lines.clear();
-            headers::request(&mut self.x, ops, &mut lines);
+            headers::request(&mut self.x, ops, None, &mut lines);
             lines.extend_from_slice(&self.x.auth_resp);
             for line in lines.split(|&c| c == b'\n') {
                 let line = line.strip_suffix(b"\r").unwrap_or(line);

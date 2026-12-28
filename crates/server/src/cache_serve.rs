@@ -446,7 +446,7 @@ impl Conn {
         let modified = e
             .header(b"last-modified")
             .and_then(crate::headers::http_secs);
-        self.extra(ops, status, modified);
+        self.extra_stored(ops, status, modified, &e.head);
         let mut kept = Vec::new();
         for line in e.head.split_inclusive(|&c| c == b'\n') {
             let Some(i) = line.iter().position(|&c| c == b':') else {
@@ -772,7 +772,7 @@ impl Conn {
         let modified = e
             .header(b"last-modified")
             .and_then(crate::headers::http_secs);
-        self.extra(ops, status, modified);
+        self.extra_stored(ops, status, modified, &e.head);
         let ops_extra = std::mem::take(&mut self.x.resp_extra);
         let out = &mut self.out;
         out.clear();

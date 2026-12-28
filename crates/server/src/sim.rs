@@ -270,7 +270,7 @@ pub fn simulate(rt: &Runtime, r: &HttpRequest) -> SimResult {
         } else {
             out.status as u16
         };
-        crate::headers::response(&mut x, ops, status, None);
+        crate::headers::response(&mut x, ops, status, None, |_| false);
         out.response_headers = hdr(&x.resp_extra);
     }
     if out.kind == Kind::Proxy as i32
@@ -278,7 +278,7 @@ pub fn simulate(rt: &Runtime, r: &HttpRequest) -> SimResult {
         && !r.request_headers.is_empty()
     {
         let mut b = Vec::new();
-        crate::headers::request(&mut x, &r.request_headers, &mut b);
+        crate::headers::request(&mut x, &r.request_headers, None, &mut b);
         out.request_headers = hdr(&b);
     }
     out.uri = text(&x.path);

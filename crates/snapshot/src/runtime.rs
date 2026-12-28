@@ -1,6 +1,7 @@
 //! The runtime form of a snapshot: lookup structures the request path reads
 //! without parsing, hashing strings into new allocations or resolving names.
 
+pub use proxelo_api::snapshot::v1::header_value::When as HeaderWhen;
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -476,6 +477,19 @@ pub struct HeaderValue {
     pub name: Box<[u8]>,
     pub value: Template,
     pub always: bool,
+    pub when: HeaderWhen,
+}
+
+impl HeaderValue {
+    /// Whether it is sent, given whether the original message has a header
+    /// of its name.
+    pub fn applies(&self, has: impl FnOnce() -> bool) -> bool {
+        match self.when {
+            HeaderWhen::Unspecified => true,
+            HeaderWhen::Absent => !has(),
+            HeaderWhen::Present => has(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -3117,6 +3131,8 @@ impl SiteBuilder<'_> {
                     name: h.name.as_bytes().into(),
                     value: self.template(&h.value, &format!("{at}[{i}].value"))?,
                     always: h.always,
+                    when: HeaderWhen::try_from(h.when)
+                        .map_err(|_| self.err(format!("{at}[{i}].when"), "unknown condition"))?,
                 })
             })
             .collect()

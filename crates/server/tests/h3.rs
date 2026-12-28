@@ -555,6 +555,7 @@ async fn tls_responses_advertise_h3() {
             name: "alt-svc".into(),
             value: "h3=\":443\"; ma=60".into(),
             always: true,
+            ..Default::default()
         }],
         ..Default::default()
     };

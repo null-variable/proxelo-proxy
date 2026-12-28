@@ -312,6 +312,7 @@ async fn response_trailers() {
         name: "X-T".into(),
         value: "$uri".into(),
         always: false,
+        ..Default::default()
     };
     let (mut send, _conn) = connect(start_with(up, 0, vec![trailer], None)).await;
     send = send.ready().await.unwrap();
@@ -338,6 +339,7 @@ async fn variables_name_http2() {
         name: "X-T".into(),
         value: "$request|$server_protocol|$http2|$http_connection|".into(),
         always: false,
+        ..Default::default()
     };
     let (mut send, _conn) = connect(start_with(up, 0, vec![trailer], None)).await;
     send = send.ready().await.unwrap();

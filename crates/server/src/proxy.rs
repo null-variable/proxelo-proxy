@@ -813,7 +813,12 @@ impl Conn {
     ) {
         let ops = &route.response_headers;
         let edits = route.edits.as_deref();
-        headers::response(&mut self.x, ops, 101, None);
+        let (resp, data) = (&self.resp, &self.ubuf.data);
+        headers::response(&mut self.x, ops, 101, None, |n| {
+            resp.headers
+                .iter()
+                .any(|h| h.name.get(data).eq_ignore_ascii_case(n))
+        });
         let mut out = std::mem::take(&mut self.out);
         out.clear();
         reply::start(
@@ -979,7 +984,8 @@ impl Conn {
             }
         }
         if !ops.is_empty() {
-            headers::request(&mut self.x, ops, &mut out);
+            let now = wasm.as_ref().map(|(_, now)| now);
+            headers::request(&mut self.x, ops, now, &mut out);
         }
         if let Some((before, now)) = &wasm {
             crate::wasm::push_added(&mut out, now, before);
@@ -1320,7 +1326,14 @@ impl Conn {
                     .eq_ignore_ascii_case(b"last-modified")
             })
             .and_then(|h| crate::headers::http_secs(h.value.get(&self.ubuf.data)));
-        headers::response(&mut self.x, ops, status, modified);
+        let (resp, data) = (&self.resp, &self.ubuf.data);
+        headers::response(&mut self.x, ops, status, modified, |n| match &wasm {
+            Some((_, now)) => now.iter().any(|(k, _)| k.eq_ignore_ascii_case(n)),
+            None => resp
+                .headers
+                .iter()
+                .any(|h| h.name.get(data).eq_ignore_ascii_case(n)),
+        });
         let mut plan = self.filter_plan(status, mode);
         // Compression, gunzip or a filter that changes the body changes its
         // framing: it goes out chunked to HTTP/1.1 clients and ends with the

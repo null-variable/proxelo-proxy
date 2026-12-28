@@ -1875,6 +1875,7 @@ fn server_header_rules() {
                 name: "Server".into(),
                 value: "mine".into(),
                 always,
+                ..Default::default()
             }],
             ..Default::default()
         })
@@ -1941,6 +1942,7 @@ fn server_header_rules() {
         name: "X-Uri".into(),
         value: "[$request_uri$arg_a$http_x]".into(),
         always: true,
+        ..Default::default()
     });
     snap.sites[0].response_headers = Some(ops);
     snap.listeners[0].address = common::free_addr().to_string();
@@ -3671,6 +3673,7 @@ fn response_trailers() {
         name: name.into(),
         value: value.into(),
         always,
+        ..Default::default()
     };
     let ret = |path: &str, status: u32, text: &str| {
         route(
@@ -4643,6 +4646,7 @@ fn image_filter_like_nginx() {
             name: "X-Kept".into(),
             value: "yes".into(),
             always: false,
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -5502,6 +5506,7 @@ fn cors() {
             name: "Access-Control-Allow-Origin".into(),
             value: "*".into(),
             always: true,
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -5690,6 +5695,7 @@ fn unsent_set_keeps_the_upstream_header() {
             name: "X-A".into(),
             value: "mine".into(),
             always: false,
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -5705,4 +5711,68 @@ fn unsent_set_keeps_the_upstream_header() {
         missing.contains("x-a: up") && !missing.contains("x-a: mine"),
         "{missing}"
     );
+}
+
+/// Headers sent only without, or only with, one of their name in the
+/// original message, and a literal '$'.
+#[test]
+fn headers_by_presence() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut raw = Vec::new();
+            let mut b = [0; 4096];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => raw.extend_from_slice(&b[..n]),
+                    _ => break,
+                }
+            }
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nX-Has: up\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                raw.len()
+            );
+            let _ = s.write_all(&raw);
+        }
+    });
+    let ops = || {
+        let h = |name: &str, when| ir::HeaderValue {
+            name: name.into(),
+            value: "$$mine".into(),
+            when: when as i32,
+            ..Default::default()
+        };
+        use ir::header_value::When::{Absent, Present};
+        Some(ir::HeaderOps {
+            add: vec![h("X-Has", Absent), h("X-New", Absent)],
+            ..Default::default()
+        })
+        .map(|mut o| {
+            // Replacing one that is there takes the original away.
+            o.set = vec![h("X-Old", Present)];
+            o
+        })
+    };
+    let mut r = route(path_match::Kind::Prefix, "/", proxy(0));
+    r.request_headers = ops();
+    r.response_headers = ops();
+    let (_, addr) = start(&snapshot(vec![r], vec![upstream(&[up], 0)]));
+    let (head, body) = get(
+        addr,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nX-Has: up\r\nX-Old: up\r\n\r\n",
+    );
+    let head = head.to_ascii_lowercase();
+    let body = String::from_utf8(body).unwrap().to_ascii_lowercase();
+    for m in [&head, &body] {
+        assert!(m.contains("x-has: up") && !m.contains("x-has: $"), "{m}");
+        assert!(m.contains("x-new: $mine"), "{m}");
+    }
+    assert!(
+        body.contains("x-old: $mine") && !body.contains("x-old: up"),
+        "{body}"
+    );
+    assert!(!head.contains("x-old"), "{head}");
 }

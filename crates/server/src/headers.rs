@@ -97,7 +97,14 @@ pub(crate) fn clears_server(ops: &HeaderOps, any: bool) -> bool {
 /// Expands the set and add lines of `ops` and the expires lines for a
 /// response with `status` into `x.resp_extra`. `modified` is the response's
 /// Last-Modified in seconds since the epoch, if it has one.
-pub(crate) fn response(x: &mut Exchange, ops: &HeaderOps, status: u16, modified: Option<u64>) {
+/// `has` tells whether the original response has a header of a name.
+pub(crate) fn response(
+    x: &mut Exchange,
+    ops: &HeaderOps,
+    status: u16,
+    modified: Option<u64>,
+    has: impl Fn(&[u8]) -> bool,
+) {
     x.trailer_status = if trailing(x, status) { status } else { 0 };
     if ops.is_empty() && x.http.expires == Expires::Off {
         x.no_server = false;
@@ -120,7 +127,7 @@ pub(crate) fn response(x: &mut Exchange, ops: &HeaderOps, status: u16, modified:
     // nginx's headers filter: expires first, main requests only.
     x.expires_sent = any && !x.is_sub() && expires(x, modified, &mut out);
     for h in ops.set.iter().chain(ops.add.iter()) {
-        if (any || h.always) && !x.replaces(&h.name) {
+        if (any || h.always) && !x.replaces(&h.name) && h.applies(|| has(&h.name)) {
             push(x, &mut out, h);
         }
     }
@@ -237,9 +244,21 @@ fn next_time(secs: i64, now: i64) -> i64 {
 }
 
 /// Appends the set and add lines of `ops` for the upstream request to `out`.
-/// The caller leaves out the original headers `ops.drops`.
-pub(crate) fn request(x: &mut Exchange, ops: &HeaderOps, out: &mut Vec<u8>) {
+/// The caller leaves out the original headers `ops.drops`. `now` are the
+/// request's headers when plugins changed them.
+pub(crate) fn request(
+    x: &mut Exchange,
+    ops: &HeaderOps,
+    now: Option<&crate::wasm::Pairs>,
+    out: &mut Vec<u8>,
+) {
     for h in ops.set.iter().chain(ops.add.iter()) {
-        push(x, out, h);
+        let has = || match now {
+            Some(now) => now.iter().any(|(n, _)| n.eq_ignore_ascii_case(&h.name)),
+            None => x.request_header(&h.name).is_some(),
+        };
+        if h.applies(has) {
+            push(x, out, h);
+        }
     }
 }

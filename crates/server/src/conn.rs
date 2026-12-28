@@ -628,7 +628,7 @@ impl Conn {
         if let Some(Ok(Some(i))) = active.rt.listener(self.x.listener).map(|l| l.site(None)) {
             let site = &active.rt.sites[i as usize];
             self.x.http = std::sync::Arc::clone(&site.http);
-            headers::response(&mut self.x, &site.response_headers, wire, None);
+            headers::response(&mut self.x, &site.response_headers, wire, None, |_| false);
         }
         self.out.clear();
         reply::start(&mut self.out, self.x.server_tokens(), wire, b"");
@@ -1106,7 +1106,20 @@ impl Conn {
     /// Expands the configured response headers for `status`, for a
     /// response last modified at `modified` (seconds since the epoch).
     pub(crate) fn extra(&mut self, ops: &HeaderOps, status: u16, modified: Option<u64>) {
-        headers::response(&mut self.x, ops, status, modified);
+        headers::response(&mut self.x, ops, status, modified, |_| false);
+    }
+
+    /// [`extra`](Self::extra) for a stored response with the lines `head`.
+    pub(crate) fn extra_stored(
+        &mut self,
+        ops: &HeaderOps,
+        status: u16,
+        modified: Option<u64>,
+        head: &[u8],
+    ) {
+        headers::response(&mut self.x, ops, status, modified, |n| {
+            crate::compress::head_value(head, n).is_some()
+        });
     }
 
     /// Writes `out` and records what was sent, encoded when the response

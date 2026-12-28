@@ -295,6 +295,12 @@ impl Template {
                 continue;
             }
             i += 1;
+            // nginx has no way to write a '$'; it refuses "$$".
+            if b.get(i) == Some(&b'$') {
+                lit.push(b'$');
+                i += 1;
+                continue;
+            }
             let var = if let Some(&d) = b.get(i).filter(|c| c.is_ascii_digit()) {
                 // nginx takes one digit: "$10" is $1 followed by "0".
                 i += 1;
@@ -587,6 +593,15 @@ mod tests {
             ]
         );
         assert!(Template::parse("$bucket").is_err());
+    }
+
+    #[test]
+    fn literal_dollar() {
+        let t = Template::parse("a$$uri$$$uri").unwrap();
+        assert_eq!(
+            *t.parts,
+            [Part::Lit((*b"a$uri$").into()), Part::Var(Var::Uri)]
+        );
     }
 
     #[test]

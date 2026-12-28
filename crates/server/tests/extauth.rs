@@ -446,6 +446,7 @@ fn variables_from_the_answer() {
                     name: "X-Seen".into(),
                     value: "$seen".into(),
                     always: true,
+                    ..Default::default()
                 }],
                 ..Default::default()
             });
