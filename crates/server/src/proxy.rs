@@ -1294,9 +1294,18 @@ impl Conn {
         } else {
             self.resp.status
         };
-        let wasm = match self.wasm_response(status).await {
+        let held = match self.hold_body(up, mode, read_timeout).await {
+            Ok(h) => h,
+            Err(st) => return (self.page(st).await, false),
+        };
+        let wasm = match self.wasm_response(status, held).await {
             Ok(w) => w,
             Err(st) => return (self.page(st).await, false),
+        };
+        // A plugin may have changed the length.
+        let mode = match (mode, self.resp.body) {
+            (Mode::Length(_), Body::Length(n)) => Mode::Length(n),
+            _ => mode,
         };
         let ops = &route.response_headers;
         let edits = route.edits.as_deref();
@@ -1559,6 +1568,95 @@ impl Conn {
     }
 
     /// The response filters for the upstream response.
+    /// Reads the response body into the upstream buffer for the plugins that
+    /// take it. `None` when there is none, it is longer than they take or it
+    /// is a stream; what was read is then relayed as usual. `Err` is the
+    /// status to answer instead.
+    async fn hold_body<S: AsyncRead + Unpin>(
+        &mut self,
+        up: &mut S,
+        mode: Mode,
+        t: Duration,
+    ) -> Result<Option<crate::wasm::Held>, u16> {
+        let Some(max) = self.wasm_body_max() else {
+            return Ok(None);
+        };
+        let stream = self.resp.headers.iter().any(|h| {
+            let value = h.value.get(&self.ubuf.data);
+            let starts = |p: &[u8]| {
+                value
+                    .get(..p.len())
+                    .is_some_and(|v| v.eq_ignore_ascii_case(p))
+            };
+            h.name
+                .get(&self.ubuf.data)
+                .eq_ignore_ascii_case(b"content-type")
+                && (starts(b"text/event-stream") || starts(b"application/grpc"))
+        });
+        let unread = self.x.drop_upstream_body
+            || self
+                .fill
+                .as_deref()
+                .is_some_and(|f| f.head_only || f.silent);
+        match mode {
+            Mode::None | Mode::Length(0) => return Ok(None),
+            Mode::Length(n) if n > max => return Ok(None),
+            _ if stream || unread => return Ok(None),
+            _ => {}
+        }
+        let max = usize::try_from(max).unwrap_or(usize::MAX);
+        // Chunks may be mostly framing.
+        let most = max.saturating_mul(8).saturating_add(BODY_BUF);
+        let head = self.resp.head_len;
+        let mut held = crate::wasm::Held {
+            body: Vec::new(),
+            trailer: Vec::new(),
+            end: head,
+        };
+        let mut dec = ChunkedDecoder::new();
+        loop {
+            let data = &self.ubuf.data[held.end..self.ubuf.end];
+            let done = match mode {
+                Mode::Length(n) => {
+                    let take = data.len().min(n as usize - held.body.len());
+                    held.body.extend_from_slice(&data[..take]);
+                    held.end += take;
+                    held.body.len() as u64 == n
+                }
+                Mode::Chunked | Mode::Dechunk => {
+                    let (body, trailer) = (&mut held.body, &mut held.trailer);
+                    let take = dec
+                        .advance_full(
+                            data,
+                            |r| body.extend_from_slice(&data[r]),
+                            |c| trailer.push(c),
+                        )
+                        .map_err(|_| 502u16)?;
+                    held.end += take;
+                    dec.is_done()
+                }
+                _ => {
+                    held.body.extend_from_slice(data);
+                    held.end = self.ubuf.end;
+                    false
+                }
+            };
+            if held.body.len() > max || held.trailer.len() > HEAD_BUF || held.end - head > most {
+                return Ok(None);
+            }
+            if done {
+                return Ok(Some(held));
+            }
+            match self.read_upstream(up, usize::MAX, t).await {
+                Ok(0) if matches!(mode, Mode::Encode | Mode::Raw) => return Ok(Some(held)),
+                Ok(0) => return Err(502),
+                Ok(_) => {}
+                Err(Fail::UpstreamTimeout) => return Err(504),
+                Err(_) => return Err(502),
+            }
+        }
+    }
+
     fn filter_plan(&mut self, status: u16, mode: Mode) -> crate::filter::Plan {
         if self.x.filters.is_none() {
             return crate::filter::Plan::default();

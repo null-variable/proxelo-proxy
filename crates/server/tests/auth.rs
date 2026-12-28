@@ -635,6 +635,7 @@ fn wasm_phases() {
     wasm_start();
     wasm_wasi();
     wasm_http_call();
+    wasm_bodies();
     let token = format!("Bearer {}", sign(r#"{"sub":"u1"}"#));
     let modules: Vec<_> = [
         header_plugin("x-late", "1"),
@@ -925,4 +926,190 @@ fn wasm_http_call() {
     assert_eq!(run(vec![cluster(0)]), want("called"));
     assert_eq!(run(vec![cluster(1)]), want("failed"));
     assert_eq!(run(vec![]), want("refused"));
+}
+
+/// Answers with "got " and the request's body, framed as the path says.
+fn body_origin() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut raw = Vec::new();
+            let mut b = [0; 4096];
+            let body = loop {
+                let n = s.read(&mut b).unwrap_or(0);
+                raw.extend_from_slice(&b[..n]);
+                let text = String::from_utf8(raw.clone()).unwrap();
+                if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                    if head.contains("Transfer-Encoding: chunked") {
+                        if rest.ends_with("0\r\n\r\n") {
+                            break rest.replace("\r\n", "|");
+                        }
+                    } else {
+                        let lengths = header(head, "content-length");
+                        assert!(lengths.len() < 2, "{head}");
+                        let want = lengths.first().map_or(0, |v| v.parse().unwrap());
+                        assert!(rest.len() <= want, "{text}");
+                        if rest.len() == want {
+                            break rest.to_owned();
+                        }
+                    }
+                }
+                if n == 0 {
+                    break String::new();
+                }
+            };
+            let path = String::from_utf8(raw).unwrap();
+            let path = path.split(' ').nth(1).unwrap_or_default().to_owned();
+            let body = match path.as_str() {
+                "/big" => "b".repeat(200),
+                _ => format!("got {body}"),
+            };
+            let n = body.len();
+            let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n";
+            let _ = match path.as_str() {
+                "/chunked" => {
+                    let (a, z) = body.split_at(2);
+                    write!(
+                        s,
+                        "{head}Transfer-Encoding: chunked\r\n\r\n2\r\n{a}\r\n{:x}\r\n{z}\r\n0\r\n\r\n",
+                        z.len()
+                    )
+                }
+                "/close" => write!(s, "{head}\r\n{body}"),
+                "/events" => write!(
+                    s,
+                    "{head}Content-Type: text/event-stream\r\nContent-Length: {n}\r\n\r\n{body}"
+                ),
+                _ => write!(s, "{head}Content-Length: {n}\r\n\r\n{body}"),
+            };
+        }
+    });
+    addr
+}
+
+/// Plugins change request and response bodies of any framing, and the
+/// messages end where the changed bodies do.
+fn wasm_bodies() {
+    // Puts "<<" in front of a body, or with `size` replaces it.
+    let start = |size: u32, text: &str| {
+        let wat = format!(
+            r#"(module
+  (import "env" "proxy_set_buffer_bytes"
+    (func $set (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_remove_header_map_value"
+    (func $remove (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "{text}")
+  (data (i32.const 16) "content-length")
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 1024))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    (drop (call $remove (i32.const 0) (i32.const 16) (i32.const 14)))
+    (i32.const 0))
+  (func (export "proxy_on_request_body") (param i32 i32 i32) (result i32)
+    (drop (call $set (i32.const 0) (i32.const 0) (i32.const {size}) (i32.const 0) (i32.const {n})))
+    (i32.const 0))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32)
+    (drop (call $remove (i32.const 2) (i32.const 16) (i32.const 14)))
+    (i32.const 0))
+  (func (export "proxy_on_response_body") (param i32 i32 i32) (result i32)
+    (drop (call $set (i32.const 1) (i32.const 0) (i32.const {size}) (i32.const 0) (i32.const {n})))
+    (i32.const 0)))"#,
+            n = text.len(),
+        );
+        let bytes = wat::parse_str(wat).unwrap();
+        let sha256 = proxelo_snapshot::hex(&openssl::sha::sha256(&bytes));
+        proxelo_server::store_wasm_module(&sha256, &bytes).unwrap();
+        let mut route = answer(
+            "",
+            Access {
+                wasm: vec![ir::WasmFilter {
+                    name: "p".into(),
+                    request_body: true,
+                    response_body: true,
+                    max_body: 100,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        route.action = Some(Action {
+            kind: Some(action::Kind::Proxy(ir::ProxyAction {
+                upstream: 0,
+                ..Default::default()
+            })),
+        });
+        start_upstreams(
+            vec![route],
+            vec![ir::WasmModule { sha256 }],
+            vec![ir::Upstream {
+                targets: vec![ir::Target {
+                    address: body_origin().to_string(),
+                    weight: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        )
+    };
+    let talk = |addr: SocketAddr, raw: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    let post = |path: &str, body: &str, last: bool| {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n{}\r\n{body}",
+            body.len(),
+            if last { "Connection: close\r\n" } else { "" },
+        )
+    };
+    let addr = start(0, "<<");
+    let one = |path: &str| talk(addr, &post(path, "hi", true));
+
+    let r = one("/");
+    assert_eq!(header(&r, "content-length"), ["10"], "{r}");
+    assert!(r.ends_with("\r\n\r\n<<got <<hi"), "{r}");
+    let r = one("/chunked");
+    assert!(header(&r, "content-length").is_empty(), "{r}");
+    assert!(r.ends_with("\r\n\r\na\r\n<<got <<hi\r\n0\r\n\r\n"), "{r}");
+    let r = one("/close");
+    assert!(r.contains("<<got <<hi"), "{r}");
+    // Too long for the plugin, and a stream: neither is touched.
+    let r = one("/big");
+    assert_eq!(header(&r, "content-length"), ["200"], "{r}");
+    assert!(r.ends_with(&format!("\r\n\r\n{}", "b".repeat(200))), "{r}");
+    let r = one("/events");
+    assert!(r.ends_with("\r\n\r\ngot <<hi"), "{r}");
+
+    // What follows on the connection is still found.
+    let chunked = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n1\r\ny\r\n0\r\n\r\n";
+    let r = talk(
+        addr,
+        &format!(
+            "{}{chunked}{}",
+            post("/", "one", false),
+            post("/", "two", true)
+        ),
+    );
+    assert_eq!(r.matches("HTTP/1.1 200").count(), 3, "{r}");
+    for want in ["<<got <<one", "<<got <<xy", "<<got <<two"] {
+        assert!(r.contains(want), "{want}: {r}");
+    }
+
+    // Emptied both ways.
+    let r = talk(
+        start(1000, ""),
+        &format!("{}{}", post("/", "one", false), post("/", "two", true)),
+    );
+    assert_eq!(r.matches("HTTP/1.1 200").count(), 2, "{r}");
+    assert_eq!(header(&r, "content-length")[0], "0", "{r}");
+    assert!(!r.contains("got"), "{r}");
 }

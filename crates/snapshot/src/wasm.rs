@@ -45,6 +45,8 @@ pub struct WasmFilter {
     /// Buffer the request body up to this size for the plugin; `None`
     /// passes it through unseen.
     pub request_body: Option<u64>,
+    /// Largest response body handed to the plugin; `None`: none is.
+    pub response_body: Option<u64>,
     pub max_memory: u64,
     pub timeout_ms: u32,
     pub phase: WasmPhase,
@@ -90,6 +92,11 @@ pub(crate) fn filter(
     }
     let phase =
         WasmPhase::try_from(f.phase).map_err(|_| ("phase".into(), "unknown phase".into()))?;
+    let max_body = if f.max_body == 0 {
+        1024 * 1024
+    } else {
+        f.max_body
+    };
     Ok(WasmFilter {
         module: f.module,
         name: f.name.as_str().into(),
@@ -99,11 +106,8 @@ pub(crate) fn filter(
         root_id: f.root_id.as_str().into(),
         fail_open: f.fail_open,
         fail_late: f.fail_late,
-        request_body: f.request_body.then_some(if f.max_body == 0 {
-            1024 * 1024
-        } else {
-            f.max_body
-        }),
+        request_body: f.request_body.then_some(max_body),
+        response_body: f.response_body.then_some(max_body),
         max_memory: if f.max_memory == 0 {
             256 << 20
         } else {

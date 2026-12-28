@@ -435,3 +435,60 @@ fn variables_bypass_and_keep_out_of_the_cache() {
     assert_eq!(hits.load(Ordering::SeqCst), 2, "not stored");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A plugin that changes the body changes what is sent, not what is stored.
+#[test]
+fn stores_what_came_before_plugins() {
+    let bytes = wat::parse_str(
+        r#"(module
+  (import "env" "proxy_set_buffer_bytes"
+    (func $set (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "<<")
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 1024))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32) (i32.const 0))
+  (func (export "proxy_on_request_body") (param i32 i32 i32) (result i32) (i32.const 0))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32) (i32.const 0))
+  (func (export "proxy_on_response_body") (param i32 i32 i32) (result i32)
+    (drop (call $set (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2)))
+    (i32.const 0)))"#,
+    )
+    .unwrap();
+    let modules = dir("plugin-modules");
+    std::fs::create_dir_all(&modules).unwrap();
+    proxelo_server::set_wasm_dir(modules.clone().into());
+    let sha256 = proxelo_snapshot::hex(&openssl::sha::sha256(&bytes));
+    proxelo_server::store_wasm_module(&sha256, &bytes).unwrap();
+
+    let (up, hits) = backend("", "hello");
+    let d = dir("plugin");
+    let mut snap = snapshot(
+        &d,
+        up,
+        ir::Cache {
+            valid: valid(60),
+            ..Default::default()
+        },
+    );
+    snap.wasm_modules = vec![ir::WasmModule { sha256 }];
+    snap.sites[0].routes[0].access = Some(ir::Access {
+        wasm: vec![ir::WasmFilter {
+            name: "p".into(),
+            response_body: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let (addr, _s) = start(&snap);
+    let (h, b) = request(addr, "GET", "");
+    assert!(h.contains("Content-Length: 7"), "{h}");
+    assert_eq!(b, "<<hello");
+    let (h, b) = request(addr, "GET", "");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "second GET is a hit");
+    assert!(h.contains("Content-Length: 5"), "{h}");
+    assert_eq!(b, "hello");
+    let _ = std::fs::remove_dir_all(&modules);
+}

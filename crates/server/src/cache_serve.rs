@@ -40,13 +40,15 @@ pub(crate) struct Fill {
     /// A Range is answered from the response while it is stored: it has
     /// Accept-Ranges and its headers let it be stored.
     pub ranges: bool,
+    /// The entry has the whole body: what is sent is a plugin's.
+    pub teed: bool,
     took: Took,
 }
 
 impl Fill {
     /// Copies body bytes into the entry being stored.
     pub(crate) fn tee(&mut self, data: &[u8]) {
-        if data.is_empty() {
+        if data.is_empty() || self.teed {
             return;
         }
         if let Some(p) = &mut self.pending {
@@ -310,6 +312,7 @@ impl Conn {
             silent,
             head_only,
             ranges: false,
+            teed: false,
             took: Took::Relayed,
         }));
         let r = self.origin(active, o, route).await;

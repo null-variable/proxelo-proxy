@@ -373,6 +373,7 @@ struct Exports {
     request_headers: TypedFunc<(i32, i32, i32), i32>,
     request_body: TypedFunc<(i32, i32, i32), i32>,
     response_headers: TypedFunc<(i32, i32, i32), i32>,
+    response_body: Option<TypedFunc<(i32, i32, i32), i32>>,
     call_response: Option<CallResponse>,
     done: Option<TypedFunc<i32, i32>>,
     log: Option<TypedFunc<i32, ()>>,
@@ -403,6 +404,7 @@ pub(crate) struct Plugin {
     timeout_ticks: u64,
     pub fail_open: bool,
     pub request_body: Option<u64>,
+    pub response_body: Option<u64>,
     idle: Mutex<Vec<Vm>>,
 }
 
@@ -446,6 +448,7 @@ impl Plugin {
             timeout_ticks: (u64::from(f.timeout_ms) / TICK.as_millis() as u64).max(1),
             fail_open: f.fail_open,
             request_body: f.request_body,
+            response_body: f.response_body,
             idle: Mutex::new(Vec::new()),
         };
         if p.broken.is_none() {
@@ -728,13 +731,23 @@ impl Session {
         self.settle(r).await
     }
 
-    pub(crate) async fn response_headers(&mut self) -> Result<Step, Failed> {
+    pub(crate) async fn response_headers(&mut self, end: bool) -> Result<Step, Failed> {
         self.stream().resumed = false;
         let n = self.stream().response_headers.len() as i32;
         let r = self.call(|vm, id| {
             vm.ex
                 .response_headers
-                .call(&mut vm.store, (id as i32, n, 0))
+                .call(&mut vm.store, (id as i32, n, i32::from(end)))
+        });
+        self.settle(r).await
+    }
+
+    pub(crate) async fn response_body(&mut self) -> Result<Step, Failed> {
+        self.stream().resumed = false;
+        let n = self.stream().response_body.len() as i32;
+        let r = self.call(|vm, id| match &vm.ex.response_body {
+            Some(f) => f.call(&mut vm.store, (id as i32, n, 1)),
+            None => Ok(0),
         });
         self.settle(r).await
     }
@@ -779,6 +792,9 @@ fn exports(inst: &Instance, store: &mut Store<Host>) -> wasmtime::Result<Exports
         request_headers: inst.get_typed_func(&mut *store, "proxy_on_request_headers")?,
         request_body: inst.get_typed_func(&mut *store, "proxy_on_request_body")?,
         response_headers: inst.get_typed_func(&mut *store, "proxy_on_response_headers")?,
+        response_body: inst
+            .get_typed_func(&mut *store, "proxy_on_response_body")
+            .ok(),
         call_response: inst
             .get_typed_func(&mut *store, "proxy_on_http_call_response")
             .ok(),
@@ -1771,7 +1787,120 @@ fn replace_headers(x: &mut Exchange, before: &Pairs, now: &Pairs) {
     x.lookup_vals.fill(None);
 }
 
+/// An upstream response body read whole, still in the upstream buffer.
+pub(crate) struct Held {
+    pub body: Vec<u8>,
+    /// The trailer lines of a chunked one.
+    pub trailer: Vec<u8>,
+    /// Where its framed form ends in the buffer.
+    pub end: usize,
+}
+
+fn is_length(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"content-length") || name.eq_ignore_ascii_case(b"transfer-encoding")
+}
+
+/// The headers in `pairs` that frame the body.
+fn lengths(pairs: &Pairs) -> Pairs {
+    pairs
+        .iter()
+        .filter(|(n, _)| is_length(n))
+        .cloned()
+        .collect()
+}
+
+/// Makes `framing` the headers in `pairs` that frame the body: a plugin that
+/// removes or changes them must not decide where the message ends.
+fn set_lengths(pairs: &mut Pairs, framing: &Pairs) {
+    pairs.retain(|(n, _)| !is_length(n));
+    pairs.extend_from_slice(framing);
+}
+
+/// `body` as one chunk, with `trailer`.
+pub(crate) fn push_chunked(out: &mut Vec<u8>, body: &[u8], trailer: &[u8]) {
+    if !body.is_empty() {
+        push_hex(out, body.len() as u64);
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n");
+    out.extend_from_slice(trailer);
+    out.extend_from_slice(b"\r\n");
+}
+
 impl Conn {
+    /// Puts `new` where [`peek_body`](Self::peek_body) put `old`.
+    fn replace_body(&mut self, old: &[u8], new: &[u8]) {
+        let mut data = Vec::with_capacity(new.len() + 32 + self.buf.end);
+        let framed = if matches!(self.body, BodyLeft::Chunked(..)) {
+            let mut was = Vec::new();
+            push_chunked(&mut was, old, b"");
+            push_chunked(&mut data, new, b"");
+            was.len()
+        } else {
+            data.extend_from_slice(new);
+            let n = new.len() as u64;
+            self.body = if n == 0 {
+                BodyLeft::None
+            } else {
+                BodyLeft::Length(n)
+            };
+            self.x.req.body = Body::Length(n);
+            let mut headers = std::mem::take(&mut self.x.req.headers);
+            headers.retain(|h| h.kind != HeaderKind::ContentLength);
+            headers.push(
+                &mut self.x.head,
+                b"Content-Length",
+                n.to_string().as_bytes(),
+            );
+            self.x.req.headers = headers;
+            self.x.lookup_vals.fill(None);
+            old.len()
+        };
+        data.extend_from_slice(&self.buf.filled()[framed..]);
+        self.buf.end = data.len();
+        self.buf.data = data;
+    }
+
+    /// Puts `new` in the place of the body in `held`. The cache keeps the
+    /// one that came.
+    fn replace_held(&mut self, held: &Held, new: &[u8]) {
+        if let Some(f) = &mut self.fill {
+            f.tee(&held.body);
+            f.teed = true;
+        }
+        let mut data = self.ubuf.data[..self.resp.head_len].to_vec();
+        match self.resp.body {
+            Body::Length(_) => {
+                let n = new.len() as u64;
+                self.resp
+                    .headers
+                    .retain(|h| h.kind != HeaderKind::ContentLength);
+                // Behind the head, as part of what is dropped with it.
+                self.resp
+                    .headers
+                    .push(&mut data, b"Content-Length", n.to_string().as_bytes());
+                self.resp.head_len = data.len();
+                self.resp.body = Body::Length(n);
+                data.extend_from_slice(new);
+            }
+            Body::Chunked => push_chunked(&mut data, new, &held.trailer),
+            _ => data.extend_from_slice(new),
+        }
+        data.extend_from_slice(&self.ubuf.data[held.end..self.ubuf.end]);
+        self.ubuf.end = data.len();
+        self.ubuf.data = data;
+    }
+
+    /// The largest response body a plugin of this request takes.
+    pub(crate) fn wasm_body_max(&self) -> Option<u64> {
+        self.wasm
+            .iter()
+            .filter_map(|s| s.plugin.response_body)
+            .max()
+    }
+
     /// Runs the route's proxy-wasm filters of `phase` on the request head
     /// and, when a filter asks for it, the buffered body. `Err` is the status
     /// to answer; a filter's own response is kept in `wasm_local`.
@@ -1787,11 +1916,12 @@ impl Conn {
         }
         self.wasm_req = None;
         let max = plugins().filter_map(|p| p.request_body).max();
-        let body = match max {
+        let mut body = match max {
             Some(max) => self.peek_body(max).await?,
             None => None,
         };
-        let headers = request_pairs(&self.x);
+        let read = body.clone();
+        let mut headers = request_pairs(&self.x);
         let props = properties(&mut self.x);
         let mut current = headers.clone();
         for p in plugins() {
@@ -1803,17 +1933,20 @@ impl Conn {
             };
             let given = body
                 .as_ref()
-                .filter(|b| p.request_body.is_some_and(|m| b.len() as u64 <= m));
+                .is_some_and(|b| p.request_body.is_some_and(|m| b.len() as u64 <= m));
             let r = match p.open(stream, upstreams) {
                 Ok(mut s) => {
-                    let r = match s.request_headers(given.is_none()).await {
-                        Ok(Step::Continue) if given.is_some() => s.request_body().await,
+                    let r = match s.request_headers(!given).await {
+                        Ok(Step::Continue) if given => s.request_body().await,
                         r => r,
                     };
                     match r {
                         Ok(step) => {
                             let st = s.stream();
                             current = std::mem::take(&mut st.request_headers);
+                            if given {
+                                body = Some(std::mem::take(&mut st.request_body));
+                            }
                             let local = st.local.take();
                             self.wasm.push(s);
                             Ok(matches!(step, Step::Respond).then_some(local).flatten())
@@ -1837,6 +1970,15 @@ impl Conn {
                     }
                 }
             }
+        }
+        if let (Some(old), Some(new)) = (&read, &body)
+            && old != new
+        {
+            self.replace_body(old, new);
+        }
+        let framing = lengths(&request_pairs(&self.x));
+        for pairs in [&mut headers, &mut current] {
+            set_lengths(pairs, &framing);
         }
         if current != headers {
             if phase == WasmPhase::Unspecified {
@@ -1904,13 +2046,7 @@ impl Conn {
         }
         let mut data = Vec::with_capacity(body.len() + 32 + self.buf.end);
         if chunked {
-            if !body.is_empty() {
-                push_hex(&mut data, body.len() as u64);
-                data.extend_from_slice(b"\r\n");
-                data.extend_from_slice(&body);
-                data.extend_from_slice(b"\r\n");
-            }
-            data.extend_from_slice(b"0\r\n\r\n");
+            push_chunked(&mut data, &body, b"");
             self.body = BodyLeft::Chunked(ChunkedDecoder::new(), 0);
         } else if !body.is_empty() {
             data.extend_from_slice(&body);
@@ -1928,6 +2064,7 @@ impl Conn {
     pub(crate) async fn wasm_response(
         &mut self,
         status: u16,
+        held: Option<Held>,
     ) -> Result<Option<(Pairs, Pairs)>, u16> {
         if self.wasm.is_empty() {
             return Ok(None);
@@ -1943,18 +2080,33 @@ impl Conn {
                 h.value.get(&self.ubuf.data).to_vec(),
             ));
         }
+        let mut body = held.as_ref().map(|h| h.body.clone());
         let mut current = headers.clone();
         let mut i = 0;
         while i < self.wasm.len() {
             let s = &mut self.wasm[i];
+            let max = s.plugin.response_body;
+            let given = body
+                .as_ref()
+                .filter(|b| max.is_some_and(|m| b.len() as u64 <= m))
+                .cloned();
+            let has_body = given.is_some();
             let st = s.stream();
+            st.response_body = given.unwrap_or_default();
             st.response_headers = std::mem::take(&mut current);
             st.properties
                 .insert(b"response\0code".to_vec(), u64_le(status.into()));
-            match s.response_headers().await {
+            let r = match s.response_headers(!has_body).await {
+                Ok(Step::Continue) if has_body => s.response_body().await,
+                r => r,
+            };
+            match r {
                 Ok(step) => {
                     let st = s.stream();
                     current = std::mem::take(&mut st.response_headers);
+                    if has_body {
+                        body = Some(std::mem::take(&mut st.response_body));
+                    }
                     if let (Step::Respond, Some(local)) = (step, st.local.take()) {
                         let status = local.status;
                         self.wasm_local = Some(local);
@@ -1973,6 +2125,21 @@ impl Conn {
                     current = headers.clone();
                 }
             }
+        }
+        let mut framing = lengths(&headers);
+        if let (Some(held), Some(new)) = (&held, &body)
+            && held.body != *new
+        {
+            self.replace_held(held, new);
+            if !framing.is_empty() {
+                framing = vec![(
+                    b"content-length".to_vec(),
+                    new.len().to_string().into_bytes(),
+                )];
+            }
+        }
+        for pairs in [&mut headers, &mut current] {
+            set_lengths(pairs, &framing);
         }
         Ok((current != headers).then_some((headers, current)))
     }
