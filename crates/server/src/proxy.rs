@@ -1849,6 +1849,7 @@ impl Conn {
                 {
                     Err(())
                 } else {
+                    self.wasm_trailers().await;
                     if chunked {
                         compress::push_chunk(&mut self.out, &coded);
                         headers::last_chunk(&mut self.x, &mut self.out);
@@ -1978,6 +1979,7 @@ impl Conn {
                         if !pass_trailers(&mut self.x, edits, &trailer) {
                             return Err(());
                         }
+                        self.wasm_trailers().await;
                         headers::last_chunk(&mut self.x, &mut self.out);
                     }
                     done

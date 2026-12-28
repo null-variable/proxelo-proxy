@@ -977,6 +977,10 @@ fn body_origin() -> SocketAddr {
                         z.len()
                     )
                 }
+                "/trailers" => write!(
+                    s,
+                    "{head}Transfer-Encoding: chunked\r\n\r\n{n:x}\r\n{body}\r\n0\r\nX-Up: 1\r\n\r\n"
+                ),
                 "/close" => write!(s, "{head}\r\n{body}"),
                 "/events" => write!(
                     s,
@@ -1002,7 +1006,10 @@ fn wasm_bodies() {
     (func $remove (param i32 i32 i32) (result i32)))
   (import "env" "proxy_set_property"
     (func $property (param i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_add_header_map_value"
+    (func $add (param i32 i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 1)
+  (data (i32.const 64) "x-newx-bad")
   (data (i32.const 0) "{text}")
   (data (i32.const 32) "response\00reason")
   (data (i32.const 48) "Fine\0d\0a")
@@ -1022,6 +1029,11 @@ fn wasm_bodies() {
     (drop (call $property (i32.const 32) (i32.const 15) (i32.const 48) (i32.const 4)))
     ;; Refused: it would end the line.
     (drop (call $property (i32.const 32) (i32.const 15) (i32.const 48) (i32.const 6)))
+    (i32.const 0))
+  (func (export "proxy_on_response_trailers") (param i32 i32) (result i32)
+    (drop (call $add (i32.const 3) (i32.const 64) (i32.const 5) (i32.const 48) (i32.const 4)))
+    ;; Left out: it would end the line.
+    (drop (call $add (i32.const 3) (i32.const 69) (i32.const 5) (i32.const 48) (i32.const 6)))
     (i32.const 0))
   (func (export "proxy_on_response_body") (param i32 i32 i32) (result i32)
     (drop (call $set (i32.const 1) (i32.const 0) (i32.const {size}) (i32.const 0) (i32.const {n})))
@@ -1047,6 +1059,7 @@ fn wasm_bodies() {
         route.action = Some(Action {
             kind: Some(action::Kind::Proxy(ir::ProxyAction {
                 upstream: 0,
+                pass_trailers: true,
                 ..Default::default()
             })),
         });
@@ -1088,6 +1101,11 @@ fn wasm_bodies() {
     let r = one("/chunked");
     assert!(header(&r, "content-length").is_empty(), "{r}");
     assert!(r.ends_with("\r\n\r\na\r\n<<got <<hi\r\n0\r\n\r\n"), "{r}");
+    let r = one("/trailers");
+    assert!(
+        r.ends_with("<<got <<hi\r\n0\r\nX-Up: 1\r\nx-new: Fine\r\n\r\n"),
+        "{r}"
+    );
     let r = one("/close");
     assert!(r.contains("<<got <<hi"), "{r}");
     // Too long for the plugin, and a stream: neither is touched.

@@ -62,6 +62,7 @@ const UNIMPLEMENTED: i32 = 12;
 // map and buffer types
 const REQUEST_HEADERS: i32 = 0;
 const RESPONSE_HEADERS: i32 = 2;
+const RESPONSE_TRAILERS: i32 = 3;
 const CALL_HEADERS: i32 = 6;
 const REQUEST_BODY: i32 = 0;
 const RESPONSE_BODY: i32 = 1;
@@ -196,6 +197,7 @@ pub(crate) type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 pub(crate) struct Stream {
     pub request_headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub response_headers: Vec<(Vec<u8>, Vec<u8>)>,
+    pub response_trailers: Vec<(Vec<u8>, Vec<u8>)>,
     pub request_body: Vec<u8>,
     pub response_body: Vec<u8>,
     /// ("request","path") and the like, joined with NUL.
@@ -389,6 +391,7 @@ struct Exports {
     request_body: Option<TypedFunc<(i32, i32, i32), i32>>,
     response_headers: Option<TypedFunc<(i32, i32, i32), i32>>,
     response_body: Option<TypedFunc<(i32, i32, i32), i32>>,
+    response_trailers: Option<TypedFunc<(i32, i32), i32>>,
     call_response: Option<CallResponse>,
     new_connection: Option<TypedFunc<i32, i32>>,
     downstream_data: Option<TypedFunc<(i32, i32, i32), i32>>,
@@ -777,6 +780,16 @@ impl Session {
         self.settle(r).await
     }
 
+    async fn response_trailers(&mut self) -> Result<Step, Failed> {
+        self.stream().resumed = false;
+        let n = self.stream().response_trailers.len() as i32;
+        let r = self.call(|vm, id| match &vm.ex.response_trailers {
+            Some(f) => f.call(&mut vm.store, (id as i32, n)),
+            None => Ok(0),
+        });
+        self.settle(r).await
+    }
+
     /// Ends the stream (log, done, delete) and returns the instance.
     pub(crate) fn close(mut self) {
         let ex = self
@@ -825,6 +838,9 @@ fn exports(inst: &Instance, store: &mut Store<Host>) -> wasmtime::Result<Exports
             .ok(),
         response_body: inst
             .get_typed_func(&mut *store, "proxy_on_response_body")
+            .ok(),
+        response_trailers: inst
+            .get_typed_func(&mut *store, "proxy_on_response_trailers")
             .ok(),
         call_response: inst
             .get_typed_func(&mut *store, "proxy_on_http_call_response")
@@ -950,6 +966,7 @@ fn map(s: &mut Stream, id: i32) -> Option<&mut Vec<(Vec<u8>, Vec<u8>)>> {
     match id {
         REQUEST_HEADERS => Some(&mut s.request_headers),
         RESPONSE_HEADERS => Some(&mut s.response_headers),
+        RESPONSE_TRAILERS => Some(&mut s.response_trailers),
         CALL_HEADERS => Some(&mut s.call_headers),
         _ => None,
     }
@@ -2233,6 +2250,52 @@ impl Conn {
             set_lengths(pairs, &framing);
         }
         Ok((current != headers).then_some((headers, current)))
+    }
+
+    /// Runs the filters on the upstream trailers that go on to the client.
+    /// The response is under way, so a filter that fails is left out and one
+    /// that wants to answer itself is too late.
+    pub(crate) async fn wasm_trailers(&mut self) {
+        if self.wasm.is_empty() || self.x.up_trailers.is_empty() {
+            return;
+        }
+        let mut current: Pairs = Vec::new();
+        for line in self.x.up_trailers.split(|&c| c == b'\n') {
+            if let Some(colon) = line.iter().position(|&c| c == b':') {
+                current.push((
+                    line[..colon].to_vec(),
+                    line[colon + 1..].trim_ascii().to_vec(),
+                ));
+            }
+        }
+        let mut i = 0;
+        while i < self.wasm.len() {
+            let s = &mut self.wasm[i];
+            s.stream().response_trailers = current.clone();
+            match s.response_trailers().await {
+                Ok(_) => {
+                    let st = s.stream();
+                    st.local = None;
+                    current = std::mem::take(&mut st.response_trailers);
+                    i += 1;
+                }
+                Err(Failed(e)) => {
+                    eprintln!("{e}");
+                    self.wasm.remove(i).close();
+                }
+            }
+        }
+        let out = &mut self.x.up_trailers;
+        out.clear();
+        for (k, v) in &current {
+            // Anything else would end the line or the message.
+            if proxelo_http1::is_token(k) && !v.iter().any(|c| matches!(c, b'\r' | b'\n' | 0)) {
+                out.extend_from_slice(k);
+                out.extend_from_slice(b": ");
+                out.extend_from_slice(v);
+                out.extend_from_slice(b"\r\n");
+            }
+        }
     }
 
     /// A filter's own response for `status`, if one asked for it: its
