@@ -7,14 +7,14 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use openssl::bn::BigNum;
 use openssl::ecdsa::EcdsaSig;
 use openssl::hash::MessageDigest;
 use openssl::pkey::PKey;
 use openssl::rsa::Padding;
 use openssl::sign::{RsaPssSaltlen, Signer, Verifier};
-use proxelo_snapshot::{Jwt, Key, KeyKind, Url, parse_jwks};
+use proxelo_snapshot::{Jwt, JwtRule, Key, KeyKind, Url, parse_jwks};
 use serde_json::Value;
 
 use crate::exchange::Exchange;
@@ -82,11 +82,24 @@ pub(crate) async fn remote_keys(url: &Url, ttl: Duration, stale: bool) -> Option
 async fn fetch_keys(url: &Url) -> Result<Vec<Key>, String> {
     // Boxed: a fetch's state is large and rare; unboxed it would sit in
     // every request's future through `access`.
-    let r = Box::pin(crate::fetch::fetch(url, None, None)).await?;
-    if r.status != 200 {
-        return Err(format!("{url}: status {}", r.status));
+    let get = async |url: &Url| {
+        let r = Box::pin(crate::fetch::fetch(url, None, None)).await?;
+        if r.status != 200 {
+            return Err(format!("{url}: status {}", r.status));
+        }
+        Ok(r.body)
+    };
+    let body = get(url).await?;
+    // An OpenID discovery document names the key set.
+    let doc: Option<Value> = serde_json::from_slice(&body).ok();
+    match doc
+        .as_ref()
+        .and_then(|d| d.get("jwks_uri"))
+        .and_then(Value::as_str)
+    {
+        Some(u) => parse_jwks(&get(&Url::parse(u)?).await?),
+        None => parse_jwks(&body),
     }
-    parse_jwks(&r.body)
 }
 
 fn now() -> u64 {
@@ -242,6 +255,38 @@ pub(crate) fn check_claims(
     Ok(())
 }
 
+/// The token when its signature and claims hold for `j`.
+async fn validate(j: &Jwt, token: &[u8]) -> Option<Verified> {
+    let remote = match &j.jwks_url {
+        Some(u) => remote_keys(u, j.key_cache, false).await,
+        None => None,
+    };
+    let remote = remote.unwrap_or_else(|| Arc::new([]));
+    let mut result = verify(token, &[&j.keys, &remote]);
+    if let (Err((_, true)), Some(u)) = (&result, &j.jwks_url) {
+        // The key set may have rotated.
+        if let Some(fresh) = remote_keys(u, j.key_cache, true).await {
+            result = verify(token, &[&j.keys, &fresh]);
+        }
+    }
+    let v = result.ok()?;
+    check_claims(&v.claims, &j.issuer, &j.audiences, j.leeway).ok()?;
+    Some(v)
+}
+
+/// Leaves the challenge of `j` in `x.auth_header`.
+fn fail(x: &mut Exchange, j: &Jwt, invalid: bool) -> Result<(), u16> {
+    x.auth_header.clear();
+    x.auth_header.extend_from_slice(b"WWW-Authenticate: ");
+    x.auth_header.extend_from_slice(&j.challenge);
+    if invalid {
+        x.auth_header
+            .extend_from_slice(b", error=\"invalid_token\"");
+    }
+    x.auth_header.extend_from_slice(b"\r\n");
+    Err(401)
+}
+
 /// Runs `j` against the request. `Err(401)` carries the challenge in
 /// `x.auth_header`.
 pub(crate) async fn check(x: &mut Exchange, j: &Jwt) -> Result<(), u16> {
@@ -252,42 +297,161 @@ pub(crate) async fn check(x: &mut Exchange, j: &Jwt) -> Result<(), u16> {
         }
         None => bearer(x).map(<[u8]>::to_vec).unwrap_or_default(),
     };
-    let fail = |x: &mut Exchange, error: Option<&[u8]>| {
-        x.auth_header.clear();
-        x.auth_header.extend_from_slice(b"WWW-Authenticate: ");
-        x.auth_header.extend_from_slice(&j.challenge);
-        if let Some(e) = error {
-            x.auth_header.extend_from_slice(b", error=\"");
-            x.auth_header.extend_from_slice(e);
-            x.auth_header.push(b'"');
-        }
-        x.auth_header.extend_from_slice(b"\r\n");
-        Err(401)
-    };
     if token.is_empty() {
-        return fail(x, None);
+        return fail(x, j, false);
     }
-    let remote = match &j.jwks_url {
-        Some(u) => remote_keys(u, j.key_cache, false).await,
-        None => None,
-    };
-    let empty: Arc<[Key]> = Arc::new([]);
-    let remote = remote.unwrap_or(empty);
-    let mut result = verify(&token, &[&j.keys, &remote]);
-    if let (Err((Invalid::Signature, true)), Some(u)) = (&result, &j.jwks_url) {
-        // The key set may have rotated.
-        if let Some(fresh) = remote_keys(u, j.key_cache, true).await {
-            result = verify(&token, &[&j.keys, &fresh]);
+    match validate(j, &token).await {
+        Some(v) => {
+            x.jwt = Some(Box::new(v));
+            Ok(())
+        }
+        None => fail(x, j, true),
+    }
+}
+
+/// The tokens in the places of `r`.
+fn tokens(x: &Exchange, r: &JwtRule) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (name, prefix) in &r.headers {
+        for h in x.req.headers.iter() {
+            if !h.name.get(&x.head).eq_ignore_ascii_case(name.as_bytes()) {
+                continue;
+            }
+            let v = h.value.get(&x.head);
+            let p = prefix.as_bytes();
+            // As Envoy: the prefix may be anywhere, and the token starts at
+            // the first character one can have.
+            let at = match p.len() {
+                0 => Some(0),
+                n => v.windows(n).position(|w| w == p).map(|i| i + n),
+            };
+            if let Some(at) = at {
+                let v = &v[at..];
+                let skip = v
+                    .iter()
+                    .position(|c| c.is_ascii_alphanumeric() || b"-_.".contains(c))
+                    .filter(|_| !p.is_empty());
+                out.push(v[skip.unwrap_or(0)..].trim_ascii().to_vec());
+            }
         }
     }
-    let v = match result {
-        Ok(v) => v,
-        Err(_) => return fail(x, Some(b"invalid_token")),
-    };
-    if check_claims(&v.claims, &j.issuer, &j.audiences, j.leeway).is_err() {
-        return fail(x, Some(b"invalid_token"));
+    for name in &r.params {
+        let found = x.args.split(|&c| c == b'&').find_map(|kv| {
+            let eq = kv.iter().position(|&c| c == b'=')?;
+            (crate::extauth::percent_decoded(&kv[..eq]) == name.as_bytes())
+                .then(|| crate::extauth::percent_decoded(&kv[eq + 1..]))
+        });
+        out.extend(found);
     }
-    x.jwt = Some(Box::new(v));
+    for name in &r.cookies {
+        out.extend(x.cookie(name.as_bytes()).map(<[u8]>::to_vec));
+    }
+    out
+}
+
+/// What a claim header gets: strings, numbers and booleans as they are,
+/// lists and objects as base64 of their JSON, as Envoy.
+fn claim_text(claims: &Value, path: &str) -> Option<String> {
+    let mut v = claims;
+    for n in path.split('.') {
+        v = v.get(n)?;
+    }
+    match v {
+        Value::Null => None,
+        // A header cannot hold line breaks.
+        Value::String(s) if s.bytes().any(|c| c < b' ' && c != b'\t' || c == 0x7f) => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Array(_) | Value::Object(_) => Some(STANDARD.encode(v.to_string())),
+        v => Some(v.to_string()),
+    }
+    .filter(|s| !s.is_empty())
+}
+
+/// Runs the rules of several issuers against the request, as Envoy's
+/// jwt_authn with the requirements Istio makes. `Err(401)` as [`check`].
+pub(crate) async fn check_rules(x: &mut Exchange, rules: &[JwtRule]) -> Result<(), u16> {
+    // Rules with a valid token, and the token.
+    let mut good: Vec<(&JwtRule, Vec<u8>, Verified)> = Vec::new();
+    let mut bad = None;
+    let mut missing = None;
+    // A browser sends no credentials with a CORS preflight.
+    let preflight = x.req.method_span.get(&x.head) == b"OPTIONS"
+        && [&b"origin"[..], b"access-control-request-method"]
+            .iter()
+            .all(|h| x.request_header(h).is_some_and(|v| !v.is_empty()));
+    for r in rules.iter().filter(|_| !preflight) {
+        let mut first = None;
+        let mut ok = true;
+        for t in tokens(x, r) {
+            match validate(&r.jwt, &t).await {
+                Some(v) if first.is_none() => first = Some((t, v)),
+                Some(_) => {}
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        match first {
+            _ if !ok => bad = bad.or(Some(r)),
+            Some((t, v)) => good.push((r, t, v)),
+            None if r.required => missing = missing.or(Some(r)),
+            None => {}
+        }
+    }
+    let required = rules.iter().any(|r| r.required);
+    if let Some(r) = bad
+        && (required || good.is_empty())
+    {
+        return fail(x, &r.jwt, true);
+    }
+    if let Some(r) = missing {
+        return fail(x, &r.jwt, false);
+    }
+
+    let mut drop: Vec<&str> = Vec::new();
+    for r in rules {
+        drop.extend(r.payload_header.as_deref());
+        drop.extend(r.claim_headers.iter().map(|(h, _)| &**h));
+    }
+    let mut set: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut args: Vec<String> = Vec::new();
+    for (r, token, v) in &good {
+        if let Some(h) = &r.payload_header {
+            let payload = token.split(|&c| c == b'.').nth(1).unwrap_or_default();
+            set.push((h, payload.to_vec()));
+        }
+        for (h, claim) in &r.claim_headers {
+            set.extend(claim_text(&v.claims, claim).map(|t| (&**h, t.into_bytes())));
+        }
+        if !r.forward {
+            drop.extend(r.headers.iter().map(|(h, _)| &**h));
+            args.extend(r.params.iter().cloned());
+        }
+    }
+    let mut headers = std::mem::take(&mut x.req.headers);
+    headers.retain(|h| {
+        let name = h.name.get(&x.head);
+        !drop.iter().any(|d| name.eq_ignore_ascii_case(d.as_bytes()))
+    });
+    for (name, value) in &set {
+        headers.push(&mut x.head, name.as_bytes(), value);
+    }
+    x.req.headers = headers;
+    crate::extauth::remove_args(x, &args);
+    // Lookups may have been computed from the headers there were.
+    x.lookup_vals.fill(None);
+
+    x.jwt = good.into_iter().next().map(|(r, _, mut v)| {
+        for name in &r.space_delimited {
+            if let Some(c) = v.claims.get_mut(&**name)
+                && let Value::String(s) = c
+            {
+                *c = s.split_ascii_whitespace().map(Value::from).collect();
+            }
+        }
+        Box::new(v)
+    });
     Ok(())
 }
 

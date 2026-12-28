@@ -174,6 +174,7 @@ pub struct Access {
     pub rules: Box<[AccessRule]>,
     pub basic_auth: Option<BasicAuth>,
     pub jwt: Option<crate::auth::Jwt>,
+    pub jwt_rules: Box<[crate::auth::JwtRule]>,
     pub oidc: Option<crate::auth::Oidc>,
     pub wasm: Box<[crate::wasm::WasmFilter]>,
     pub forward_auth: Option<ForwardAuth>,
@@ -211,6 +212,7 @@ impl Access {
             && self.rules.is_empty()
             && self.basic_auth.is_none()
             && self.jwt.is_none()
+            && self.jwt_rules.is_empty()
             && self.oidc.is_none()
             && self.wasm.is_empty()
             && self.forward_auth.is_none()
@@ -427,8 +429,21 @@ pub(crate) fn access(
         jwt: a
             .jwt
             .as_ref()
-            .map(|j| crate::auth::jwt(j, names))
+            .map(|j| match crate::auth::jwt(j, names)? {
+                j if j.keys.is_empty() && j.jwks_url.is_none() => {
+                    Err(("jwt.jwks".into(), "no signing keys and no jwks_url".into()))
+                }
+                j => Ok(j),
+            })
             .transpose()?,
+        jwt_rules: a
+            .jwt_rules
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                crate::auth::jwt_rule(r, names).map_err(|(p, e)| (format!("jwt_rules[{i}].{p}"), e))
+            })
+            .collect::<Result<_, _>>()?,
         oidc: a.oidc.as_ref().map(crate::auth::oidc).transpose()?,
         wasm: a
             .wasm

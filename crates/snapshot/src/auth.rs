@@ -308,9 +308,6 @@ pub(crate) fn jwt(j: &ir::Jwt, names: &[Box<str>]) -> Result<Jwt, Invalid> {
     } else {
         Some(Url::parse(&j.jwks_url).map_err(|e| ("jwt.jwks_url".to_string(), e))?)
     };
-    if keys.is_empty() && jwks_url.is_none() {
-        return Err(("jwt.jwks".into(), "no signing keys and no jwks_url".into()));
-    }
     Ok(Jwt {
         challenge: challenge.into(),
         token,
@@ -324,6 +321,71 @@ pub(crate) fn jwt(j: &ir::Jwt, names: &[Box<str>]) -> Result<Jwt, Invalid> {
         issuer: j.issuer.as_str().into(),
         audiences: j.audiences.iter().map(|a| a.as_str().into()).collect(),
         leeway: j.leeway_s.into(),
+    })
+}
+
+/// One of several issuers' tokens (Istio JWTRule).
+#[derive(Debug)]
+pub struct JwtRule {
+    pub jwt: Jwt,
+    /// Header names with what comes before the token.
+    pub headers: Box<[(Box<str>, Box<str>)]>,
+    pub params: Box<[String]>,
+    pub cookies: Box<[Box<str>]>,
+    pub required: bool,
+    pub forward: bool,
+    pub payload_header: Option<Box<str>>,
+    /// Header names with the path of the claim.
+    pub claim_headers: Box<[(Box<str>, Box<str>)]>,
+    pub space_delimited: Box<[Box<str>]>,
+}
+
+pub(crate) fn jwt_rule(r: &ir::JwtRule, names: &[Box<str>]) -> Result<JwtRule, Invalid> {
+    let header = |f: &str, n: &str| {
+        if !n.is_empty()
+            && n.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c))
+        {
+            Ok(Box::from(n))
+        } else {
+            Err((f.to_string(), format!("invalid header name {n:?}")))
+        }
+    };
+    let j = r
+        .jwt
+        .as_ref()
+        .ok_or_else(|| ("jwt".to_string(), "is required".to_string()))?;
+    let mut headers = r
+        .headers
+        .iter()
+        .map(|h| Ok((header("headers", &h.name)?, h.prefix.as_str().into())))
+        .collect::<Result<Vec<_>, Invalid>>()?;
+    let mut params = r.params.clone();
+    if headers.is_empty() && params.is_empty() && r.cookies.is_empty() {
+        headers.push(("authorization".into(), "Bearer ".into()));
+        params.push("access_token".into());
+    }
+    Ok(JwtRule {
+        jwt: jwt(j, names)?,
+        headers: headers.into(),
+        params: params.into(),
+        cookies: r.cookies.iter().map(|c| c.as_str().into()).collect(),
+        required: r.required,
+        forward: r.forward,
+        payload_header: match r.payload_header.as_str() {
+            "" => None,
+            n => Some(header("payload_header", n)?),
+        },
+        claim_headers: r
+            .claim_headers
+            .iter()
+            .map(|c| Ok((header("claim_headers", &c.header)?, c.claim.as_str().into())))
+            .collect::<Result<_, Invalid>>()?,
+        space_delimited: r
+            .space_delimited_claims
+            .iter()
+            .map(|c| c.as_str().into())
+            .collect(),
     })
 }
 

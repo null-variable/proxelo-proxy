@@ -28,7 +28,7 @@ pub use access::{
     Access, AccessRule, Bandwidth, BasicAuth, BasicUser, Cidr, ConnZone, ForwardAuth,
     GlobalRateLimit, LimitExcept, RateZone, RealIp, allowed,
 };
-pub use auth::{Jwt, Key, KeyKind, Oidc, SessionKey, Url, parse_jwks};
+pub use auth::{Jwt, JwtRule, Key, KeyKind, Oidc, SessionKey, Url, parse_jwks};
 pub use cache::{Cache, CacheZone, Ignore as CacheIgnore, Stale, Valid};
 pub use compression::{Compression, Encoding, Proxied, StaticGz};
 pub use cond::{Auth, Authorization, Cond, Expr, Facts};

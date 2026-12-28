@@ -15,8 +15,8 @@ use openssl::hash::MessageDigest;
 use openssl::pkey::PKey;
 use openssl::sign::Signer;
 use proxelo_api::snapshot::v1::{
-    self as ir, Access, Action, HostMatch, Jwt, Listener, Oidc, PathMatch, ReturnAction, Route,
-    Site, action, host_match, path_match,
+    self as ir, Access, Action, Authorization, HostMatch, Jwt, JwtClaimHeader, JwtHeaderPlace,
+    JwtRule, Listener, Oidc, PathMatch, ReturnAction, Route, Site, action, host_match, path_match,
 };
 use proxelo_server::{Listeners, Server};
 use proxelo_snapshot::Runtime;
@@ -441,4 +441,143 @@ fn authorization_after_a_redirect() {
         let (head, body) = get(addr, "/", &token);
         assert_eq!(body == "inner", want, "{allow}: {head}");
     }
+}
+
+/// Rules of several issuers: which tokens let a request pass, and what the
+/// upstream sees of them.
+#[test]
+fn jwt_rules() {
+    let rule = |issuer: &str, header: &str| JwtRule {
+        jwt: Some(Jwt {
+            issuer: issuer.into(),
+            jwks: jwks().into_bytes(),
+            ..Default::default()
+        }),
+        headers: match header {
+            "" => vec![],
+            h => vec![JwtHeaderPlace {
+                name: h.into(),
+                prefix: String::new(),
+            }],
+        },
+        ..Default::default()
+    };
+    let serve = |rules: Vec<JwtRule>, allow: &[&str]| {
+        start(answer(
+            "[$http_authorization][$args][$http_x_sub][$http_x_deep][$http_x_payload]",
+            Access {
+                jwt_rules: rules,
+                authorizations: match allow {
+                    [] => vec![],
+                    a => vec![Authorization {
+                        allow: a.iter().map(|e| e.to_string()).collect(),
+                        ..Default::default()
+                    }],
+                },
+                ..Default::default()
+            },
+        ))
+    };
+    let one = sign(r#"{"iss":"one","sub":"kim","scope":"read write","a":{"b":7}}"#);
+    let two = sign(r#"{"iss":"two","sub":"lee"}"#);
+    let bearer = |t: &str| format!("Authorization: Bearer {t}\r\n");
+    let status = |addr, target: &str, headers: &str| {
+        let (head, _) = get(addr, target, headers);
+        head.split(' ').nth(1).unwrap().to_string()
+    };
+
+    // One optional rule: no token passes, a bad one does not.
+    let mut r = rule("one", "");
+    r.payload_header = "x-payload".into();
+    r.claim_headers = [("x-sub", "sub"), ("x-deep", "a.b")]
+        .map(|(h, c)| JwtClaimHeader {
+            header: h.into(),
+            claim: c.into(),
+        })
+        .into();
+    let addr = serve(vec![r.clone()], &[]);
+    let (_, body) = get(addr, "/?q=1", "X-Sub: forged\r\nX-Payload: forged\r\n");
+    assert_eq!(body, "[][q=1][][][]");
+    let payload = one.split('.').nth(1).unwrap();
+    let (_, body) = get(addr, "/?q=1", &format!("X-Sub: forged\r\n{}", bearer(&one)));
+    assert_eq!(body, format!("[][q=1][kim][7][{payload}]"));
+    let (_, body) = get(addr, &format!("/?access_token={one}&q=1"), "");
+    assert_eq!(body, format!("[][q=1][kim][7][{payload}]"));
+    assert_eq!(status(addr, "/", &bearer(&two)), "401");
+    // Every token found counts.
+    assert_eq!(
+        status(addr, &format!("/?access_token={two}"), &bearer(&one)),
+        "401"
+    );
+
+    r.forward = true;
+    let (_, body) = get(serve(vec![r], &[]), "/", &bearer(&one));
+    assert!(body.starts_with(&format!("[Bearer {one}]")), "{body}");
+
+    // Two issuers in the same place: either is enough, neither is not.
+    let addr = serve(vec![rule("one", ""), rule("two", "")], &[]);
+    assert_eq!(status(addr, "/", &bearer(&one)), "200");
+    assert_eq!(status(addr, "/", &bearer(&two)), "200");
+    assert_eq!(status(addr, "/", ""), "200");
+    let three = sign(r#"{"iss":"three"}"#);
+    assert_eq!(status(addr, "/", &bearer(&three)), "401");
+
+    // A required one is needed whatever the optional one says.
+    let mut must = rule("one", "x-one");
+    must.required = true;
+    let addr = serve(vec![must, rule("two", "")], &[]);
+    let x_one = format!("X-One: {one}\r\n");
+    assert_eq!(status(addr, "/", &x_one), "200");
+    assert_eq!(status(addr, "/", ""), "401");
+    assert_eq!(status(addr, "/", &bearer(&two)), "401");
+    assert_eq!(
+        status(addr, "/", &format!("{x_one}{}", bearer(&two))),
+        "200"
+    );
+    assert_eq!(
+        status(addr, "/", &format!("{x_one}{}", bearer(&three))),
+        "401"
+    );
+
+    // A CORS preflight carries no token.
+    let mut must = rule("one", "");
+    must.required = true;
+    let addr = serve(vec![must], &[]);
+    let preflight = |headers: &str| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(
+            s,
+            "OPTIONS / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n{headers}\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out.split(' ').nth(1).unwrap().to_string()
+    };
+    assert_eq!(
+        preflight("Origin: http://b\r\nAccess-Control-Request-Method: GET\r\n"),
+        "200"
+    );
+    assert_eq!(preflight("Origin: http://b\r\n"), "401");
+
+    // The keys may be behind the issuer's discovery document; without any,
+    // no token is valid.
+    let (issuer, _) = provider();
+    let mut r = rule(&issuer, "");
+    let j = r.jwt.as_mut().unwrap();
+    j.jwks.clear();
+    let keyless = serve(vec![r.clone()], &[]);
+    r.jwt.as_mut().unwrap().jwks_url = format!("{issuer}/.well-known/openid-configuration");
+    let t = bearer(&sign(&format!(r#"{{"iss":"{issuer}"}}"#)));
+    assert_eq!(status(serve(vec![r], &[]), "/", &t), "200");
+    assert_eq!(status(keyless, "/", &t), "401");
+    assert_eq!(status(keyless, "/", ""), "200");
+
+    // Authorizations read the claims, lists in a string too.
+    let mut r = rule("one", "");
+    r.cookies = vec!["jwt".into()];
+    r.space_delimited_claims = vec!["scope".into()];
+    let addr = serve(vec![r], &["'write' in auth.claims.scope"]);
+    assert_eq!(status(addr, "/", &format!("Cookie: jwt={one}\r\n")), "200");
+    assert_eq!(status(addr, "/", ""), "403");
 }

@@ -213,7 +213,7 @@ fn authorize(x: &Exchange, a: &Access) -> Result<(), u16> {
         claims: x
             .jwt
             .as_ref()
-            .filter(|_| a.jwt.is_some())
+            .filter(|_| a.jwt.is_some() || !a.jwt_rules.is_empty())
             .map(|v| &v.claims),
         cert_subject: cert.map_or("", |t| &t.client_subject),
         cert_issuer: cert.map_or("", |t| &t.client_issuer),
@@ -266,7 +266,7 @@ impl Conn {
         // What a route before an internal redirect found may come from an
         // issuer this route does not trust, and satisfy any can skip the
         // check that would replace it.
-        if a.jwt.is_some() {
+        if a.jwt.is_some() || !a.jwt_rules.is_empty() {
             self.x.jwt = None;
         }
         if a.oidc.is_some() {
@@ -313,6 +313,9 @@ impl Conn {
         check(&mut self.x, a)?;
         if let Some(j) = &a.jwt {
             crate::jwt::check(&mut self.x, j).await?;
+        }
+        if !a.jwt_rules.is_empty() {
+            Box::pin(crate::jwt::check_rules(&mut self.x, &a.jwt_rules)).await?;
         }
         if let Some(o) = &a.oidc {
             Box::pin(crate::oidc::check(&mut self.x, o)).await?;
@@ -366,6 +369,12 @@ impl Conn {
         }
         if !allowed && let Some(j) = &a.jwt {
             allowed = tally(crate::jwt::check(&mut self.x, j).await, &mut denied)?;
+        }
+        if !allowed && !a.jwt_rules.is_empty() {
+            allowed = tally(
+                Box::pin(crate::jwt::check_rules(&mut self.x, &a.jwt_rules)).await,
+                &mut denied,
+            )?;
         }
         if !allowed && let Some(o) = &a.oidc {
             allowed = tally(

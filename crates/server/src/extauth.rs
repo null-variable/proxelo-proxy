@@ -428,6 +428,32 @@ fn allow(x: &mut Exchange, ok: &Allowed) {
     }
 }
 
+/// Puts the arguments there are now into the request target.
+fn retarget(x: &mut Exchange) {
+    let target = x.req.target.get(&x.head);
+    let path = target.split(|&c| c == b'?').next().unwrap_or_default();
+    let mut target = path.to_vec();
+    if !x.args.is_empty() {
+        target.push(b'?');
+        target.extend_from_slice(&x.args);
+    }
+    let start = x.head.len();
+    x.head.extend_from_slice(&target);
+    x.req.target = Span::new(start, x.head.len());
+}
+
+/// Removes the query arguments `names` from the request.
+pub(crate) fn remove_args(x: &mut Exchange, names: &[String]) {
+    if names.is_empty() || x.args.is_empty() {
+        return;
+    }
+    let args = query(&x.args, &[], names);
+    if args != x.args {
+        x.args = args;
+        retarget(x);
+    }
+}
+
 /// Makes what a service changed about the request part of the request, so
 /// that whatever comes next sees it as if the client had sent it.
 fn commit(x: &mut Exchange) {
@@ -450,16 +476,7 @@ fn commit(x: &mut Exchange) {
     // New arguments go into the target: the next service is told it, and
     // uri_changed would open internal routes to the client.
     if std::mem::take(&mut x.uri_changed) {
-        let target = x.req.target.get(&x.head);
-        let path = target.split(|&c| c == b'?').next().unwrap_or_default();
-        let mut target = path.to_vec();
-        if !x.args.is_empty() {
-            target.push(b'?');
-            target.extend_from_slice(&x.args);
-        }
-        let start = x.head.len();
-        x.head.extend_from_slice(&target);
-        x.req.target = Span::new(start, x.head.len());
+        retarget(x);
     }
     // Lookups may have been computed from the headers there were.
     x.lookup_vals.fill(None);

@@ -176,7 +176,7 @@ pub fn simulate(rt: &Runtime, r: &HttpRequest) -> SimResult {
                     if !a.authorizations.is_empty() {
                         t.push("authorization not simulated".into());
                     }
-                    if a.jwt.is_some() || a.oidc.is_some() {
+                    if a.jwt.is_some() || !a.jwt_rules.is_empty() || a.oidc.is_some() {
                         t.push("jwt and oidc not simulated".into());
                     }
                 }
