@@ -78,6 +78,24 @@ impl Expr {
         ctx.add_variable_from_value("request", request(f));
         matches!(self.program.execute(&ctx), Ok(Value::Bool(true)))
     }
+
+    /// `eval` for a finished request, with `response`: the status and the
+    /// body bytes sent, the fields of proxelo.expr.v1.Response.
+    pub fn eval_response(&self, f: &dyn Facts, code: u16, size: u64) -> bool {
+        let mut ctx = Context::with_env(Arc::clone(&ENV));
+        ctx.add_variable_from_value("request", request(f));
+        ctx.add_variable_from_value(
+            "response",
+            HashMap::from([
+                ("code".to_string(), Value::Int(code.into())),
+                (
+                    "size".to_string(),
+                    Value::Int(i64::try_from(size).unwrap_or(i64::MAX)),
+                ),
+            ]),
+        );
+        matches!(self.program.execute(&ctx), Ok(Value::Bool(true)))
+    }
 }
 
 /// Who the earlier access checks found the client to be: the `auth`

@@ -766,8 +766,9 @@ impl Conn {
         if let Some(t) = tracer(s, done.route)
             && let Some(c) = self.x.trace.filter(|c| c.sampled)
         {
-            let span =
+            let mut span =
                 crate::trace::span(&self.x, c, &s.id, done.route.map(|r| &s.routes[r as usize]));
+            span.add(&mut self.x, &rt.tracers[t as usize].attributes);
             active.tracers[t as usize].push(span, rt.tracers[t as usize].queue_size);
         }
     }

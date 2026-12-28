@@ -3436,7 +3436,14 @@ fn access_log_condition_and_escape() {
         access_log: Some(log),
         ..route(path_match::Kind::Prefix, p, text("ok"))
     };
-    let mut snap = snapshot(vec![with_log("/if/", 0), with_log("/raw/", 1)], vec![]);
+    let mut snap = snapshot(
+        vec![
+            with_log("/if/", 0),
+            with_log("/raw/", 1),
+            with_log("/expr/", 2),
+        ],
+        vec![],
+    );
     snap.access_logs = vec![
         ir::AccessLog {
             path: path("if.log"),
@@ -3450,6 +3457,13 @@ fn access_log_condition_and_escape() {
             escape_none: true,
             ..Default::default()
         },
+        ir::AccessLog {
+            path: path("expr.log"),
+            format: "$uri".into(),
+            expr: r#"response.code == 200 && response.size == 2 && request.query["v"] == "x""#
+                .into(),
+            ..Default::default()
+        },
     ];
     let (_server, addr) = start(&snap);
     for t in [
@@ -3458,6 +3472,9 @@ fn access_log_condition_and_escape() {
         "/if/c",
         "/if/d?log=yes",
         "/raw/a?v=\"q\"",
+        "/expr/none",
+        "/expr/other?v=y",
+        "/expr/a?v=x",
     ] {
         let (head, _) = get(
             addr,
@@ -3485,6 +3502,8 @@ fn access_log_condition_and_escape() {
     assert_eq!(lines, ["/if/a x", "/if/d -"]);
     // escape=none: the value as it is; an empty one is still "-".
     assert_eq!(read("raw.log"), "\"q\"|-\n");
+    // expr: neither false nor failing, as for a missing key, is logged.
+    assert_eq!(read("expr.log"), "/expr/a\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

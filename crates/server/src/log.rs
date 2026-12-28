@@ -295,6 +295,11 @@ pub(crate) fn write(logs: &Logs, cfg: &[AccessLog], index: u32, x: &mut Exchange
     let Some(log) = cfg.get(index as usize) else {
         return;
     };
+    if let Some(e) = &log.expr
+        && !e.eval_response(x, x.sent.status, x.sent.body_bytes)
+    {
+        return;
+    }
     if let Some(c) = &log.condition {
         crate::vars::expand(x, c);
         if x.tmpl.is_empty() || x.tmpl == b"0" {

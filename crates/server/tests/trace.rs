@@ -150,6 +150,17 @@ fn spans_reach_the_collector_and_traceparent_goes_upstream() {
                 ..Default::default()
             }],
             flush_ms: 100,
+            attributes: [
+                ("m", "${request_method}", ""),
+                ("d", "$http_x_none", "fallback"),
+                ("none", "$http_x_none", ""),
+            ]
+            .map(|(name, value, default)| ir::SpanAttribute {
+                name: name.into(),
+                value: value.into(),
+                default: default.into(),
+            })
+            .into(),
             ..Default::default()
         }],
         ..Default::default()
@@ -215,4 +226,14 @@ fn spans_reach_the_collector_and_traceparent_goes_upstream() {
         .unwrap();
     assert_eq!(status["value"]["intValue"], "200");
     assert!(attrs.iter().any(|a| a["key"] == "upstream.address"));
+    let custom = |k: &str| {
+        attrs
+            .iter()
+            .find(|a| a["key"] == k)
+            .map(|a| a["value"]["stringValue"].as_str().unwrap())
+    };
+    assert_eq!(
+        (custom("m"), custom("d"), custom("none")),
+        (Some("GET"), Some("fallback"), None)
+    );
 }

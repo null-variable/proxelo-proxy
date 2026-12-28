@@ -126,6 +126,8 @@ pub struct AccessLog {
     /// A request this expands to "" or "0" for is not logged (access_log
     /// if=).
     pub condition: Option<Template>,
+    /// A request this is not true for is not logged.
+    pub expr: Option<crate::cond::Expr>,
     /// Lines collect in a buffer of this many bytes per file (access_log
     /// buffer=); zero: written one by one.
     pub buffer: usize,
@@ -147,9 +149,19 @@ pub struct Tracer {
     pub headers: Box<[(Box<str>, Box<str>)]>,
     pub queue_size: usize,
     pub flush: Duration,
+    /// Added to every span.
+    pub attributes: Box<[SpanAttribute]>,
 }
 
-fn tracer(t: &ir::Tracer, at: &str) -> Result<Tracer, BuildError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanAttribute {
+    pub name: Box<str>,
+    pub value: Template,
+    /// For an empty value; when empty too, the attribute is left out.
+    pub default: Box<str>,
+}
+
+fn tracer(t: &ir::Tracer, at: &str, names: &[Box<str>]) -> Result<Tracer, BuildError> {
     let bad = |field: &str, error: String| BuildError::Field {
         field: format!("{at}.{field}"),
         error,
@@ -176,6 +188,19 @@ fn tracer(t: &ir::Tracer, at: &str) -> Result<Tracer, BuildError> {
             t.queue_size as usize
         },
         flush: ms(t.flush_ms, Duration::from_secs(5)),
+        attributes: t
+            .attributes
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                Ok(SpanAttribute {
+                    name: a.name.as_str().into(),
+                    value: Template::parse_in(&a.value, names)
+                        .map_err(|e| bad(&format!("attributes[{i}].value"), e))?,
+                    default: a.default.as_str().into(),
+                })
+            })
+            .collect::<Result<_, _>>()?,
     })
 }
 
@@ -2559,6 +2584,16 @@ impl Runtime {
                             }
                         })?)
                     },
+                    expr: if l.expr.is_empty() {
+                        None
+                    } else {
+                        Some(crate::cond::Expr::compile(&l.expr).map_err(|error| {
+                            BuildError::Field {
+                                field: format!("{at}.expr"),
+                                error,
+                            }
+                        })?)
+                    },
                     // gzip without buffer= has nginx's 64k buffer.
                     buffer: match (l.buffer_size, l.gzip_level) {
                         (0, 0) => 0,
@@ -2601,7 +2636,7 @@ impl Runtime {
             .tracers
             .iter()
             .enumerate()
-            .map(|(i, t)| tracer(t, &format!("tracers[{i}]")))
+            .map(|(i, t)| tracer(t, &format!("tracers[{i}]"), &names))
             .collect::<Result<_, _>>()?;
         let rate_zones = snap
             .rate_zones

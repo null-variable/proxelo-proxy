@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use proxelo_snapshot::Tracer;
+use proxelo_snapshot::{SpanAttribute, Tracer};
 
 use crate::Active;
 
@@ -113,8 +113,27 @@ pub(crate) struct Span {
     pub start: u64,
     pub end: u64,
     pub attributes: Vec<(&'static str, Value)>,
+    /// Those the tracer's configuration adds.
+    pub custom: Vec<(Box<str>, Value)>,
     /// The response was a server error.
     pub error: bool,
+}
+
+impl Span {
+    /// Adds the attributes `list` expands to for the request in `x`.
+    pub fn add(&mut self, x: &mut crate::exchange::Exchange, list: &[SpanAttribute]) {
+        for a in list {
+            crate::vars::expand(x, &a.value);
+            let value = if x.tmpl.is_empty() {
+                a.default.to_string()
+            } else {
+                String::from_utf8_lossy(&x.tmpl).into_owned()
+            };
+            if !value.is_empty() {
+                self.custom.push((a.name.clone(), Value::Str(value)));
+            }
+        }
+    }
 }
 
 pub(crate) enum Value {
@@ -175,6 +194,7 @@ pub(crate) fn span(
         start,
         end,
         attributes,
+        custom: Vec::new(),
         error: status >= 500,
     }
 }
@@ -307,7 +327,9 @@ fn otlp_json(t: &Tracer, spans: &[Span]) -> String {
             r#","kind":2,"startTimeUnixNano":"{}","endTimeUnixNano":"{}","attributes":["#,
             s.start, s.end
         );
-        for (k, (key, v)) in s.attributes.iter().enumerate() {
+        let own = s.attributes.iter().map(|(key, v)| (*key, v));
+        let custom = s.custom.iter().map(|(key, v)| (&**key, v));
+        for (k, (key, v)) in own.chain(custom).enumerate() {
             if k > 0 {
                 out.push(',');
             }
@@ -410,6 +432,7 @@ mod tests {
             headers: Box::default(),
             queue_size: 10,
             flush: std::time::Duration::from_secs(1),
+            attributes: Box::default(),
         };
         let c = Context::new(
             Some(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
@@ -420,6 +443,7 @@ mod tests {
             name: "GET /x".into(),
             start: 1,
             end: 2,
+            custom: vec![("team".into(), Value::Str("a\"b".into()))],
             attributes: vec![
                 ("http.request.method", Value::Str("GET".into())),
                 ("http.response.status_code", Value::Int(502)),
@@ -440,6 +464,8 @@ mod tests {
         assert_eq!(span["kind"], 2);
         assert_eq!(span["startTimeUnixNano"], "1");
         assert_eq!(span["attributes"][1]["value"]["intValue"], "502");
+        assert_eq!(span["attributes"][2]["key"], "team");
+        assert_eq!(span["attributes"][2]["value"]["stringValue"], "a\"b");
         assert_eq!(span["status"]["code"], 2);
     }
 
@@ -454,6 +480,7 @@ mod tests {
                     start: 0,
                     end: 0,
                     attributes: Vec::new(),
+                    custom: Vec::new(),
                     error: false,
                 },
                 2,
