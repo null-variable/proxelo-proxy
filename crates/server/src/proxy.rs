@@ -617,6 +617,37 @@ impl Conn {
         Some(self.page(status).await)
     }
 
+    /// Sends the request in `out` and the client's body.
+    async fn send_request(
+        &mut self,
+        up: &mut UpStream,
+        p: &Proxy,
+        edits: Option<&ProxyEdits>,
+    ) -> Result<(), Fail> {
+        write_timeout(up, &self.out, p.send_timeout)
+            .await
+            .map_err(upstream_fail)?;
+        if self.x.req.expect_continue && !matches!(self.body, BodyLeft::None) && self.buf.end == 0 {
+            self.client
+                .send(b"HTTP/1.1 100 Continue\r\n\r\n", self.x.http.send_timeout)
+                .await
+                .map_err(|_| Fail::Client)?;
+            self.x.req.expect_continue = false;
+        }
+        if self.x.spool.active {
+            self.send_spool(up, p.send_timeout).await?;
+        } else {
+            // A body the route replaces is read and dropped.
+            let sink = if edits.is_some_and(ProxyEdits::replaces_body) {
+                crate::conn::Sink::Drop
+            } else {
+                crate::conn::Sink::Upstream(up, p.send_timeout)
+            };
+            self.pump_body(sink).await?;
+        }
+        Ok(())
+    }
+
     /// Sends the spooled request body.
     async fn send_spool(&mut self, up: &mut UpStream, t: Duration) -> Result<(), Fail> {
         use std::io::{Read as _, Seek as _};
@@ -628,10 +659,16 @@ impl Conn {
         };
         let mut chunk = std::mem::take(&mut self.zin);
         chunk.resize(BODY_BUF, 0);
+        let failed = &mut self.x.spool.failed;
         let r = async {
-            f.rewind().map_err(|_| Fail::Upstream)?;
+            f.rewind()
+                .inspect_err(|_| *failed = true)
+                .map_err(|_| Fail::Upstream)?;
             loop {
-                let n = f.read(&mut chunk).map_err(|_| Fail::Upstream)?;
+                let n = f
+                    .read(&mut chunk)
+                    .inspect_err(|_| *failed = true)
+                    .map_err(|_| Fail::Upstream)?;
                 if n == 0 {
                     return Ok(());
                 }
@@ -1201,27 +1238,13 @@ impl Conn {
         last: bool,
         first: Instant,
     ) -> Result<(), Result<Retry, Fail>> {
-        write_timeout(up, &self.out, p.send_timeout)
-            .await
-            .map_err(|e| Err(upstream_fail(e)))?;
-        if self.x.req.expect_continue && !matches!(self.body, BodyLeft::None) && self.buf.end == 0 {
-            self.client
-                .send(b"HTTP/1.1 100 Continue\r\n\r\n", self.x.http.send_timeout)
-                .await
-                .map_err(|_| Err(Fail::Client))?;
-            self.x.req.expect_continue = false;
-        }
-        if self.x.spool.active {
-            self.send_spool(up, p.send_timeout).await.map_err(Err)?;
-        } else {
-            // A body the route replaces is read and dropped.
-            let sink = if edits.is_some_and(ProxyEdits::replaces_body) {
-                crate::conn::Sink::Drop
-            } else {
-                crate::conn::Sink::Upstream(up, p.send_timeout)
-            };
-            self.pump_body(sink).await.map_err(Err)?;
-        }
+        // An upstream may answer and close before it has read the whole
+        // request: the write fails, but the answer is there to read.
+        let early = match self.send_request(up, p, edits).await {
+            Ok(()) => false,
+            Err(Fail::Upstream) if !self.x.spool.failed => true,
+            Err(f) => return Err(Err(f)),
+        };
 
         self.ubuf.end = 0;
         loop {
@@ -1239,6 +1262,8 @@ impl Conn {
                     };
                 }
                 if self.resp.status >= 200 {
+                    // The rest of the request never went out.
+                    self.resp.keep_alive &= !early;
                     // nginx proxy_next_upstream_timeout counts from the first
                     // try to this answer.
                     let last = last || crate::upstream::next_expired(p.next_timeout, first);

@@ -1855,6 +1855,45 @@ fn proxy_request_edits() {
     );
 }
 
+/// An upstream that answers and closes without reading the whole body: its
+/// answer goes to the client.
+#[test]
+fn answer_before_the_body() {
+    use path_match::Kind::Prefix;
+    let early = canned(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno");
+    let mut streamed = route(Prefix, "/stream/", proxy(0));
+    if let Some(Action {
+        kind: Some(action::Kind::Proxy(p)),
+    }) = &mut streamed.action
+    {
+        p.no_request_buffering = true;
+    }
+    let (_, addr) = start(&snapshot(
+        vec![route(Prefix, "/", proxy(0)), streamed],
+        vec![upstream(&[early], 0)],
+    ));
+    for path in ["/", "/stream/"].repeat(10) {
+        let mut s = client(addr);
+        let mut w = s.try_clone().unwrap();
+        let writer = thread::spawn(move || {
+            let body = vec![b'x'; 900_000];
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nContent-Length: 900000\r\n\r\n"
+            );
+            let _ = w.write_all(head.as_bytes());
+            let _ = w.write_all(&body);
+        });
+        let mut got = Vec::new();
+        let _ = s.read_to_end(&mut got);
+        writer.join().unwrap();
+        let got = String::from_utf8_lossy(&got);
+        assert!(
+            got.starts_with("HTTP/1.1 403 ") && got.ends_with("\r\n\r\nno"),
+            "{got}"
+        );
+    }
+}
+
 /// Header rules take the proxy's own Server header away or replace it, on
 /// files, returns, error pages, proxied answers and those made before a
 /// route is chosen (headers-more, Caddy's `header -Server`).

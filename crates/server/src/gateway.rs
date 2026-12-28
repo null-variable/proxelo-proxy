@@ -715,7 +715,9 @@ impl Conn {
                 _ => Up::Plain(&mut stream),
             };
             let head = match sent {
-                Ok(()) => self.gateway_head(&mut up, p.read_timeout).await,
+                // One that closed before it read the whole request may have
+                // answered first.
+                Ok(()) | Err(Fail::Upstream) => self.gateway_head(&mut up, p.read_timeout).await,
                 Err(f) => Err(f),
             };
             if let Up::Fcgi(f) = &mut up {
