@@ -13,6 +13,8 @@
 //! environment, stdout and stderr). There is no file system, and the only
 //! network is proxy_http_call to the upstreams the filter names.
 
+mod l4;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -63,6 +65,8 @@ const RESPONSE_HEADERS: i32 = 2;
 const CALL_HEADERS: i32 = 6;
 const REQUEST_BODY: i32 = 0;
 const RESPONSE_BODY: i32 = 1;
+const DOWNSTREAM_DATA: i32 = 2;
+const UPSTREAM_DATA: i32 = 3;
 const CALL_BODY: i32 = 4;
 const VM_CONFIGURATION: i32 = 6;
 const PLUGIN_CONFIGURATION: i32 = 7;
@@ -182,6 +186,8 @@ fn compiled(m: &WasmModule) -> Result<Module, String> {
     Ok(module)
 }
 
+pub(crate) use l4::{Chain, Tap, Way};
+
 /// A header map as proxy-wasm passes it.
 pub(crate) type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -207,6 +213,13 @@ pub(crate) struct Stream {
     call_body: Vec<u8>,
     /// The plugin let a stream it had paused go on.
     resumed: bool,
+    /// Bytes of an L4 session on their way to the upstream and to the client.
+    downstream: Vec<u8>,
+    upstream: Vec<u8>,
+    /// Like `resumed`, for those two.
+    continued: [bool; 2],
+    /// The plugin closed the L4 session.
+    closed: bool,
 }
 
 /// A call a plugin asked for with proxy_http_call.
@@ -370,11 +383,16 @@ type CallResponse = TypedFunc<(i32, i32, i32, i32, i32), ()>;
 
 struct Exports {
     context_create: TypedFunc<(i32, i32), ()>,
-    request_headers: TypedFunc<(i32, i32, i32), i32>,
-    request_body: TypedFunc<(i32, i32, i32), i32>,
-    response_headers: TypedFunc<(i32, i32, i32), i32>,
+    request_headers: Option<TypedFunc<(i32, i32, i32), i32>>,
+    request_body: Option<TypedFunc<(i32, i32, i32), i32>>,
+    response_headers: Option<TypedFunc<(i32, i32, i32), i32>>,
     response_body: Option<TypedFunc<(i32, i32, i32), i32>>,
     call_response: Option<CallResponse>,
+    new_connection: Option<TypedFunc<i32, i32>>,
+    downstream_data: Option<TypedFunc<(i32, i32, i32), i32>>,
+    upstream_data: Option<TypedFunc<(i32, i32, i32), i32>>,
+    downstream_close: Option<TypedFunc<(i32, i32), ()>>,
+    upstream_close: Option<TypedFunc<(i32, i32), ()>>,
     done: Option<TypedFunc<i32, i32>>,
     log: Option<TypedFunc<i32, ()>>,
     delete: Option<TypedFunc<i32, ()>>,
@@ -719,9 +737,9 @@ impl Session {
         self.stream().resumed = false;
         let n = self.stream().request_headers.len() as i32;
         let r = self.call(|vm, id| {
-            vm.ex
-                .request_headers
-                .call(&mut vm.store, (id as i32, n, i32::from(end)))
+            vm.ex.request_headers.as_ref().map_or(Ok(0), |f| {
+                f.call(&mut vm.store, (id as i32, n, i32::from(end)))
+            })
         });
         self.settle(r).await
     }
@@ -729,7 +747,10 @@ impl Session {
     pub(crate) async fn request_body(&mut self) -> Result<Step, Failed> {
         self.stream().resumed = false;
         let n = self.stream().request_body.len() as i32;
-        let r = self.call(|vm, id| vm.ex.request_body.call(&mut vm.store, (id as i32, n, 1)));
+        let r = self.call(|vm, id| match &vm.ex.request_body {
+            Some(f) => f.call(&mut vm.store, (id as i32, n, 1)),
+            None => Ok(0),
+        });
         self.settle(r).await
     }
 
@@ -737,9 +758,9 @@ impl Session {
         self.stream().resumed = false;
         let n = self.stream().response_headers.len() as i32;
         let r = self.call(|vm, id| {
-            vm.ex
-                .response_headers
-                .call(&mut vm.store, (id as i32, n, i32::from(end)))
+            vm.ex.response_headers.as_ref().map_or(Ok(0), |f| {
+                f.call(&mut vm.store, (id as i32, n, i32::from(end)))
+            })
         });
         self.settle(r).await
     }
@@ -791,14 +812,35 @@ fn exports(inst: &Instance, store: &mut Store<Host>) -> wasmtime::Result<Exports
     }
     Ok(Exports {
         context_create: inst.get_typed_func(&mut *store, "proxy_on_context_create")?,
-        request_headers: inst.get_typed_func(&mut *store, "proxy_on_request_headers")?,
-        request_body: inst.get_typed_func(&mut *store, "proxy_on_request_body")?,
-        response_headers: inst.get_typed_func(&mut *store, "proxy_on_response_headers")?,
+        request_headers: inst
+            .get_typed_func(&mut *store, "proxy_on_request_headers")
+            .ok(),
+        request_body: inst
+            .get_typed_func(&mut *store, "proxy_on_request_body")
+            .ok(),
+        response_headers: inst
+            .get_typed_func(&mut *store, "proxy_on_response_headers")
+            .ok(),
         response_body: inst
             .get_typed_func(&mut *store, "proxy_on_response_body")
             .ok(),
         call_response: inst
             .get_typed_func(&mut *store, "proxy_on_http_call_response")
+            .ok(),
+        new_connection: inst
+            .get_typed_func(&mut *store, "proxy_on_new_connection")
+            .ok(),
+        downstream_data: inst
+            .get_typed_func(&mut *store, "proxy_on_downstream_data")
+            .ok(),
+        upstream_data: inst
+            .get_typed_func(&mut *store, "proxy_on_upstream_data")
+            .ok(),
+        downstream_close: inst
+            .get_typed_func(&mut *store, "proxy_on_downstream_connection_close")
+            .ok(),
+        upstream_close: inst
+            .get_typed_func(&mut *store, "proxy_on_upstream_connection_close")
             .ok(),
         done: inst.get_typed_func(&mut *store, "proxy_on_done").ok(),
         log: inst.get_typed_func(&mut *store, "proxy_on_log").ok(),
@@ -1011,6 +1053,8 @@ fn add_host(l: &mut Linker<Host>) -> wasmtime::Result<()> {
             let buf: Vec<u8> = match id {
                 REQUEST_BODY => h.stream.request_body.clone(),
                 RESPONSE_BODY => h.stream.response_body.clone(),
+                DOWNSTREAM_DATA => h.stream.downstream.clone(),
+                UPSTREAM_DATA => h.stream.upstream.clone(),
                 CALL_BODY => h.stream.call_body.clone(),
                 VM_CONFIGURATION => h.vm_config.to_vec(),
                 PLUGIN_CONFIGURATION => h.plugin_config.to_vec(),
@@ -1034,6 +1078,8 @@ fn add_host(l: &mut Linker<Host>) -> wasmtime::Result<()> {
             let n = match id {
                 REQUEST_BODY => h.stream.request_body.len(),
                 RESPONSE_BODY => h.stream.response_body.len(),
+                DOWNSTREAM_DATA => h.stream.downstream.len(),
+                UPSTREAM_DATA => h.stream.upstream.len(),
                 CALL_BODY => h.stream.call_body.len(),
                 VM_CONFIGURATION => h.vm_config.len(),
                 PLUGIN_CONFIGURATION => h.plugin_config.len(),
@@ -1057,6 +1103,8 @@ fn add_host(l: &mut Linker<Host>) -> wasmtime::Result<()> {
             let buf = match id {
                 REQUEST_BODY => &mut s.request_body,
                 RESPONSE_BODY => &mut s.response_body,
+                DOWNSTREAM_DATA => &mut s.downstream,
+                UPSTREAM_DATA => &mut s.upstream,
                 _ => return NOT_FOUND,
             };
             let start = usize::try_from(start).unwrap_or(usize::MAX).min(buf.len());
@@ -1241,8 +1289,13 @@ fn add_host(l: &mut Linker<Host>) -> wasmtime::Result<()> {
     l.func_wrap(
         env,
         "proxy_continue_stream",
-        |mut c: C<'_>, _t: i32| -> i32 {
-            c.data_mut().stream.resumed = true;
+        |mut c: C<'_>, t: i32| -> i32 {
+            let s = &mut c.data_mut().stream;
+            match t {
+                DOWNSTREAM_DATA => s.continued[0] = true,
+                UPSTREAM_DATA => s.continued[1] = true,
+                _ => s.resumed = true,
+            }
             OK
         },
     )?;
@@ -1293,7 +1346,12 @@ fn add_host(l: &mut Linker<Host>) -> wasmtime::Result<()> {
             }
         },
     )?;
-    l.func_wrap(env, "proxy_close_stream", |_: C<'_>, _t: i32| -> i32 { OK })?;
+    l.func_wrap(env, "proxy_close_stream", |mut c: C<'_>, t: i32| -> i32 {
+        if matches!(t, DOWNSTREAM_DATA | UPSTREAM_DATA) {
+            c.data_mut().stream.closed = true;
+        }
+        OK
+    })?;
     l.func_wrap(
         env,
         "proxy_define_metric",
@@ -1625,51 +1683,66 @@ fn monotonic_ns() -> u64 {
     START.elapsed().as_nanos() as u64
 }
 
-/// Plugins by site, then route.
+/// Plugins by site or stream, then route.
 pub(crate) type Table = Box<[Box<[Plugins]>]>;
 
-/// Builds the plugins of every route filter of `rt`, sharing one per
-/// identical filter and taking over those of `old` that did not change, so
-/// their started instances carry over.
-pub(crate) fn build(rt: &proxelo_snapshot::Runtime, old: Option<&Table>) -> Result<Table, String> {
+/// Builds the plugins of every route filter of `rt`, for sites and for
+/// streams, sharing one per identical filter and taking over those of `old`
+/// that did not change, so their started instances carry over.
+pub(crate) fn build(
+    rt: &proxelo_snapshot::Runtime,
+    old: Option<[&Table; 2]>,
+) -> Result<(Table, Table), String> {
     let mut made: Vec<Arc<Plugin>> = old
         .into_iter()
+        .flatten()
         .flat_map(|t| {
             t.iter()
                 .flat_map(|s| s.iter().flat_map(|r| r.iter().cloned()))
         })
         .collect();
-    let mut out = Vec::with_capacity(rt.sites.len());
-    for (si, s) in rt.sites.iter().enumerate() {
-        let mut routes = Vec::with_capacity(s.routes.len());
-        for (ri, r) in s.routes.iter().enumerate() {
-            let mut ps = Vec::with_capacity(r.access.wasm.len());
-            for (fi, f) in r.access.wasm.iter().enumerate() {
-                let m = &rt.wasm_modules[f.module as usize];
-                let key = WasmFilter {
-                    module: 0,
-                    ..f.clone()
-                };
-                let p = match made
-                    .iter()
-                    .find(|p| p.sha256 == m.sha256 && p.filter == key && p.broken.is_none())
-                {
-                    Some(p) => p.clone(),
-                    None => {
-                        let p = Plugin::new(f, m).map_err(|e| {
-                            format!("sites[{si}].routes[{ri}].access.wasm[{fi}]: {e}")
-                        })?;
-                        made.push(p.clone());
-                        p
-                    }
-                };
-                ps.push(p);
-            }
-            routes.push(ps.into_boxed_slice());
+    let mut plugins = |filters: &[WasmFilter], at: &dyn Fn() -> String| {
+        let mut ps = Vec::with_capacity(filters.len());
+        for (fi, f) in filters.iter().enumerate() {
+            let m = &rt.wasm_modules[f.module as usize];
+            let key = WasmFilter {
+                module: 0,
+                ..f.clone()
+            };
+            let p = match made
+                .iter()
+                .find(|p| p.sha256 == m.sha256 && p.filter == key && p.broken.is_none())
+            {
+                Some(p) => p.clone(),
+                None => {
+                    let p = Plugin::new(f, m).map_err(|e| format!("{}[{fi}]: {e}", at()))?;
+                    made.push(p.clone());
+                    p
+                }
+            };
+            ps.push(p);
         }
-        out.push(routes.into_boxed_slice());
+        Ok::<Plugins, String>(ps.into_boxed_slice())
+    };
+    let mut sites = Vec::with_capacity(rt.sites.len());
+    for (si, s) in rt.sites.iter().enumerate() {
+        let routes = s.routes.iter().enumerate().map(|(ri, r)| {
+            plugins(&r.access.wasm, &|| {
+                format!("sites[{si}].routes[{ri}].access.wasm")
+            })
+        });
+        sites.push(routes.collect::<Result<_, _>>()?);
     }
-    Ok(out.into_boxed_slice())
+    let mut streams = Vec::with_capacity(rt.streams.len());
+    for (si, s) in rt.streams.iter().enumerate() {
+        let routes = s
+            .routes
+            .iter()
+            .enumerate()
+            .map(|(ri, r)| plugins(&r.wasm, &|| format!("streams[{si}].routes[{ri}].wasm")));
+        streams.push(routes.collect::<Result<_, _>>()?);
+    }
+    Ok((sites.into_boxed_slice(), streams.into_boxed_slice()))
 }
 
 /// Header lines of `pairs` that `from` lacks, compared with

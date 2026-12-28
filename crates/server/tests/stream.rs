@@ -544,3 +544,139 @@ fn udp_bind() {
     let want = transparent_allowed().then_some("127.0.0.1");
     assert_eq!(ask(transparent).as_deref(), want);
 }
+
+/// Stores a plugin with these bodies for proxy_on_new_connection,
+/// proxy_on_downstream_data and proxy_on_upstream_data; `tag` is the byte at
+/// address 0.
+fn l4_module(tag: &str, new: &str, down: &str, up: &str) -> ir::WasmModule {
+    let wat = format!(
+        r#"(module
+  (import "env" "proxy_set_buffer_bytes"
+    (func $set (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_continue_stream" (func $continue (param i32) (result i32)))
+  (import "env" "proxy_close_stream" (func $close (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "{tag}")
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 4096))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_new_connection") (param i32) (result i32) {new})
+  (func (export "proxy_on_downstream_data") (param i32 i32 i32) (result i32) {down})
+  (func (export "proxy_on_upstream_data") (param i32 i32 i32) (result i32) {up}))"#
+    );
+    let bytes = wat::parse_str(wat).unwrap();
+    let sha256 = proxelo_snapshot::hex(&openssl::sha::sha256(&bytes));
+    proxelo_server::store_wasm_module(&sha256, &bytes).unwrap();
+    ir::WasmModule { sha256 }
+}
+
+/// Plugins see the client's bytes in order and the upstream's in reverse,
+/// may change, hold and release them, and may close the session.
+#[test]
+fn wasm_plugins() {
+    const PASS: &str = "(i32.const 0)";
+    let dir = std::env::temp_dir().join(format!("pxl4wasm-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    proxelo_server::set_wasm_dir(dir.clone());
+
+    let put = |id: u8| {
+        format!(
+            "(if (local.get 1) (then (drop (call $set (i32.const {id}) (i32.const 0) \
+             (i32.const 0) (i32.const 0) (i32.const 1))))) (i32.const 0)"
+        )
+    };
+    // Holds the client's bytes until there are four.
+    let four = format!(
+        "(if (i32.and (i32.lt_u (local.get 1) (i32.const 4)) (i32.eqz (local.get 2))) \
+         (then (return (i32.const 1)))) {}",
+        put(2)
+    );
+    let close = "(drop (call $close (i32.const 2))) (i32.const 0)";
+    let release = "(drop (call $continue (i32.const 3))) (i32.const 0)";
+    let modules = vec![
+        l4_module("a", PASS, &four, &put(3)),
+        l4_module("b", PASS, &four, &put(3)),
+        // Holds what the upstream sends until the client has sent something.
+        l4_module("c", PASS, release, "(i32.const 1)"),
+        l4_module("d", close, PASS, PASS),
+        l4_module("e", PASS, close, PASS),
+        l4_module("f", PASS, "(unreachable)", PASS),
+    ];
+
+    let echo = backend(|_, req| req.to_vec());
+    // Speaks first, then says what it got.
+    let greeter = TcpListener::bind("127.0.0.1:0").unwrap();
+    let greets = greeter.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in greeter.incoming() {
+            let mut s = s.unwrap();
+            s.write_all(b"hello").unwrap();
+            let mut b = [0; 2];
+            let _ = s.read_exact(&mut b);
+        }
+    });
+
+    let plugin = |module: u32| ir::WasmFilter {
+        module,
+        name: format!("p{module}"),
+        ..Default::default()
+    };
+    let with = |upstream: u32, wasm: Vec<ir::WasmFilter>| {
+        let addr = common::free_addr();
+        let mut s = stream(addr);
+        s.half_close = true;
+        s.routes[0].upstream = upstream;
+        s.routes[0].wasm = wasm;
+        (addr, s)
+    };
+    let (order, s0) = with(0, vec![plugin(0), plugin(1)]);
+    let (held, s1) = with(1, vec![plugin(2)]);
+    let (refused, s2) = with(0, vec![plugin(3)]);
+    let (closed, s3) = with(0, vec![plugin(4)]);
+    let (trapped, s4) = with(0, vec![plugin(5)]);
+    let (open, s5) = with(
+        0,
+        vec![ir::WasmFilter {
+            fail_open: true,
+            ..plugin(5)
+        }],
+    );
+    start(&ir::Snapshot {
+        upstreams: vec![upstream(echo), upstream(greets)],
+        streams: vec![s0, s1, s2, s3, s4, s5],
+        wasm_modules: modules,
+        ..Default::default()
+    });
+
+    let mut c = client(order);
+    c.write_all(b"hi").unwrap();
+    thread::sleep(Duration::from_millis(100));
+    c.write_all(b"yo!").unwrap();
+    c.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(read_all(&mut c), "abbahiyo!");
+
+    let mut c = client(held);
+    c.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut b = [0; 5];
+    assert!(c.read(&mut b).is_err(), "bytes were not held");
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c.write_all(b"go").unwrap();
+    c.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"hello");
+
+    let ask = |addr| {
+        let mut c = client(addr);
+        let _ = c.write_all(b"ping");
+        let _ = c.shutdown(Shutdown::Write);
+        let mut out = Vec::new();
+        let _ = c.read_to_end(&mut out);
+        String::from_utf8(out).unwrap()
+    };
+    assert_eq!(ask(refused), "");
+    assert_eq!(ask(closed), "");
+    assert_eq!(ask(trapped), "");
+    assert_eq!(ask(open), "ping");
+    let _ = std::fs::remove_dir_all(dir);
+}

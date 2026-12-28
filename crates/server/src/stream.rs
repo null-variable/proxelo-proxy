@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use proxelo_snapshot::{Stream, StreamContent, Template, TimeMetric};
+use proxelo_snapshot::{Stream, StreamContent, Template, TimeMetric, WasmPhase};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -21,6 +21,7 @@ use crate::exchange::Exchange;
 use crate::io::Stream as Client;
 use crate::limits::Hold;
 use crate::upstream::{Choice, Picked, State, UpStream};
+use crate::wasm::{Chain, Tap, Way};
 use crate::{Active, HANDSHAKE_TIMEOUT, Server, log, metrics, tls};
 
 /// nginx preread_timeout and preread_buffer_size.
@@ -408,13 +409,14 @@ fn finish(active: &Active, s: &Stream, x: &mut Exchange, status: u16) {
 }
 
 /// The upstream of the session's SNI name and its state, through the
-/// route's target when it has one; `Err` is the status, 500 when no route
-/// matches.
+/// route's target when it has one, and the route's plugins, of `plugins` by
+/// route; `Err` is the status, 500 when no route matches.
 async fn route<'a>(
     active: &'a Active,
     s: &Stream,
+    plugins: &[crate::wasm::Plugins],
     x: &mut Exchange,
-) -> Result<(u32, crate::dynamic::Ups<'a>), u16> {
+) -> Result<(u32, crate::dynamic::Ups<'a>, Chain), u16> {
     let name = x
         .tls
         .as_ref()
@@ -427,19 +429,42 @@ async fn route<'a>(
                 .filter(|n| !n.is_empty())
         });
     let to = x.proxy.as_ref().map(|h| h.dst);
-    let (upstream, target) = match s.route(name, to) {
-        Ok(Some(r)) => {
+    let mut chain = Chain::default();
+    let (upstream, target) = match s.route_index(name, to) {
+        Ok(Some(i)) => {
+            let r = &s.routes[i];
+            let plugins = plugins.get(i).map_or(&[][..], |p| p);
+            let sni = name.unwrap_or_default();
+            chain
+                .open(
+                    plugins,
+                    &[WasmPhase::Authn, WasmPhase::Authz],
+                    x,
+                    sni,
+                    &active.upstreams,
+                )
+                .await?;
             if !r.authorizations.is_empty() {
                 let auth = crate::access::connection_auth(x, name.unwrap_or_default());
                 if !proxelo_snapshot::Authorization::pass(&r.authorizations, x, &auth) {
                     return Err(403);
                 }
             }
+            chain
+                .open(
+                    plugins,
+                    &[WasmPhase::Unspecified],
+                    x,
+                    sni,
+                    &active.upstreams,
+                )
+                .await?;
             (r.upstream, r.target.as_ref())
         }
         _ => return Err(500),
     };
-    crate::dynamic::upstream(active, x, upstream, target, false).await
+    let (upstream, ups) = crate::dynamic::upstream(active, x, upstream, target, false).await?;
+    Ok((upstream, ups, chain))
 }
 
 /// Picks a target of `upstream` and connects, trying the next one on
@@ -594,15 +619,16 @@ impl Activity {
     }
 }
 
-/// One direction of a relay: reads from `from`, writes to `to`, paced.
+/// One direction of a relay: reads from `from`, writes to `to`, paced, what
+/// the plugins of `tap` make of it.
 /// Returns at its end of data (Ok) or on an error or idle timeout (Err).
 async fn pump<R, W>(
     from: &mut R,
     to: &mut W,
     (read, send): (Option<Duration>, Duration),
     activity: &Activity,
-    pace: Pace,
-    done: &std::sync::atomic::AtomicU64,
+    (pace, done): (Pace, &std::sync::atomic::AtomicU64),
+    tap: Option<(&Tap, Way)>,
     mut first: impl FnMut(),
 ) -> Result<(), ()>
 where
@@ -621,24 +647,47 @@ where
                 }
             }
         };
-        let n = match activity.within(read, from.read(&mut buf[..max])).await {
-            Some(Ok(0)) => return Ok(()),
-            Some(Ok(n)) => n,
-            _ => return Err(()),
+        let reading = activity.within(read, from.read(&mut buf[..max]));
+        // None: no bytes came, but a plugin let go of some.
+        let got = match tap {
+            None => reading.await.map(|r| r.map(Some)),
+            Some((t, way)) => tokio::select! {
+                r = reading => r.map(|r| r.map(Some)),
+                () = t.woken(way) => Some(Ok(None)),
+            },
         };
+        let Some(Ok(got)) = got else {
+            return Err(());
+        };
+        let (n, end) = (got.unwrap_or(0), got == Some(0));
+        if end && tap.is_none() {
+            return Ok(());
+        }
         activity.touch(Duration::ZERO);
-        if done.load(Relaxed) == 0 {
+        if n > 0 && done.load(Relaxed) == 0 {
             first();
         }
+        let changed;
+        let out = match tap {
+            None => &buf[..n],
+            Some((t, way)) => {
+                t.count(way, n);
+                changed = t.data(way, &buf[..n], end).await?;
+                &changed[..]
+            }
+        };
         let mut at = 0;
-        while at < n {
-            match activity.within(Some(send), to.write(&buf[at..n])).await {
+        while at < out.len() {
+            match activity.within(Some(send), to.write(&out[at..])).await {
                 Some(Ok(w)) if w > 0 => at += w,
                 _ => return Err(()),
             }
             activity.touch(Duration::ZERO);
         }
-        done.fetch_add(n as u64, Relaxed);
+        done.fetch_add(out.len() as u64, Relaxed);
+        if end {
+            return Ok(());
+        }
         let wait = pace.after(n);
         if !wait.is_zero() {
             activity.touch(wait);
@@ -659,6 +708,7 @@ pub(crate) async fn relay<C, U>(
     half_close: bool,
     (upload, download): (u64, u64),
     picked: &mut Picked<'_>,
+    tap: Option<&Tap>,
 ) -> (u64, u64)
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -693,8 +743,8 @@ where
                 &mut uw,
                 up_limits,
                 &activity,
-                up_pace,
-                &sent_up,
+                (up_pace, &sent_up),
+                tap.map(|t| (t, Way::Up)),
                 || {},
             )
             .await;
@@ -709,8 +759,8 @@ where
                 &mut cw,
                 down_limits,
                 &activity,
-                down_pace,
-                &sent_down,
+                (down_pace, &sent_down),
+                tap.map(|t| (t, Way::Down)),
                 || header.store(true, Relaxed),
             )
             .await;
@@ -1176,7 +1226,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         }
         StreamContent::Proxy => {}
     }
-    let (upstream, ups) = match route(active, s, x).await {
+    let (upstream, ups, mut chain) = match route(active, s, &active.stream_wasm[si], x).await {
         Ok(u) => u,
         Err(status) => return Ended::Status(status),
     };
@@ -1184,6 +1234,16 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         Ok(c) => c,
         Err(status) => return Ended::Status(status),
     };
+    chain.connected = true;
+    let tap = (!chain.is_empty()).then(|| Tap::new(chain));
+    if let Some(t) = &tap
+        && !early.is_empty()
+    {
+        match t.data(Way::Up, &early, false).await {
+            Ok(d) => early = d,
+            Err(()) => return Ended::Status(200),
+        }
+    }
     let mut first = Vec::new();
     if s.proxy_protocol_v2 {
         let tls = match &client.io {
@@ -1212,12 +1272,14 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         s.half_close,
         rates,
         &mut picked,
+        tap.as_ref(),
     )
     .await;
+    let came = |way, n| tap.as_ref().map_or(n, |t| t.came(way));
     let ss = session(x);
-    ss.received += up_n;
+    ss.received += came(Way::Up, up_n);
     ss.upstream_sent += up_n;
-    ss.upstream_received += down_n;
+    ss.upstream_received += came(Way::Down, down_n);
     x.sent.bytes += down_n;
     Ended::Status(200)
 }
@@ -1311,7 +1373,8 @@ async fn udp_session(
         StreamContent::Pass(_) => return 500,
         StreamContent::Proxy => {}
     }
-    let (upstream, ups) = match route(active, s, x).await {
+    // validate() refuses plugins for UDP.
+    let (upstream, ups, _) = match route(active, s, &[], x).await {
         Ok(u) => u,
         Err(status) => return status,
     };

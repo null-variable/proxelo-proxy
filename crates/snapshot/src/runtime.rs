@@ -2001,6 +2001,8 @@ pub struct StreamRoute {
     destinations: Box<[SocketAddr]>,
     /// Every one must let the session pass.
     pub authorizations: Box<[crate::cond::Authorization]>,
+    /// Plugins run on the session's bytes, in order.
+    pub wasm: Box<[crate::wasm::WasmFilter]>,
     pub upstream: u32,
     /// proxy_pass with variables: the expanded host:port; the upstream is
     /// dynamic.
@@ -2047,7 +2049,12 @@ impl Stream {
     }
 }
 
-fn stream(s: &ir::Stream, at: &str, names: &[Box<str>]) -> Result<Stream, BuildError> {
+fn stream(
+    s: &ir::Stream,
+    at: &str,
+    names: &[Box<str>],
+    (wasm_modules, upstreams): (usize, usize),
+) -> Result<Stream, BuildError> {
     let err = |field: String, error: String| BuildError::Field { field, error };
     let template = |v: &str, field: &str| {
         Template::parse_in(v, names).map_err(|e| err(format!("{at}.{field}"), e))
@@ -2127,6 +2134,15 @@ fn stream(s: &ir::Stream, at: &str, names: &[Box<str>]) -> Result<Stream, BuildE
                         crate::cond::Authorization::build(a).map_err(|(f, e)| {
                             err(format!("{at}.routes[{r}].authorizations[{i}].{f}"), e)
                         })
+                    })
+                    .collect::<Result<_, _>>()?,
+                wasm: route
+                    .wasm
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        crate::wasm::filter(f, wasm_modules, upstreams)
+                            .map_err(|(f, e)| err(format!("{at}.routes[{r}].wasm[{i}].{f}"), e))
                     })
                     .collect::<Result<_, _>>()?,
                 upstream: route.upstream,
@@ -2679,7 +2695,10 @@ impl Runtime {
             .streams
             .iter()
             .enumerate()
-            .map(|(i, s)| stream(s, &format!("streams[{i}]"), &names))
+            .map(|(i, s)| {
+                let counts = (snap.wasm_modules.len(), snap.upstreams.len());
+                stream(s, &format!("streams[{i}]"), &names, counts)
+            })
             .collect::<Result<_, _>>()?;
         // nginx greets with the host name when a server has no server_name.
         let hostname = if snap.mails.iter().any(|m| m.server_name.is_empty()) {

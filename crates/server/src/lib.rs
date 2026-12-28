@@ -123,6 +123,8 @@ pub struct Active {
     quic: Box<[Option<quinn::ServerConfig>]>,
     /// proxy-wasm plugins of route filters, by site and route.
     wasm: wasm::Table,
+    /// Those of stream routes, by stream and route.
+    stream_wasm: wasm::Table,
     /// XSLT stylesheets and entity DTDs of route filters, by path.
     xslt: xslt::Table,
 }
@@ -565,7 +567,7 @@ fn build(
         .enumerate()
         .map(|(i, l)| l.http3.then(|| h3::config(&rt, i)).transpose())
         .collect::<Result<_, _>>()?;
-    let wasm = wasm::build(&rt, old.map(|o| &o.wasm))?;
+    let (wasm, stream_wasm) = wasm::build(&rt, old.map(|o| [&o.wasm, &o.stream_wasm]))?;
     let xslt = xslt::build(&rt)?;
     let upstreams = rt
         .upstreams
@@ -595,6 +597,7 @@ fn build(
         mail_tls,
         quic,
         wasm,
+        stream_wasm,
         xslt,
         rt,
     })

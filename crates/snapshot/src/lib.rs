@@ -595,6 +595,9 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
             return field(format!("{at}.pass"), "is only for TCP");
         }
         for (r, route) in st.routes.iter().enumerate() {
+            if st.udp && !route.wasm.is_empty() {
+                return field(format!("{at}.routes[{r}].wasm"), "is only for TCP");
+            }
             if route.upstream as usize >= upstreams {
                 return field(format!("{at}.routes[{r}].upstream"), "no such upstream");
             }
