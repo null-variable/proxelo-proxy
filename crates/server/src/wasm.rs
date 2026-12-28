@@ -2233,9 +2233,10 @@ impl Conn {
         Ok((body.len() as u64 <= max).then_some(body))
     }
 
-    /// Runs the filters on the upstream response head in `resp`. Returns
-    /// the headers as the filters left them when they changed them, paired
-    /// with the original ones. `Err` is the status to answer instead.
+    /// Runs the filters on the upstream response head in `resp`, in reverse,
+    /// as Envoy does. Returns the headers as the filters left them when they
+    /// changed them, paired with the original ones. `Err` is the status to
+    /// answer instead.
     pub(crate) async fn wasm_response(
         &mut self,
         status: u16,
@@ -2258,8 +2259,9 @@ impl Conn {
         let mut body = held.as_ref().map(|h| h.body.clone());
         let mut current = headers.clone();
         let mut meta = self.wasm.last_mut().and_then(|s| shared(s.stream()));
-        let mut i = 0;
-        while i < self.wasm.len() {
+        let mut i = self.wasm.len();
+        while i > 0 {
+            i -= 1;
             let s = &mut self.wasm[i];
             let max = s.plugin.response_body;
             let given = body
@@ -2290,7 +2292,6 @@ impl Conn {
                         self.wasm_local = Some(local);
                         return Err(status);
                     }
-                    i += 1;
                 }
                 Err(Failed(e)) => {
                     eprintln!("{e}");
@@ -2338,9 +2339,11 @@ impl Conn {
                 ));
             }
         }
-        let mut meta = self.wasm.last_mut().and_then(|s| shared(s.stream()));
-        let mut i = 0;
-        while i < self.wasm.len() {
+        // The first filter had the response last.
+        let mut meta = self.wasm.first_mut().and_then(|s| shared(s.stream()));
+        let mut i = self.wasm.len();
+        while i > 0 {
+            i -= 1;
             let s = &mut self.wasm[i];
             s.stream().response_trailers = current.clone();
             share(&meta, s.stream());
@@ -2350,7 +2353,6 @@ impl Conn {
                     st.local = None;
                     current = std::mem::take(&mut st.response_trailers);
                     meta = shared(st);
-                    i += 1;
                 }
                 Err(Failed(e)) => {
                     eprintln!("{e}");

@@ -639,6 +639,7 @@ fn wasm_phases() {
     wasm_path();
     wasm_empty_answer();
     wasm_shared_metadata();
+    wasm_response_order();
     let token = format!("Bearer {}", sign(r#"{"sub":"u1"}"#));
     let modules: Vec<_> = [
         header_plugin("x-late", "1"),
@@ -890,6 +891,78 @@ fn wasm_shared_metadata() {
             assert_eq!(header(&head, "x-seen"), ["ab", "ab"], "{head}");
         }
     }
+}
+
+/// Responses and their trailers pass the plugins in reverse.
+fn wasm_response_order() {
+    let sha = ["a", "b"].map(|name| {
+        let bytes = wat::parse_str(format!(
+            r#"(module
+  (import "env" "proxy_add_header_map_value"
+    (func $add (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "x-seen{name}")
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 1024))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32)
+    (drop (call $add (i32.const 2) (i32.const 0) (i32.const 6) (i32.const 6) (i32.const 1)))
+    (i32.const 0))
+  (func (export "proxy_on_response_trailers") (param i32 i32) (result i32)
+    (drop (call $add (i32.const 3) (i32.const 0) (i32.const 6) (i32.const 6) (i32.const 1)))
+    (i32.const 0)))"#
+        ))
+        .unwrap();
+        let sha256 = proxelo_snapshot::hex(&openssl::sha::sha256(&bytes));
+        proxelo_server::store_wasm_module(&sha256, &bytes).unwrap();
+        sha256
+    });
+    let mut route = answer(
+        "",
+        Access {
+            wasm: (0..2)
+                .map(|module| ir::WasmFilter {
+                    module,
+                    name: "p".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    route.action = Some(Action {
+        kind: Some(action::Kind::Proxy(ir::ProxyAction {
+            pass_trailers: true,
+            ..Default::default()
+        })),
+    });
+    let addr = start_upstreams(
+        vec![route],
+        sha.map(|sha256| ir::WasmModule { sha256 }).to_vec(),
+        vec![ir::Upstream {
+            targets: vec![ir::Target {
+                address: body_origin().to_string(),
+                weight: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    );
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(
+        b"POST /trailers HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+    )
+    .unwrap();
+    let mut r = String::new();
+    s.read_to_string(&mut r).unwrap();
+    let (head, _) = r.split_once("\r\n\r\n").unwrap();
+    assert_eq!(header(head, "x-seen"), ["b", "a"], "{r}");
+    assert!(
+        r.ends_with("0\r\nX-Up: 1\r\nx-seen: b\r\nx-seen: a\r\n\r\n"),
+        "{r}"
+    );
 }
 
 /// A plugin's own answer without a body has none: no default page.
