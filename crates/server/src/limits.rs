@@ -155,10 +155,51 @@ pub(crate) struct RateState(Mutex<Lru>);
 
 pub(crate) struct ConnState(Mutex<HashMap<Box<[u8]>, u32, FixedState>>);
 
+/// Bytes every request of a bandwidth zone draws from: when the bucket, which
+/// holds a second's worth, is full again.
+pub(crate) struct BandwidthState(Mutex<Instant>);
+
+impl BandwidthState {
+    fn new() -> Self {
+        Self(Mutex::new(Instant::now()))
+    }
+
+    /// Takes `bytes` at `rate` per second and returns how long to wait before
+    /// passing them on. Later callers queue behind.
+    fn take(&self, rate: u64, bytes: u64, now: Instant) -> Duration {
+        let mut full = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *full = (*full).max(now) + Duration::from_secs_f64(bytes as f64 / rate as f64);
+        (*full - now).saturating_sub(Duration::from_secs(1))
+    }
+}
+
+/// A bandwidth zone as a request uses it.
+#[derive(Clone)]
+pub(crate) struct Shared {
+    state: Arc<BandwidthState>,
+    pub rate: u64,
+}
+
+/// Waits until every zone of `shared` lets `bytes` pass.
+pub(crate) async fn draw(shared: &[Shared], bytes: u64) {
+    if bytes == 0 || shared.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let wait = shared
+        .iter()
+        .map(|s| s.state.take(s.rate, bytes, now))
+        .max();
+    if let Some(d) = wait.filter(|d| !d.is_zero()) {
+        tokio::time::sleep(d).await;
+    }
+}
+
 /// The state of every zone of a snapshot, indexed like its zones.
 pub(crate) struct Zones {
     rate: Box<[Arc<RateState>]>,
     conn: Box<[Arc<ConnState>]>,
+    bandwidth: Box<[Arc<BandwidthState>]>,
 }
 
 impl Zones {
@@ -186,7 +227,30 @@ impl Zones {
                 .unwrap_or_else(|| Arc::new(ConnState(Mutex::new(HashMap::default()))))
             })
             .collect();
-        Self { rate, conn }
+        let bandwidth = rt
+            .bandwidth_zones
+            .iter()
+            .map(|z| {
+                old.and_then(|(ort, oz)| {
+                    let i = ort.bandwidth_zones.iter().position(|o| o.id == z.id)?;
+                    Some(oz.bandwidth[i].clone())
+                })
+                .unwrap_or_else(|| Arc::new(BandwidthState::new()))
+            })
+            .collect();
+        Self {
+            rate,
+            conn,
+            bandwidth,
+        }
+    }
+
+    /// Bandwidth zone `i` of `rt`, whose state this is.
+    pub fn shared(&self, rt: &Runtime, i: u32) -> Shared {
+        Shared {
+            state: self.bandwidth[i as usize].clone(),
+            rate: rt.bandwidth_zones[i as usize].rate,
+        }
     }
 }
 

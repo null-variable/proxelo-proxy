@@ -1894,6 +1894,96 @@ fn answer_before_the_body() {
     }
 }
 
+/// Requests of a bandwidth zone share its rate, in the directions a route
+/// names; the first second's worth passes at once.
+#[test]
+fn shared_bandwidth() {
+    use path_match::Kind::Prefix;
+    use proxelo_api::snapshot::v1::{BandwidthZone, SharedBandwidth};
+    use std::time::Instant;
+    let big = canned(
+        Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: 40000\r\n\r\n{}",
+                "x".repeat(40000)
+            )
+            .into_boxed_str(),
+        )
+        .as_bytes(),
+    );
+    let (rec, seen) = recorder();
+    let limited = |path: &str, up: u32, zone: u32, request: bool| {
+        let mut r = route(Prefix, path, proxy(up));
+        r.shared_bandwidths = vec![SharedBandwidth {
+            zone,
+            request,
+            response: !request,
+        }];
+        r
+    };
+    let mut snap = snapshot(
+        vec![
+            limited("/down/", 0, 0, false),
+            limited("/up/", 1, 1, true),
+            limited("/up-free/", 0, 1, true),
+        ],
+        vec![upstream(&[big], 0), upstream(&[rec], 0)],
+    );
+    let zone = |id: &str| BandwidthZone {
+        id: id.into(),
+        rate: 40_000,
+    };
+    snap.bandwidth_zones = vec![zone("a"), zone("b")];
+    let (_, addr) = start(&snap);
+    let host = "Host: example.com\r\n";
+
+    // 80000 bytes in all: 40000 at once, the rest takes a second.
+    let t = Instant::now();
+    let both: Vec<_> = (0..2)
+        .map(|_| {
+            std::thread::spawn(move || {
+                let (h, b) = get(addr, &format!("GET /down/ HTTP/1.1\r\n{host}\r\n"));
+                assert_eq!(status(&h), 200, "{h}");
+                assert_eq!(b.len(), 40000);
+            })
+        })
+        .collect();
+    both.into_iter().for_each(|j| j.join().unwrap());
+    let took = t.elapsed();
+    assert!(took >= Duration::from_millis(900), "{took:?}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+
+    // A limit on requests leaves responses alone.
+    let t = Instant::now();
+    for _ in 0..3 {
+        let (h, _) = get(addr, &format!("GET /up-free/ HTTP/1.1\r\n{host}\r\n"));
+        assert_eq!(status(&h), 200, "{h}");
+    }
+    assert!(
+        t.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        t.elapsed()
+    );
+
+    let t = Instant::now();
+    let body = "y".repeat(80_000);
+    let (h, _) = get(
+        addr,
+        &format!("POST /up/ HTTP/1.1\r\n{host}Content-Length: 80000\r\n\r\n{body}"),
+    );
+    assert_eq!(status(&h), 200, "{h}");
+    assert!(
+        seen.recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .ends_with('y')
+    );
+    assert!(
+        t.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
 /// Header rules take the proxy's own Server header away or replace it, on
 /// files, returns, error pages, proxied answers and those made before a
 /// route is chosen (headers-more, Caddy's `header -Server`).

@@ -17,7 +17,9 @@ use proxelo_api::snapshot::v1::{
     post_action, rewrite, rewrite_if, try_files, upstream,
 };
 
-use crate::access::{self, Access, Bandwidth, ConnZone, RateZone, RealIp};
+use crate::access::{
+    self, Access, Bandwidth, BandwidthZone, ConnZone, RateZone, RealIp, SharedBandwidth,
+};
 use crate::cache::{self, Cache, CacheZone};
 use crate::compression::{self, Compression};
 use crate::cond::{Cond, Facts};
@@ -40,6 +42,7 @@ pub struct Runtime {
     pub tracers: Box<[Tracer]>,
     pub rate_zones: Box<[RateZone]>,
     pub conn_zones: Box<[ConnZone]>,
+    pub bandwidth_zones: Box<[BandwidthZone]>,
     pub streams: Box<[Stream]>,
     pub mails: Box<[crate::Mail]>,
     /// Variables of map, geo and split_clients, by `Part::Lookup` index.
@@ -859,6 +862,7 @@ pub struct Route {
     pub tracer: Option<u32>,
     pub access: Access,
     pub bandwidth: Option<Bandwidth>,
+    pub shared_bandwidths: Box<[SharedBandwidth]>,
     /// Index into `Runtime::compressions`.
     pub compression: Option<u32>,
     pub cache: Option<Box<Cache>>,
@@ -2324,6 +2328,7 @@ impl Runtime {
                 named_base: tree_len(&site.routes) as u32,
                 rate_zones: snap.rate_zones.len(),
                 conn_zones: snap.conn_zones.len(),
+                bandwidth_zones: snap.bandwidth_zones.len(),
                 upstreams: snap.upstreams.len(),
                 wasm_modules: snap.wasm_modules.len(),
                 cache_zones: snap.cache_zones.len(),
@@ -2690,6 +2695,17 @@ impl Runtime {
                 })
             })
             .collect::<Result<_, _>>()?;
+        let bandwidth_zones = snap
+            .bandwidth_zones
+            .iter()
+            .enumerate()
+            .map(|(i, z)| {
+                access::bandwidth_zone(z).map_err(|(f, error)| BuildError::Field {
+                    field: format!("bandwidth_zones[{i}].{f}"),
+                    error,
+                })
+            })
+            .collect::<Result<_, _>>()?;
 
         let streams = snap
             .streams
@@ -2747,6 +2763,7 @@ impl Runtime {
             tracers,
             rate_zones,
             conn_zones,
+            bandwidth_zones,
             lookups: lookups.into(),
             compressions: compressions.into(),
             cache_zones,
@@ -2775,6 +2792,7 @@ struct SiteBuilder<'a> {
     named_base: u32,
     rate_zones: usize,
     conn_zones: usize,
+    bandwidth_zones: usize,
     upstreams: usize,
     wasm_modules: usize,
     cache_zones: usize,
@@ -3063,6 +3081,15 @@ impl SiteBuilder<'_> {
                 None => Access::default(),
             },
             bandwidth: route.bandwidth.as_ref().and_then(access::bandwidth),
+            shared_bandwidths: route
+                .shared_bandwidths
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    access::shared_bandwidth(b, self.bandwidth_zones)
+                        .map_err(|(f, e)| self.err(format!("{at}.shared_bandwidths[{i}].{f}"), e))
+                })
+                .collect::<Result<_, _>>()?,
             compression: self
                 .compression(route.compression.as_ref(), &format!("{at}.compression"))?,
             cache: route
@@ -3362,6 +3389,7 @@ impl Runtime {
             tracers: Box::default(),
             rate_zones: Box::default(),
             conn_zones: Box::default(),
+            bandwidth_zones: Box::default(),
             streams: Box::default(),
             mails: Box::default(),
             lookups: Arc::from([]),

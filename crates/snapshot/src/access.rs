@@ -546,6 +546,47 @@ pub(crate) fn forward_auth(
     })
 }
 
+/// A byte rate shared by every request that uses it.
+#[derive(Debug)]
+pub struct BandwidthZone {
+    pub id: Box<str>,
+    /// Bytes per second, not zero.
+    pub rate: u64,
+}
+
+/// The bodies of a route that draw from a [`BandwidthZone`].
+#[derive(Debug, Clone, Copy)]
+pub struct SharedBandwidth {
+    /// Index into `Runtime::bandwidth_zones`.
+    pub zone: u32,
+    pub request: bool,
+    pub response: bool,
+}
+
+pub(crate) fn bandwidth_zone(z: &ir::BandwidthZone) -> Result<BandwidthZone, Invalid> {
+    if z.rate == 0 {
+        return Err(("rate".into(), "must be positive".into()));
+    }
+    Ok(BandwidthZone {
+        id: z.id.as_str().into(),
+        rate: z.rate,
+    })
+}
+
+pub(crate) fn shared_bandwidth(
+    b: &ir::SharedBandwidth,
+    zones: usize,
+) -> Result<SharedBandwidth, Invalid> {
+    if b.zone as usize >= zones {
+        return Err(("zone".into(), "no such bandwidth zone".into()));
+    }
+    Ok(SharedBandwidth {
+        zone: b.zone,
+        request: b.request,
+        response: b.response,
+    })
+}
+
 pub(crate) fn bandwidth(b: &ir::Bandwidth) -> Option<Bandwidth> {
     (b.rate > 0).then_some(Bandwidth {
         rate: b.rate,

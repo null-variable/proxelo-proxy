@@ -11,6 +11,7 @@ use proxelo_snapshot::{Bandwidth, HeaderOps};
 
 use crate::compress;
 use crate::conn::{Conn, KeepAlive, body_len};
+use crate::exchange::Exchange;
 use crate::range::{self, Answer, Ranges, Span};
 use crate::reply;
 
@@ -38,7 +39,31 @@ pub(crate) async fn throttle(b: Bandwidth, before: u64, sent: u64, started: Inst
     }
 }
 
+impl Exchange {
+    /// At most `most` bytes for one write: no more than a second's worth of
+    /// the shared rates, so that the pace is even.
+    pub(crate) fn shared_chunk(&self, most: u64) -> u64 {
+        let rates = self.shared_response.iter().map(|s| s.rate);
+        rates.fold(most, u64::min)
+    }
+}
+
 impl Conn {
+    /// Waits until the shared rates let the body bytes in `out` pass. Call
+    /// before each write of a response; its head does not count.
+    pub(crate) async fn draw_response(&mut self) {
+        if self.x.shared_response.is_empty() {
+            return;
+        }
+        let head = if std::mem::replace(&mut self.x.head_written, true) {
+            0
+        } else {
+            memchr::memmem::find(&self.out, b"\r\n\r\n").map_or(0, |i| i + 4)
+        };
+        let body = (self.out.len() - head) as u64;
+        crate::limits::draw(&self.x.shared_response, body).await;
+    }
+
     /// Sends a static file, or the parts a Range header asks for (nginx's
     /// range filter, which runs after error_page: a 416 is not redirected).
     pub async fn send_file(
@@ -334,6 +359,7 @@ impl Conn {
             }
             if (last || self.out.len() >= FILE_CHUNK) && !self.out.is_empty() {
                 self.x.sent.bytes += self.out.len() as u64;
+                self.draw_response().await;
                 if self
                     .client
                     .send(&self.out, self.x.http.send_timeout)
@@ -414,6 +440,7 @@ impl Conn {
             }
             if (last || self.out.len() >= FILE_CHUNK) && !self.out.is_empty() {
                 self.x.sent.bytes += self.out.len() as u64;
+                self.draw_response().await;
                 if self
                     .client
                     .send(&self.out, self.x.http.send_timeout)
@@ -451,6 +478,7 @@ impl Conn {
         if span.end - span.start >= SENDFILE_MIN
             && map.is_none()
             && self.x.bandwidth.is_none()
+            && self.x.shared_response.is_empty()
             && self.client.can_send_file()
         {
             let head = std::mem::take(&mut self.out);
@@ -475,7 +503,7 @@ impl Conn {
                 Some(b) if self.x.paced >= b.after => b.rate.clamp(1, FILE_CHUNK as u64),
                 _ => FILE_CHUNK as u64,
             };
-            let want = left.min(chunk) as usize;
+            let want = left.min(self.x.shared_chunk(chunk)) as usize;
             self.out.resize(start + want, 0);
             // pread: no seek per span, and the file position is unused.
             let n = match file.read_at(&mut self.out[start..], at) {
@@ -487,6 +515,7 @@ impl Conn {
             crate::filter::map_bytes(map, &mut self.out[start..]);
             at += n as u64;
             left -= n as u64;
+            self.draw_response().await;
             if self
                 .client
                 .send(&self.out, self.x.http.send_timeout)

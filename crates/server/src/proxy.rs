@@ -1900,6 +1900,7 @@ impl Conn {
             return Ok(());
         }
         self.x.sent.bytes += self.out.len() as u64;
+        self.draw_response().await;
         let mut r = self
             .client
             .send(&self.out, self.x.http.send_timeout)
@@ -2046,6 +2047,7 @@ impl Conn {
                 }
                 _ => BODY_BUF,
             };
+            let max = self.x.shared_chunk(max as u64) as usize;
             match self.read_upstream(up, max, t).await {
                 Ok(0) if matches!(mode, Mode::Encode | Mode::Raw) => {
                     if mode == Mode::Encode {

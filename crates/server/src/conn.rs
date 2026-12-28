@@ -907,6 +907,19 @@ impl Conn {
             }
             let outcome = phases.run(&mut self.x);
             done.route = phases.route;
+            self.x.shared_request.clear();
+            self.x.shared_response.clear();
+            if let Some(r) = phases.route {
+                for b in &site.routes[r as usize].shared_bandwidths {
+                    let s = active.zones.shared(&active.rt, b.zone);
+                    if b.request {
+                        self.x.shared_request.push(s.clone());
+                    }
+                    if b.response {
+                        self.x.shared_response.push(s);
+                    }
+                }
+            }
             if self.x.trace.is_none()
                 && let Some(t) = tracer(site, phases.route)
             {
@@ -1260,12 +1273,12 @@ impl Conn {
                     _ => return Err(Fail::Client),
                 }
             }
-            let (take, done) = match &mut self.body {
+            let (take, bytes, done) = match &mut self.body {
                 BodyLeft::None => unreachable!(),
                 BodyLeft::Length(n) => {
                     let take = (*n).min(self.buf.end as u64);
                     *n -= take;
-                    (take as usize, *n == 0)
+                    (take as usize, take, *n == 0)
                 }
                 BodyLeft::Chunked(dec, total) => {
                     let mut data = 0;
@@ -1290,9 +1303,12 @@ impl Conn {
                     if *total > max {
                         return Err(Fail::TooLarge);
                     }
-                    (take, dec.is_done())
+                    (take, data, dec.is_done())
                 }
             };
+            if !matches!(sink, Sink::Drop) {
+                crate::limits::draw(&self.x.shared_request, bytes).await;
+            }
             match &mut sink {
                 Sink::Drop => {}
                 Sink::Upstream(u, t) => {

@@ -133,6 +133,12 @@ pub(crate) struct Exchange {
     pub bandwidth: Option<proxelo_snapshot::Bandwidth>,
     /// Bytes written to the client so far, for the bandwidth limit.
     pub paced: u64,
+    /// Byte rates the request body shares with other requests.
+    pub shared_request: Vec<crate::limits::Shared>,
+    /// Byte rates the response body shares with other requests.
+    pub shared_response: Vec<crate::limits::Shared>,
+    /// Part of the response was written, its head included.
+    pub head_written: bool,
     /// Upstream body reads of the response being relayed (nginx
     /// proxy_limit_rate); `rate` zero: no limit.
     pub upstream_pace: proxelo_snapshot::Bandwidth,
@@ -380,6 +386,9 @@ impl Exchange {
             oidc_email: Vec::new(),
             bandwidth: None,
             paced: 0,
+            shared_request: Vec::new(),
+            shared_response: Vec::new(),
+            head_written: false,
             upstream_pace: proxelo_snapshot::Bandwidth { rate: 0, after: 0 },
             upstream_read: 0,
             upstream_since: now,
@@ -529,6 +538,9 @@ impl Exchange {
         self.err_lines.clear();
         self.bandwidth = None;
         self.paced = 0;
+        self.shared_request.clear();
+        self.shared_response.clear();
+        self.head_written = false;
         self.upstream_pace.rate = 0;
         self.lookup_vals.clear();
         self.lookup_vals.resize(self.lookups.len(), None);
