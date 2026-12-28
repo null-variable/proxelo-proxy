@@ -2,7 +2,7 @@
 //! checked after the path picked a route.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 
 use cel::{Context, Env, Program, Value};
@@ -90,6 +90,14 @@ pub struct Auth<'a> {
     pub cert_issuer: &'a str,
     pub oidc_subject: &'a [u8],
     pub oidc_email: &'a [u8],
+    /// SPIFFE ID of a mesh client.
+    pub principal: &'a str,
+    /// The connection's ends, those of its PROXY protocol header if any.
+    pub source: Option<SocketAddr>,
+    pub destination: Option<SocketAddr>,
+    pub server_name: &'a [u8],
+    /// Normalized path before any rewrite.
+    pub request_path: &'a [u8],
 }
 
 /// Allow and deny expressions over `request` and `auth`.
@@ -135,6 +143,10 @@ impl Authorization {
     }
 }
 
+fn ip(a: Option<SocketAddr>) -> String {
+    a.map_or_else(String::new, |a| a.ip().to_canonical().to_string())
+}
+
 impl Auth<'_> {
     fn value(&self) -> HashMap<String, Value> {
         HashMap::from([
@@ -148,6 +160,15 @@ impl Auth<'_> {
             ("cert_issuer".to_string(), self.cert_issuer.into()),
             ("oidc_subject".to_string(), text(self.oidc_subject)),
             ("oidc_email".to_string(), text(self.oidc_email)),
+            ("principal".to_string(), self.principal.into()),
+            ("source_ip".to_string(), ip(self.source).into()),
+            ("destination_ip".to_string(), ip(self.destination).into()),
+            (
+                "destination_port".to_string(),
+                Value::Int(self.destination.map_or(0, |a| i64::from(a.port()))),
+            ),
+            ("server_name".to_string(), text(self.server_name)),
+            ("request_path".to_string(), text(self.request_path)),
         ])
     }
 }
@@ -563,5 +584,79 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    /// What the control plane writes for Istio's AuthorizationPolicies.
+    #[test]
+    fn mesh_policy_expressions() {
+        let req = Req {
+            headers: vec![("Host", "api.shop:8080"), ("X-Team", "abc")],
+            method: "GET",
+            args: "",
+        };
+        let claims = serde_json::json!({"iss": "https://id", "sub": "u", "groups": ["ops", "dev"]});
+        let auth = Auth {
+            claims: Some(&claims),
+            principal: "spiffe://cluster.local/ns/shop/sa/web",
+            source: Some("[::ffff:10.1.2.3]:7000".parse().unwrap()),
+            destination: Some("10.0.0.10:8080".parse().unwrap()),
+            request_path: b"/api/1/x",
+            ..Auth::default()
+        };
+        let holds = |e: &str| {
+            let a = Authorization::build(&ir::Authorization {
+                allow: vec![e.into()],
+                deny: vec![],
+            })
+            .unwrap();
+            let d = Authorization::build(&ir::Authorization {
+                allow: vec![],
+                deny: vec![e.into()],
+            })
+            .unwrap();
+            let yes = Authorization::pass(&[a], &req, &auth);
+            // Not merely an expression that cannot be evaluated.
+            assert_eq!(yes, !Authorization::pass(&[d], &req, &auth), "{e}");
+            yes
+        };
+        for (e, want) in [
+            (r#"auth.principal.matches("^(?:.*/ns/sh.*/.*)$")"#, true),
+            (
+                r#"auth.principal.matches("^(?:spiffe://.+/ns/shop/(?:.+/|)sa/we(?:/.+)?)$")"#,
+                false,
+            ),
+            (
+                r#"(auth.source_ip != "" && cidr("10.1.0.0/16").containsIP(ip(auth.source_ip)))"#,
+                true,
+            ),
+            (
+                r#"(auth.source_ip != "" && cidr("fd00::/8").containsIP(ip(auth.source_ip)))"#,
+                false,
+            ),
+            ("auth.destination_port == 8080", true),
+            (
+                r#"("host" in request.headers && request.headers["host"].matches("^(?:(?is)API\\.shop:.*)$"))"#,
+                true,
+            ),
+            (r#"auth.request_path.matches("^(?:/api/[^/]+/x)$")"#, true),
+            (
+                r#"("x-none" in request.headers && request.headers["x-none"] == "a")"#,
+                false,
+            ),
+            (
+                r#"("groups" in auth.claims && (type(auth.claims["groups"]) == list ? auth.claims["groups"].exists(c, string(c) == "dev") : string(auth.claims["groups"]) == "dev"))"#,
+                true,
+            ),
+            (
+                r#"("iss" in auth.claims && (type(auth.claims["iss"]) == list ? auth.claims["iss"].exists(c, string(c) == "https://id") : string(auth.claims["iss"]) == "https://id"))"#,
+                true,
+            ),
+            (
+                r#"("azp" in auth.claims && (type(auth.claims["azp"]) == list ? auth.claims["azp"].exists(c, string(c) == "x") : string(auth.claims["azp"]) == "x"))"#,
+                false,
+            ),
+        ] {
+            assert_eq!(holds(e), want, "{e}");
+        }
     }
 }

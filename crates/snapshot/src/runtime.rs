@@ -477,6 +477,9 @@ pub struct Listener {
     /// Index into `streams` of the TLS passthrough stream: a connection
     /// whose SNI name one of its routes matches goes to it untouched.
     pub passthrough: Option<u32>,
+    /// Index into `streams` of the one that serves connections by their
+    /// PROXY protocol destination.
+    pub destination_stream: Option<u32>,
     /// Sites by the PROXY protocol destination they serve.
     destinations: HashMap<SocketAddr, Destination>,
     hosts: Hosts,
@@ -1955,6 +1958,10 @@ pub struct StreamRoute {
     names: Hosts,
     /// No names: matches every session.
     any: bool,
+    /// PROXY protocol destinations it is for; empty: any.
+    destinations: Box<[SocketAddr]>,
+    /// Every one must let the session pass.
+    pub authorizations: Box<[crate::cond::Authorization]>,
     pub upstream: u32,
     /// proxy_pass with variables: the expanded host:port; the upstream is
     /// dynamic.
@@ -1965,13 +1972,29 @@ pub struct StreamRoute {
 
 impl Stream {
     /// The first route matching the lowercase SNI name.
-    pub fn route(&self, name: Option<&[u8]>) -> Result<Option<&StreamRoute>, MatchError> {
-        Ok(self.route_index(name)?.map(|i| &self.routes[i]))
+    pub fn route(
+        &self,
+        name: Option<&[u8]>,
+        to: Option<SocketAddr>,
+    ) -> Result<Option<&StreamRoute>, MatchError> {
+        Ok(self.route_index(name, to)?.map(|i| &self.routes[i]))
+    }
+
+    /// Whether a route is for the PROXY protocol destination `to` by name.
+    pub fn serves(&self, to: SocketAddr) -> bool {
+        self.routes.iter().any(|r| r.destinations.contains(&to))
     }
 
     /// The index in `routes` of [`Self::route`].
-    pub fn route_index(&self, name: Option<&[u8]>) -> Result<Option<usize>, MatchError> {
+    pub fn route_index(
+        &self,
+        name: Option<&[u8]>,
+        to: Option<SocketAddr>,
+    ) -> Result<Option<usize>, MatchError> {
         for (i, r) in self.routes.iter().enumerate() {
+            if !r.destinations.is_empty() && !to.is_some_and(|t| r.destinations.contains(&t)) {
+                continue;
+            }
             if r.any {
                 return Ok(Some(i));
             }
@@ -2047,6 +2070,26 @@ fn stream(s: &ir::Stream, at: &str, names: &[Box<str>]) -> Result<Stream, BuildE
             Ok(StreamRoute {
                 names,
                 any: route.server_names.is_empty(),
+                destinations: route
+                    .destinations
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| {
+                        d.parse::<SocketAddr>().map_err(|e| {
+                            err(format!("{at}.routes[{r}].destinations[{i}]"), e.to_string())
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
+                authorizations: route
+                    .authorizations
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        crate::cond::Authorization::build(a).map_err(|(f, e)| {
+                            err(format!("{at}.routes[{r}].authorizations[{i}].{f}"), e)
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
                 upstream: route.upstream,
                 target: optional(&route.target, &format!("routes[{r}].target"))?,
                 tls: route
@@ -2167,6 +2210,7 @@ impl Runtime {
                 quic: Quic::build(l.quic.as_ref()),
                 head: RequestHead::build(l.head.as_ref()),
                 passthrough: l.passthrough,
+                destination_stream: l.destination_stream,
                 destinations: HashMap::new(),
                 hosts: Hosts::default(),
                 default_site: l.default_site,

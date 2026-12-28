@@ -185,8 +185,24 @@ pub(crate) fn check(x: &mut Exchange, a: &Access) -> Result<(), u16> {
     Ok(())
 }
 
+/// What is known of the connection of `x` itself, with its SNI name.
+pub(crate) fn connection_auth<'a>(x: &'a Exchange, server_name: &'a [u8]) -> Auth<'a> {
+    let h = x.proxy.as_ref();
+    Auth {
+        principal: h.and_then(|h| h.identity.as_deref()).unwrap_or_default(),
+        source: Some(h.map_or(x.conn_peer, |h| h.src)),
+        destination: Some(h.map_or(x.local, |h| h.dst)),
+        server_name,
+        ..Auth::default()
+    }
+}
+
 /// The CEL allow and deny expressions, over what the checks before found.
 fn authorize(x: &Exchange, a: &Access) -> Result<(), u16> {
+    if a.authorizations.is_empty() {
+        return Ok(());
+    }
+    let request_path = x.received_path();
     let cert = x
         .tls
         .as_ref()
@@ -203,6 +219,8 @@ fn authorize(x: &Exchange, a: &Access) -> Result<(), u16> {
         cert_issuer: cert.map_or("", |t| &t.client_issuer),
         oidc_subject: if a.oidc.is_some() { &x.oidc_sub } else { b"" },
         oidc_email: if a.oidc.is_some() { &x.oidc_email } else { b"" },
+        request_path: &request_path,
+        ..connection_auth(x, x.tls.as_ref().map_or(b"", |t| &t.server_name))
     };
     if Authorization::pass(&a.authorizations, x, &auth) {
         Ok(())

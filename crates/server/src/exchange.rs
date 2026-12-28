@@ -584,6 +584,14 @@ impl Exchange {
         Ok(())
     }
 
+    /// The normalized path as received, before any rewrite.
+    pub fn received_path(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        // An invalid one was answered with 400 before.
+        let _ = normalize_path_with(self.req.path.get(&self.head), &mut out, !self.keep_slashes);
+        out
+    }
+
     /// The host for site lookup, `None` when the request has none.
     /// $request_port: the port of the host the request names.
     pub fn request_port(&self) -> Option<u16> {

@@ -348,6 +348,16 @@ impl Server {
                 active = self.active();
             }
         }
+        // A destination that is not HTTP: the client may wait for the server
+        // to speak first, so nothing is read here.
+        if let Some(to) = proxy.as_ref().map(|h: &pp::Header| h.dst)
+            && let Some(si) = index.and_then(|i| active.rt.listeners[i].destination_stream)
+            && active.rt.streams[si as usize].serves(to)
+        {
+            self.passthrough(active, si as usize, stream, local, peer, proxy)
+                .await;
+            return;
+        }
         // TLS passthrough: a ClientHello whose SNI name a route of the
         // listener's passthrough stream matches is that stream's to serve.
         if let Some(si) = index.and_then(|i| active.rt.listeners[i].passthrough) {
@@ -358,7 +368,10 @@ impl Server {
             let still = active.rt.listener(addr).and_then(|l| l.passthrough);
             if let Some(name) = name
                 && still == Some(si as u32)
-                && matches!(active.rt.streams[si].route(Some(&name)), Ok(Some(_)))
+                && matches!(
+                    active.rt.streams[si].route(Some(&name), proxy.as_ref().map(|h| h.dst)),
+                    Ok(Some(_))
+                )
             {
                 self.passthrough(active, si, stream, local, peer, proxy)
                     .await;

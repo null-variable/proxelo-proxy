@@ -3052,6 +3052,116 @@ fn listen_proxy_protocol() {
     assert!(buf.is_empty(), "{:?}", String::from_utf8_lossy(&buf));
 }
 
+/// A PROXY protocol v2 header from 10.0.0.1:7000 to `dst`, with ztunnel's
+/// identity TLV unless `id` is empty.
+fn mesh_header(dst: ([u8; 4], u16), id: &str) -> Vec<u8> {
+    let mut v = b"\r\n\r\n\0\r\nQUIT\n\x21\x11".to_vec();
+    let tlv = if id.is_empty() { 0 } else { 3 + id.len() };
+    v.extend((12 + tlv as u16).to_be_bytes());
+    v.extend([10, 0, 0, 1]);
+    v.extend(dst.0);
+    v.extend([0x1b, 0x58]);
+    v.extend(dst.1.to_be_bytes());
+    if !id.is_empty() {
+        v.push(0xD0);
+        v.extend((id.len() as u16).to_be_bytes());
+        v.extend(id.as_bytes());
+    }
+    v
+}
+
+/// A destination that is not HTTP is relayed from its first byte, also when
+/// the server speaks first, and only to the identities allowed; the others
+/// of the listener stay HTTP.
+#[test]
+fn streams_by_proxy_protocol_destination() {
+    use path_match::Kind::Prefix;
+    let db = TcpListener::bind("127.0.0.1:0").unwrap();
+    let db_addr = db.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in db.incoming() {
+            let mut s = s.unwrap();
+            s.write_all(b"hello\n").unwrap();
+            let mut b = [0; 4];
+            if s.read_exact(&mut b).is_ok() {
+                s.write_all(&b).unwrap();
+            }
+        }
+    });
+    let only = |e: &str| ir::Authorization {
+        allow: vec![e.into()],
+        deny: vec![],
+    };
+    let mut snap = snapshot(
+        vec![route(
+            Prefix,
+            "/",
+            action::Kind::Return(ir::ReturnAction {
+                status: 200,
+                text: "web".into(),
+            }),
+        )],
+        vec![upstream(&[db_addr], 0)],
+    );
+    snap.listeners[0].proxy_protocol = true;
+    snap.listeners[0].destination_stream = Some(0);
+    snap.sites[0].routes[0].access = Some(ir::Access {
+        authorizations: vec![only(
+            r#"auth.principal.endsWith("/sa/web") && auth.source_ip == "10.0.0.1" && auth.destination_port == 80"#,
+        )],
+        ..Default::default()
+    });
+    snap.streams = vec![ir::Stream {
+        routes: vec![ir::StreamRoute {
+            upstream: 0,
+            destinations: vec!["10.96.0.9:3306".into()],
+            authorizations: vec![only(
+                r#"auth.principal.endsWith("/sa/web") && auth.destination_ip == "10.96.0.9""#,
+            )],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    let (_, addr) = start(&snap);
+    let ip = [10, 96, 0, 9];
+    let web = "spiffe://cluster.local/ns/shop/sa/web";
+    let other = "spiffe://cluster.local/ns/shop/sa/other";
+
+    let mut s = client(addr);
+    s.write_all(&mesh_header((ip, 3306), web)).unwrap();
+    let mut b = [0; 6];
+    s.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"hello\n");
+    s.write_all(b"ping").unwrap();
+    s.read_exact(&mut b[..4]).unwrap();
+    assert_eq!(&b[..4], b"ping");
+
+    for id in [other, ""] {
+        let mut s = client(addr);
+        s.write_all(&mesh_header((ip, 3306), id)).unwrap();
+        let mut got = Vec::new();
+        let _ = s.read_to_end(&mut got);
+        assert!(got.is_empty(), "{id}: {got:?}");
+    }
+
+    for (port, id, want) in [
+        (80, web, 200),
+        (80, other, 403),
+        (80, "", 403),
+        (81, web, 403),
+    ] {
+        let mut s = client(addr);
+        let mut v = mesh_header((ip, port), id);
+        v.extend(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        s.write_all(&v).unwrap();
+        let (h, _) = read_response(&mut s);
+        assert_eq!(status(&h), want, "{port} {id}");
+    }
+
+    snap.listeners[0].proxy_protocol = false;
+    assert!(proxelo_snapshot::validate(&snap).is_err());
+}
+
 /// Mesh traffic: the site is that of the Service the client called, whatever
 /// the Host, and a client's namespace can have its own.
 #[test]

@@ -426,8 +426,17 @@ async fn route<'a>(
                 .map(|s| &s.preread_server_name[..])
                 .filter(|n| !n.is_empty())
         });
-    let (upstream, target) = match s.route(name) {
-        Ok(Some(r)) => (r.upstream, r.target.as_ref()),
+    let to = x.proxy.as_ref().map(|h| h.dst);
+    let (upstream, target) = match s.route(name, to) {
+        Ok(Some(r)) => {
+            if !r.authorizations.is_empty() {
+                let auth = crate::access::connection_auth(x, name.unwrap_or_default());
+                if !proxelo_snapshot::Authorization::pass(&r.authorizations, x, &auth) {
+                    return Err(403);
+                }
+            }
+            (r.upstream, r.target.as_ref())
+        }
         _ => return Err(500),
     };
     crate::dynamic::upstream(active, x, upstream, target, false).await
@@ -866,8 +875,7 @@ impl Server {
         self.serve_stream(active, si, stream, x, passes).await;
     }
 
-    /// Serves a TLS connection an HTTP listener left to its passthrough
-    /// stream `si`, with the PROXY protocol header the listener read.
+    /// Serves a connection an HTTP listener left to its stream `si`, with the PROXY protocol header the listener read.
     pub(crate) async fn passthrough(
         self: Arc<Self>,
         active: Arc<Active>,
@@ -1076,7 +1084,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
     let mut own = None;
     if active.stream_route_tls[si].iter().any(Option::is_some) {
         let name = peek_server_name(&stream, PREREAD_TIMEOUT).await;
-        if let Ok(Some(r)) = s.route_index(name.as_deref()) {
+        if let Ok(Some(r)) = s.route_index(name.as_deref(), x.proxy.as_ref().map(|h| h.dst)) {
             own = active.stream_route_tls[si][r].as_ref().map(|c| (c, r));
         }
     }

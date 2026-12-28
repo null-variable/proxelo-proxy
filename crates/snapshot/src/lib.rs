@@ -514,6 +514,17 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
         if l.quic.is_some() && !l.http3 {
             return field(format!("listeners[{i}].quic"), "requires http3");
         }
+        if let Some(d) = l.destination_stream {
+            let at = format!("listeners[{i}].destination_stream");
+            if !l.proxy_protocol {
+                return field(at, "requires proxy_protocol");
+            }
+            match snap.streams.get(d as usize) {
+                None => return field(at, "no such stream"),
+                Some(st) if st.udp => return field(at, "needs a TCP stream"),
+                Some(_) => {}
+            }
+        }
         if let Some(p) = l.passthrough {
             let at = format!("listeners[{i}].passthrough");
             if l.tls.is_none() {
