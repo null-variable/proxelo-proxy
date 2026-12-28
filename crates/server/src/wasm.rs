@@ -19,7 +19,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use proxelo_http1::{Body, ChunkedDecoder, HeaderKind, Version, push_hex};
-use proxelo_snapshot::{WasmFilter, WasmModule, hex};
+use proxelo_snapshot::{WasmFilter, WasmModule, WasmPhase, hex};
 use wasmtime::{
     Caller, Config, Engine, Extern, Instance, Linker, Memory, Module, Store, StoreLimits,
     StoreLimitsBuilder, TypedFunc,
@@ -197,6 +197,8 @@ pub(crate) struct Local {
 struct Host {
     name: Arc<str>,
     vm_config: Arc<[u8]>,
+    environment: Arc<[Box<str>]>,
+    root_id: Arc<str>,
     plugin_config: Arc<[u8]>,
     stream: Stream,
     limits: StoreLimits,
@@ -226,10 +228,13 @@ pub(crate) struct Plugin {
     /// module index cleared, to reuse it in the next snapshot.
     sha256: [u8; 32],
     filter: WasmFilter,
-    module: Module,
-    linker: Arc<Linker<Host>>,
+    code: Option<(Module, Linker<Host>)>,
+    /// Why it did not start, with `fail_late`.
+    broken: Option<String>,
     name: Arc<str>,
     vm_config: Arc<[u8]>,
+    environment: Arc<[Box<str>]>,
+    root_id: Arc<str>,
     plugin_config: Arc<[u8]>,
     max_memory: usize,
     timeout_ticks: u64,
@@ -256,38 +261,63 @@ impl Plugin {
     /// Prepares a filter: its module compiled, one instance started to
     /// check the configuration.
     pub(crate) fn new(f: &WasmFilter, m: &WasmModule) -> Result<Arc<Self>, String> {
-        let module = compiled(m)?;
-        let mut linker = Linker::new(module.engine());
-        add_host(&mut linker).map_err(|e| e.to_string())?;
-        linker
-            .define_unknown_imports_as_traps(&module)
-            .map_err(|e| e.to_string())?;
-        let p = Arc::new(Self {
+        let (code, broken) = match Self::code(m) {
+            Ok(c) => (Some(c), None),
+            Err(e) if f.fail_late => (None, Some(format!("wasm {}: {e}", f.name))),
+            Err(e) => return Err(e),
+        };
+        let mut p = Self {
             sha256: m.sha256,
             filter: WasmFilter {
                 module: 0,
                 ..f.clone()
             },
-            module,
-            linker: Arc::new(linker),
+            code,
+            broken,
             name: f.name.as_ref().into(),
             vm_config: f.vm_configuration.as_ref().into(),
+            environment: f.environment.as_ref().into(),
+            root_id: f.root_id.as_ref().into(),
             plugin_config: f.configuration.as_ref().into(),
             max_memory: usize::try_from(f.max_memory).unwrap_or(usize::MAX),
             timeout_ticks: (u64::from(f.timeout_ms) / TICK.as_millis() as u64).max(1),
             fail_open: f.fail_open,
             request_body: f.request_body,
             idle: Mutex::new(Vec::new()),
-        });
-        let vm = p.start()?;
-        p.put(vm);
-        Ok(p)
+        };
+        if p.broken.is_none() {
+            match p.start() {
+                Ok(vm) => p.put(vm),
+                Err(e) if f.fail_late => p.broken = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(e) = &p.broken {
+            eprintln!("{e}");
+        }
+        Ok(Arc::new(p))
+    }
+
+    /// The compiled module, with what it imports.
+    fn code(m: &WasmModule) -> Result<(Module, Linker<Host>), String> {
+        let module = compiled(m)?;
+        let mut linker = Linker::new(module.engine());
+        add_host(&mut linker).map_err(|e| e.to_string())?;
+        linker
+            .define_unknown_imports_as_traps(&module)
+            .map_err(|e| e.to_string())?;
+        Ok((module, linker))
     }
 
     fn start(&self) -> Result<Vm, String> {
+        let Some((module, linker)) = &self.code else {
+            return Err(format!("wasm {}: no module", self.name));
+        };
         let host = Host {
             name: self.name.clone(),
             vm_config: self.vm_config.clone(),
+            environment: self.environment.clone(),
+            root_id: self.root_id.clone(),
             plugin_config: self.plugin_config.clone(),
             stream: Stream::default(),
             limits: StoreLimitsBuilder::new()
@@ -296,15 +326,14 @@ impl Plugin {
                 .build(),
             exited: None,
         };
-        let mut store = Store::new(self.module.engine(), host);
+        let mut store = Store::new(module.engine(), host);
         store.limiter(|h| &mut h.limits);
         // Start-up runs Go's runtime and parses rule sets: it gets more time
         // than a request callback.
         store.set_epoch_deadline(self.timeout_ticks.max(30_000 / TICK.as_millis() as u64));
         store.epoch_deadline_trap();
-        let inst = self
-            .linker
-            .instantiate(&mut store, &self.module)
+        let inst = linker
+            .instantiate(&mut store, module)
             .map_err(|e| format!("wasm {}: {e}", self.name))?;
         let ex = exports(&inst, &mut store).map_err(|e| format!("wasm {}: {e}", self.name))?;
         let err = |e: wasmtime::Error| format!("wasm {}: {e}", self.name);
@@ -349,6 +378,9 @@ impl Plugin {
     }
 
     fn take(&self) -> Result<Vm, Failed> {
+        if let Some(e) = &self.broken {
+            return Err(Failed(e.clone()));
+        }
         let vm = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
         match vm {
             Some(vm) => Ok(vm),
@@ -886,9 +918,13 @@ fn add_host(l: &mut Linker<Host>) -> wasmtime::Result<()> {
             while path.last() == Some(&0) {
                 path.pop();
             }
-            if path == b"plugin_name" {
-                let name = c.data().name.as_bytes().to_vec();
-                return give(&mut c, &name, rp, rl);
+            let own = match path.as_slice() {
+                b"plugin_name" => Some(c.data().name.clone()),
+                b"plugin_root_id" => Some(c.data().root_id.clone()),
+                _ => None,
+            };
+            if let Some(v) = own {
+                return give(&mut c, v.as_bytes(), rp, rl);
             }
             match c.data().stream.properties.get(&path).cloned() {
                 Some(v) => give(&mut c, &v, rp, rl),
@@ -1012,19 +1048,56 @@ fn add_host(l: &mut Linker<Host>) -> wasmtime::Result<()> {
 /// WASI preview1, as far as a plugin without files or sockets needs it.
 fn add_wasi(l: &mut Linker<Host>) -> wasmtime::Result<()> {
     let w = "wasi_snapshot_preview1";
-    // No arguments and no environment.
-    for name in ["args_sizes_get", "environ_sizes_get"] {
-        l.func_wrap(w, name, |mut c: C<'_>, count: i32, size: i32| -> i32 {
+    // No arguments.
+    l.func_wrap(
+        w,
+        "args_sizes_get",
+        |mut c: C<'_>, count: i32, size: i32| -> i32 {
             if write_u32(&mut c, count, 0) && write_u32(&mut c, size, 0) {
                 ESUCCESS
             } else {
                 EFAULT
             }
-        })?;
-    }
-    for name in ["args_get", "environ_get"] {
-        l.func_wrap(w, name, |_: C<'_>, _a: i32, _b: i32| -> i32 { ESUCCESS })?;
-    }
+        },
+    )?;
+    l.func_wrap(w, "args_get", |_: C<'_>, _a: i32, _b: i32| -> i32 {
+        ESUCCESS
+    })?;
+    l.func_wrap(
+        w,
+        "environ_sizes_get",
+        |mut c: C<'_>, count: i32, size: i32| -> i32 {
+            let env = &c.data().environment;
+            let n = env.len() as u32;
+            let bytes = env.iter().map(|e| e.len() as u32 + 1).sum();
+            if write_u32(&mut c, count, n) && write_u32(&mut c, size, bytes) {
+                ESUCCESS
+            } else {
+                EFAULT
+            }
+        },
+    )?;
+    // Pointers to the variables at `ptrs`, the NUL-terminated variables
+    // themselves at `buf`.
+    l.func_wrap(
+        w,
+        "environ_get",
+        |mut c: C<'_>, mut ptrs: i32, mut buf: i32| -> i32 {
+            let env = c.data().environment.clone();
+            for e in env.iter() {
+                let end = buf.wrapping_add(e.len() as i32);
+                if !write_u32(&mut c, ptrs, buf as u32)
+                    || !write(&mut c, buf, e.as_bytes())
+                    || !write(&mut c, end, &[0])
+                {
+                    return EFAULT;
+                }
+                ptrs = ptrs.wrapping_add(4);
+                buf = end.wrapping_add(1);
+            }
+            ESUCCESS
+        },
+    )?;
     l.func_wrap(
         w,
         "clock_time_get",
@@ -1205,7 +1278,7 @@ pub(crate) fn build(rt: &proxelo_snapshot::Runtime, old: Option<&Table>) -> Resu
                 };
                 let p = match made
                     .iter()
-                    .find(|p| p.sha256 == m.sha256 && p.filter == key)
+                    .find(|p| p.sha256 == m.sha256 && p.filter == key && p.broken.is_none())
                 {
                     Some(p) => p.clone(),
                     None => {
@@ -1326,16 +1399,37 @@ fn request_pairs(x: &Exchange) -> Pairs {
     out
 }
 
+/// Changes the request headers of `x` from `before` to `now`.
+fn replace_headers(x: &mut Exchange, before: &Pairs, now: &Pairs) {
+    let mut headers = std::mem::take(&mut x.req.headers);
+    headers.retain(|h| {
+        h.kind == HeaderKind::Host
+            || h.kind.is_hop_by_hop()
+            || has(now, h.name.get(&x.head), h.value.get(&x.head))
+    });
+    for (name, value) in added(now, before) {
+        headers.push(&mut x.head, name, value);
+    }
+    x.req.headers = headers;
+    // Lookups may have been computed from the headers there were.
+    x.lookup_vals.fill(None);
+}
+
 impl Conn {
-    /// Runs the route's proxy-wasm filters on the request head and, when a
-    /// filter asks for it, the buffered body. `Err` is the status to answer;
-    /// a filter's own response is kept in `wasm_local`.
-    pub(crate) async fn wasm_request(&mut self, plugins: &Plugins) -> Result<(), u16> {
-        if plugins.is_empty() || !self.wasm.is_empty() {
+    /// Runs the route's proxy-wasm filters of `phase` on the request head
+    /// and, when a filter asks for it, the buffered body. `Err` is the status
+    /// to answer; a filter's own response is kept in `wasm_local`.
+    pub(crate) async fn wasm_request(
+        &mut self,
+        plugins: &Plugins,
+        phase: WasmPhase,
+    ) -> Result<(), u16> {
+        let plugins = || plugins.iter().filter(move |p| p.filter.phase == phase);
+        if plugins().next().is_none() {
             return Ok(());
         }
         self.wasm_req = None;
-        let max = plugins.iter().filter_map(|p| p.request_body).max();
+        let max = plugins().filter_map(|p| p.request_body).max();
         let body = match max {
             Some(max) => self.peek_body(max).await?,
             None => None,
@@ -1343,7 +1437,7 @@ impl Conn {
         let headers = request_pairs(&self.x);
         let props = properties(&mut self.x);
         let mut current = headers.clone();
-        for p in plugins.iter() {
+        for p in plugins() {
             let stream = Stream {
                 request_headers: current.clone(),
                 request_body: body.clone().unwrap_or_default(),
@@ -1390,7 +1484,12 @@ impl Conn {
             }
         }
         if current != headers {
-            self.wasm_req = Some((headers, current));
+            if phase == WasmPhase::Unspecified {
+                self.wasm_req = Some((headers, current));
+            } else {
+                // The checks that follow read what the plugins made of it.
+                replace_headers(&mut self.x, &headers, &current);
+            }
         }
         Ok(())
     }

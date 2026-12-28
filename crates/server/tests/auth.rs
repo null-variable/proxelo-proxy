@@ -66,8 +66,13 @@ fn start(route: Route) -> SocketAddr {
 }
 
 fn start_routes(routes: Vec<Route>) -> SocketAddr {
+    start_modules(routes, vec![])
+}
+
+fn start_modules(routes: Vec<Route>, wasm_modules: Vec<ir::WasmModule>) -> SocketAddr {
     let addr = common::free_addr();
     let snap = ir::Snapshot {
+        wasm_modules,
         revision: 1,
         listeners: vec![Listener {
             address: addr.to_string(),
@@ -580,4 +585,145 @@ fn jwt_rules() {
     let addr = serve(vec![r], &["'write' in auth.claims.scope"]);
     assert_eq!(status(addr, "/", &format!("Cookie: jwt={one}\r\n")), "200");
     assert_eq!(status(addr, "/", ""), "403");
+}
+
+/// Stores a plugin that adds one request header and returns its hash.
+fn header_plugin(name: &str, value: &str) -> String {
+    let wat = format!(
+        r#"(module
+  (import "env" "proxy_add_header_map_value"
+    (func $add (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "{name}")
+  (data (i32.const 256) "{value}")
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 4096))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    (drop (call $add (i32.const 0) (i32.const 0) (i32.const {n}) (i32.const 256) (i32.const {v})))
+    (i32.const 0))
+  (func (export "proxy_on_request_body") (param i32 i32 i32) (result i32) (i32.const 0))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32) (i32.const 0)))"#,
+        n = name.len(),
+        v = value.len(),
+    );
+    let bytes = wat::parse_str(wat).unwrap();
+    let sha = proxelo_snapshot::hex(&openssl::sha::sha256(&bytes));
+    proxelo_server::store_wasm_module(&sha, &bytes).unwrap();
+    sha
+}
+
+/// Plugins see a request before its token is verified, before it is
+/// authorized or after that, and the checks that follow read what they made
+/// of it, whatever the order of the list.
+#[test]
+fn wasm_phases() {
+    use ir::wasm_filter::Phase;
+    let dir = std::env::temp_dir().join(format!("pxwasm-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    proxelo_server::set_wasm_dir(dir.clone());
+    wasm_start();
+    let token = format!("Bearer {}", sign(r#"{"sub":"u1"}"#));
+    let modules: Vec<_> = [
+        header_plugin("x-late", "1"),
+        header_plugin("x-role", "admin"),
+        header_plugin("authorization", &token),
+    ]
+    .into_iter()
+    .map(|sha256| ir::WasmModule { sha256 })
+    .collect();
+    let filter = |module: u32, phase: Phase| ir::WasmFilter {
+        module,
+        name: format!("p{module}"),
+        phase: phase as i32,
+        ..Default::default()
+    };
+    let run = |satisfy_any: bool, phases: [Phase; 3]| {
+        let access = Access {
+            satisfy_any,
+            jwt: Some(Jwt {
+                jwks: jwks().into(),
+                ..Default::default()
+            }),
+            authorizations: vec![Authorization {
+                deny: vec![r#""x-late" in request.headers"#.into()],
+                allow: vec![
+                    r#"auth.claims.sub == "u1" && request.headers["x-role"] == "admin""#.into(),
+                ],
+            }],
+            wasm: (0..).zip(phases).map(|(i, p)| filter(i, p)).collect(),
+            ..Default::default()
+        };
+        let addr = start_modules(vec![answer("ok", access)], modules.clone());
+        get(addr, "/", "").0[9..12].to_owned()
+    };
+    use Phase::{Authn, Authz, Unspecified as Last};
+    for any in [false, true] {
+        assert_eq!(run(any, [Last, Authz, Authn]), "200", "any {any}");
+        // The token comes after it was looked for.
+        assert_eq!(run(any, [Last, Authz, Authz]), "401", "any {any}");
+        // The role comes after authorization, or the denied header before it.
+        assert_eq!(run(any, [Last, Last, Authn]), "403", "any {any}");
+        assert_eq!(run(any, [Authz, Authz, Authn]), "403", "any {any}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin starts only with the root ID "root" and the environment A=1,
+/// B=2. With `fail_late` one that does not start fails its requests alone.
+fn wasm_start() {
+    let bytes = wat::parse_str(
+        r#"(module
+  (import "env" "proxy_get_property"
+    (func $get (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "environ_sizes_get"
+    (func $sizes (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "environ_get"
+    (func $env (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "plugin_root_id")
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 4096))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32)
+    (if (call $get (i32.const 0) (i32.const 14) (i32.const 64) (i32.const 68))
+      (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (i32.const 68)) (i32.const 4)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (i32.load (i32.const 64))) (i32.const 0x746f6f72))
+      (then (return (i32.const 0))))
+    (drop (call $sizes (i32.const 72) (i32.const 76)))
+    (if (i32.ne (i32.load (i32.const 72)) (i32.const 2)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (i32.const 76)) (i32.const 8)) (then (return (i32.const 0))))
+    (drop (call $env (i32.const 80) (i32.const 128)))
+    ;; "B=2" and its NUL, through the second pointer.
+    (i32.eq (i32.load (i32.load (i32.const 84))) (i32.const 0x00323d42)))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32) (i32.const 0))
+  (func (export "proxy_on_request_body") (param i32 i32 i32) (result i32) (i32.const 0))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32) (i32.const 0)))"#,
+    )
+    .unwrap();
+    let sha256 = proxelo_snapshot::hex(&openssl::sha::sha256(&bytes));
+    proxelo_server::store_wasm_module(&sha256, &bytes).unwrap();
+    let run = |root: &str, fail_late: bool, fail_open: bool| {
+        let access = Access {
+            wasm: vec![ir::WasmFilter {
+                name: "p".into(),
+                root_id: root.into(),
+                environment: vec!["A=1".into(), "B=2".into()],
+                fail_late,
+                fail_open,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let module = ir::WasmModule {
+            sha256: sha256.clone(),
+        };
+        let addr = start_modules(vec![answer("ok", access)], vec![module]);
+        get(addr, "/", "").0[9..12].to_owned()
+    };
+    assert_eq!(run("root", false, false), "200");
+    assert_eq!(run("other", true, false), "500");
+    assert_eq!(run("other", true, true), "200");
 }

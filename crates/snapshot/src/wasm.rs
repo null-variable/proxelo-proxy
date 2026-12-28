@@ -26,6 +26,8 @@ pub fn hex(b: &[u8]) -> String {
     s
 }
 
+pub use ir::wasm_filter::Phase as WasmPhase;
+
 /// A proxy-wasm plugin on a route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmFilter {
@@ -34,12 +36,18 @@ pub struct WasmFilter {
     pub name: Box<str>,
     pub configuration: Box<[u8]>,
     pub vm_configuration: Box<[u8]>,
+    /// Environment variables, each "NAME=value".
+    pub environment: Box<[Box<str>]>,
+    pub root_id: Box<str>,
     pub fail_open: bool,
+    /// A plugin that does not start fails its requests, not the snapshot.
+    pub fail_late: bool,
     /// Buffer the request body up to this size for the plugin; `None`
     /// passes it through unseen.
     pub request_body: Option<u64>,
     pub max_memory: u64,
     pub timeout_ms: u32,
+    pub phase: WasmPhase,
 }
 
 pub(crate) fn module(m: &ir::WasmModule) -> Result<WasmModule, String> {
@@ -66,12 +74,17 @@ pub(crate) fn filter(f: &ir::WasmFilter, modules: usize) -> Result<WasmFilter, I
     if f.module as usize >= modules {
         return Err(("module".into(), "no such wasm module".into()));
     }
+    let phase =
+        WasmPhase::try_from(f.phase).map_err(|_| ("phase".into(), "unknown phase".into()))?;
     Ok(WasmFilter {
         module: f.module,
         name: f.name.as_str().into(),
         configuration: f.configuration.as_slice().into(),
         vm_configuration: f.vm_configuration.as_slice().into(),
+        environment: f.environment.iter().map(|e| e.as_str().into()).collect(),
+        root_id: f.root_id.as_str().into(),
         fail_open: f.fail_open,
+        fail_late: f.fail_late,
         request_body: f.request_body.then_some(if f.max_body == 0 {
             1024 * 1024
         } else {
@@ -87,5 +100,6 @@ pub(crate) fn filter(f: &ir::WasmFilter, modules: usize) -> Result<WasmFilter, I
         } else {
             f.timeout_ms
         },
+        phase,
     })
 }

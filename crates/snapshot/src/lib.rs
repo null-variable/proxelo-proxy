@@ -60,7 +60,7 @@ pub use template::{
     Part, Template, Var, uses_sent_headers, uses_tcpinfo, uses_tls_details, variable,
 };
 pub use transcode::{Matched, Rule as TranscodeRule, Transcoder};
-pub use wasm::{WasmFilter, WasmModule, hex};
+pub use wasm::{WasmFilter, WasmModule, WasmPhase, hex};
 
 use prost::Message;
 use proxelo_api::snapshot::v1::{

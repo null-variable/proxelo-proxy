@@ -4,7 +4,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use proxelo_snapshot::{Access, Auth, Authorization, BasicAuth, RealIp};
+use proxelo_snapshot::{Access, Auth, Authorization, BasicAuth, RealIp, WasmPhase};
 
 use crate::Active;
 use crate::conn::Conn;
@@ -311,6 +311,12 @@ impl Conn {
             return self.satisfy_any(active, site, route, a).await;
         }
         check(&mut self.x, a)?;
+        // An internal redirect does not run plugins again.
+        let plugins = (!a.wasm.is_empty() && self.wasm.is_empty())
+            .then(|| &active.wasm[site as usize][route as usize]);
+        if let Some(p) = plugins {
+            self.wasm_request(p, WasmPhase::Authn).await?;
+        }
         if let Some(j) = &a.jwt {
             crate::jwt::check(&mut self.x, j).await?;
         }
@@ -320,10 +326,12 @@ impl Conn {
         if let Some(o) = &a.oidc {
             Box::pin(crate::oidc::check(&mut self.x, o)).await?;
         }
+        if let Some(p) = plugins {
+            self.wasm_request(p, WasmPhase::Authz).await?;
+        }
         authorize(&self.x, a)?;
-        if !a.wasm.is_empty() {
-            let plugins = &active.wasm[site as usize][route as usize];
-            self.wasm_request(plugins).await?;
+        if let Some(p) = plugins {
+            self.wasm_request(p, WasmPhase::Unspecified).await?;
         }
         if let Some(f) = &a.forward_auth {
             self.forward_auth(active, f).await?;
@@ -355,6 +363,11 @@ impl Conn {
                 Err(s) => Err(s),
             }
         };
+        let plugins = (!a.wasm.is_empty() && self.wasm.is_empty())
+            .then(|| &active.wasm[site as usize][route as usize]);
+        if let Some(p) = plugins {
+            self.wasm_request(p, WasmPhase::Authn).await?;
+        }
         let mut allowed = false;
         if !a.rules.is_empty() {
             let r = if a.allows(self.x.peer.ip()) {
@@ -397,10 +410,12 @@ impl Conn {
         } else if denied != 0 {
             return Err(denied);
         }
+        if let Some(p) = plugins {
+            self.wasm_request(p, WasmPhase::Authz).await?;
+        }
         authorize(&self.x, a)?;
-        if !a.wasm.is_empty() {
-            let plugins = &active.wasm[site as usize][route as usize];
-            self.wasm_request(plugins).await?;
+        if let Some(p) = plugins {
+            self.wasm_request(p, WasmPhase::Unspecified).await?;
         }
         Ok(())
     }
