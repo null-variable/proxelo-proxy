@@ -1894,6 +1894,60 @@ fn answer_before_the_body() {
     }
 }
 
+/// A kept connection that closes once a request was sent on it: a GET goes
+/// again on a new one, a POST may have been acted on and does not.
+#[test]
+fn kept_connection_closes_after_a_request() {
+    use path_match::Kind::Prefix;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap();
+    let (tx, seen) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let mut b = [0u8; 4096];
+                // Answers the first request, reads the second and closes.
+                for answer in [true, false] {
+                    let n = s.read(&mut b).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let _ = tx.send(String::from_utf8_lossy(&b[..n]).into_owned());
+                    if answer {
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    }
+                }
+            });
+        }
+    });
+    let (_, addr) = start(&snapshot(
+        vec![route(Prefix, "/", proxy(0))],
+        vec![upstream(&[up], 8)],
+    ));
+    let mut s = client(addr);
+    let mut ask = |method: &str, path: &str| {
+        let req =
+            format!("{method} {path} HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        status(&read_response(&mut s).0)
+    };
+    let count = |path: &str| {
+        let mut n = 0;
+        while let Ok(r) = seen.recv_timeout(Duration::from_millis(300)) {
+            n += usize::from(r.contains(path));
+        }
+        n
+    };
+    assert_eq!(ask("GET", "/first"), 200);
+    assert_eq!(ask("GET", "/get"), 200);
+    assert_eq!(count("/get"), 2);
+    // The connection the GET was repeated on is kept now.
+    assert_eq!(ask("POST", "/post"), 502);
+    assert_eq!(count("/post"), 1);
+}
+
 /// Requests of a bandwidth zone share its rate, in the directions a route
 /// names; the first second's worth passes at once.
 #[test]

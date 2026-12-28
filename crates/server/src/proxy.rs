@@ -447,7 +447,9 @@ impl Conn {
                     status = if timed_out { 504 } else { 502 };
                     // A pooled connection the upstream closed while idle says
                     // nothing about the target; allow it again on a fresh one.
-                    if reused && matches!(f, Fail::Upstream) {
+                    // It may also have closed after it acted on the request,
+                    // so only one that can be replayed goes again.
+                    if reused && replayable && matches!(f, Fail::Upstream) {
                         if i < 64 {
                             choice.tried &= !(1 << i);
                         }
