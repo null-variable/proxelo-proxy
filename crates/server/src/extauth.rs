@@ -7,11 +7,12 @@ use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prost::Message;
-use proxelo_http1::{Body, ChunkedDecoder, HeaderKind, Span, is_token, parse_response};
+use proxelo_http1::{Body, ChunkedDecoder, HeaderKind, Response, Span, is_token, parse_response};
 use proxelo_snapshot::ForwardAuth;
 use tokio::time::timeout;
 
 use crate::Active;
+use crate::buf::Buf;
 use crate::conn::Conn;
 use crate::exchange::Exchange;
 use crate::io::write_timeout;
@@ -737,7 +738,7 @@ impl Conn {
         // A small body is read so the connection can be used again.
         let keep = self.resp.keep_alive && ups.keepalive && self.resp.body != Body::Close;
         let answer = if pass || keep {
-            self.auth_body(&mut up, f.timeout).await
+            read_body(&mut self.ubuf, &self.resp, &mut up, f.timeout, BODY_MAX).await
         } else {
             None
         };
@@ -759,58 +760,6 @@ impl Conn {
             401 | 403 => Err(status),
             _ => Err(500),
         })
-    }
-
-    /// The body of the response in `resp`, whose head is still in `ubuf`.
-    /// `None` when it is cut short or larger than [`BODY_MAX`].
-    async fn auth_body(&mut self, up: &mut UpConn, limit: Duration) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut left = match self.resp.body {
-            Body::Length(n) if n > BODY_MAX as u64 => return None,
-            Body::Length(n) => n as usize,
-            _ => 0,
-        };
-        let mut chunks = ChunkedDecoder::new();
-        self.ubuf.consume(self.resp.head_len);
-        loop {
-            let take = match self.resp.body {
-                Body::None => 0,
-                Body::Length(_) => {
-                    let n = left.min(self.ubuf.end);
-                    out.extend_from_slice(&self.ubuf.data[..n]);
-                    left -= n;
-                    n
-                }
-                Body::Chunked => {
-                    let filled = self.ubuf.filled();
-                    chunks
-                        .advance_with(filled, |r| out.extend_from_slice(&filled[r]))
-                        .ok()?
-                }
-                Body::Close => {
-                    out.extend_from_slice(self.ubuf.filled());
-                    self.ubuf.end
-                }
-            };
-            self.ubuf.consume(take);
-            if out.len() > BODY_MAX {
-                return None;
-            }
-            let done = match self.resp.body {
-                Body::None => true,
-                Body::Length(_) => left == 0,
-                Body::Chunked => chunks.is_done(),
-                Body::Close => false,
-            };
-            if done {
-                return Some(out);
-            }
-            match timeout(limit, self.ubuf.fill(&mut up.stream, 4096, 16 * 1024)).await {
-                Ok(Ok(0)) if self.resp.body == Body::Close => return Some(out),
-                Ok(Ok(n)) if n > 0 => {}
-                _ => return None,
-            }
-        }
     }
 
     /// Writes the check to `out`: the expanded URI with the client's headers
@@ -910,6 +859,64 @@ impl Conn {
         out.extend_from_slice(body);
         self.out = out;
         head
+    }
+}
+
+/// The body of the response `resp`, whose head is still in `buf`.
+/// `None` when it is cut short or larger than `max`.
+pub(crate) async fn read_body(
+    buf: &mut Buf,
+    resp: &Response,
+    up: &mut UpConn,
+    limit: Duration,
+    max: usize,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut left = match resp.body {
+        Body::Length(n) if n > max as u64 => return None,
+        Body::Length(n) => n as usize,
+        _ => 0,
+    };
+    let mut chunks = ChunkedDecoder::new();
+    buf.consume(resp.head_len);
+    loop {
+        let take = match resp.body {
+            Body::None => 0,
+            Body::Length(_) => {
+                let n = left.min(buf.end);
+                out.extend_from_slice(&buf.data[..n]);
+                left -= n;
+                n
+            }
+            Body::Chunked => {
+                let filled = buf.filled();
+                chunks
+                    .advance_with(filled, |r| out.extend_from_slice(&filled[r]))
+                    .ok()?
+            }
+            Body::Close => {
+                out.extend_from_slice(buf.filled());
+                buf.end
+            }
+        };
+        buf.consume(take);
+        if out.len() > max {
+            return None;
+        }
+        let done = match resp.body {
+            Body::None => true,
+            Body::Length(_) => left == 0,
+            Body::Chunked => chunks.is_done(),
+            Body::Close => false,
+        };
+        if done {
+            return Some(out);
+        }
+        match timeout(limit, buf.fill(&mut up.stream, 4096, 16 * 1024)).await {
+            Ok(Ok(0)) if resp.body == Body::Close => return Some(out),
+            Ok(Ok(n)) if n > 0 => {}
+            _ => return None,
+        }
     }
 }
 

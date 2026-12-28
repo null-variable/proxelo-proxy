@@ -48,6 +48,9 @@ pub struct WasmFilter {
     pub max_memory: u64,
     pub timeout_ms: u32,
     pub phase: WasmPhase,
+    /// What the plugin may call over HTTP: a name and an index into
+    /// `Runtime::upstreams`.
+    pub clusters: Box<[(Box<str>, u32)]>,
 }
 
 pub(crate) fn module(m: &ir::WasmModule) -> Result<WasmModule, String> {
@@ -70,9 +73,20 @@ pub(crate) fn module(m: &ir::WasmModule) -> Result<WasmModule, String> {
     Ok(WasmModule { sha256: out })
 }
 
-pub(crate) fn filter(f: &ir::WasmFilter, modules: usize) -> Result<WasmFilter, Invalid> {
+pub(crate) fn filter(
+    f: &ir::WasmFilter,
+    modules: usize,
+    upstreams: usize,
+) -> Result<WasmFilter, Invalid> {
     if f.module as usize >= modules {
         return Err(("module".into(), "no such wasm module".into()));
+    }
+    if let Some(i) = f
+        .clusters
+        .iter()
+        .position(|c| c.upstream as usize >= upstreams)
+    {
+        return Err((format!("clusters[{i}].upstream"), "no such upstream".into()));
     }
     let phase =
         WasmPhase::try_from(f.phase).map_err(|_| ("phase".into(), "unknown phase".into()))?;
@@ -101,5 +115,10 @@ pub(crate) fn filter(f: &ir::WasmFilter, modules: usize) -> Result<WasmFilter, I
             f.timeout_ms
         },
         phase,
+        clusters: f
+            .clusters
+            .iter()
+            .map(|c| (c.name.as_str().into(), c.upstream))
+            .collect(),
     })
 }

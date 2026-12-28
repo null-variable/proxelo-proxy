@@ -103,7 +103,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// A snapshot with the state built for it.
 pub struct Active {
     pub rt: Arc<Runtime>,
-    upstreams: Box<[upstream::State]>,
+    upstreams: Box<[Arc<upstream::State>]>,
     /// Per-request proxy targets and their resolved states.
     dynamic: dynamic::Cache,
     /// Indexed like `rt.listeners`.
@@ -573,6 +573,7 @@ fn build(
         .enumerate()
         .map(|(i, u)| {
             upstream::State::new(u, shards, reuse, &rt.certificates)
+                .map(Arc::new)
                 .map_err(|e| format!("upstreams[{i}]: {e}"))
         })
         .collect::<Result<_, _>>()?;

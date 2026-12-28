@@ -10,7 +10,8 @@
 //! The host offers what HTTP filters use: header maps, request and response
 //! bodies, properties, local responses, logs and metrics, plus the WASI
 //! preview1 calls a TinyGo or Rust build needs (clocks, randomness, args,
-//! environment, stdout and stderr). There is no file system and no network.
+//! environment, stdout and stderr). There is no file system, and the only
+//! network is proxy_http_call to the upstreams the filter names.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,20 +19,31 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use proxelo_http1::{Body, ChunkedDecoder, HeaderKind, Version, push_hex};
+use proxelo_http1::{
+    Body, ChunkedDecoder, HeaderKind, Response, Version, is_token, parse_response, push_hex,
+};
 use proxelo_snapshot::{WasmFilter, WasmModule, WasmPhase, hex};
+use tokio::task::JoinSet;
 use wasmtime::{
     Caller, Config, Engine, Extern, Instance, Linker, Memory, Module, Store, StoreLimits,
     StoreLimitsBuilder, TypedFunc,
 };
 
+use crate::buf::Buf;
 use crate::conn::{BodyLeft, Conn, Fail, Sink};
 use crate::exchange::Exchange;
+use crate::extauth::read_body;
+use crate::upstream::{Choice, Conn as UpConn, State};
 
 /// Epoch ticks per second; callback timeouts are counted in them.
 const TICK: Duration = Duration::from_millis(10);
 /// Idle instances kept per filter.
 const POOL: usize = 8;
+/// The largest answer to a plugin's HTTP call, and its head.
+const CALL_BODY_MAX: usize = 1024 * 1024;
+const CALL_HEAD_MAX: usize = 16 * 1024;
+/// Bounds a call the plugin gave no timeout.
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Context ID of the plugin; streams count up from it.
 const ROOT: u32 = 1;
 /// Plugin logs below error are dropped; the WAF logs matched rules at
@@ -48,8 +60,10 @@ const UNIMPLEMENTED: i32 = 12;
 // map and buffer types
 const REQUEST_HEADERS: i32 = 0;
 const RESPONSE_HEADERS: i32 = 2;
+const CALL_HEADERS: i32 = 6;
 const REQUEST_BODY: i32 = 0;
 const RESPONSE_BODY: i32 = 1;
+const CALL_BODY: i32 = 4;
 const VM_CONFIGURATION: i32 = 6;
 const PLUGIN_CONFIGURATION: i32 = 7;
 
@@ -186,6 +200,148 @@ pub(crate) struct Stream {
     pub logs: Vec<String>,
     /// Rule IDs in those lines, `[id "N"]` as ModSecurity writes them.
     pub rules: Vec<u32>,
+    /// HTTP calls to start when the callback returns.
+    calls: Vec<HttpCall>,
+    /// The answer a call's callback reads.
+    call_headers: Pairs,
+    call_body: Vec<u8>,
+    /// The plugin let a stream it had paused go on.
+    resumed: bool,
+}
+
+/// A call a plugin asked for with proxy_http_call.
+struct HttpCall {
+    token: u32,
+    /// Index into the filter's clusters.
+    cluster: usize,
+    /// The request as it goes on the wire.
+    request: Vec<u8>,
+    head: bool,
+    timeout: Duration,
+}
+
+#[derive(Default)]
+struct Answer {
+    headers: Pairs,
+    body: Vec<u8>,
+}
+
+/// The HTTP/1.1 request for the header map and body of a proxy_http_call,
+/// and whether it is a HEAD. `None` without a usable method, path or
+/// authority.
+fn call_request(headers: &Pairs, body: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let get = |name: &[u8]| {
+        headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_slice())
+    };
+    let visible = |v: &[u8]| !v.is_empty() && v.iter().all(|&b| b > b' ' && b != 0x7f);
+    let method = get(b":method").filter(|m| is_token(m))?;
+    let path = get(b":path").filter(|p| visible(p))?;
+    let host = get(b":authority")
+        .or_else(|| get(b"host"))
+        .filter(|h| visible(h))?;
+    let mut out = Vec::with_capacity(256 + body.len());
+    for part in [method, b" ", path, b" HTTP/1.1\r\nHost: ", host, b"\r\n"] {
+        out.extend_from_slice(part);
+    }
+    const OWN: &[&[u8]] = &[
+        b"host",
+        b"content-length",
+        b"transfer-encoding",
+        b"connection",
+        b"keep-alive",
+        b"proxy-connection",
+        b"te",
+        b"trailer",
+        b"upgrade",
+        b"expect",
+    ];
+    for (n, v) in headers {
+        if !is_token(n) || OWN.iter().any(|o| n.eq_ignore_ascii_case(o)) {
+            continue;
+        }
+        out.extend_from_slice(n);
+        out.extend_from_slice(b": ");
+        crate::reply::push_header_value_lenient(&mut out, v);
+        out.extend_from_slice(b"\r\n");
+    }
+    if !body.is_empty() || matches!(method, b"POST" | b"PUT" | b"PATCH") {
+        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+    Some((out, method == b"HEAD"))
+}
+
+/// Makes a plugin's call. `None` when no whole answer came in time.
+async fn http_call(ups: Arc<State>, c: HttpCall) -> (u32, Option<Answer>) {
+    let Some(i) = ups.pick(&mut Choice::default(), &[]).map(|p| p.index) else {
+        return (c.token, None);
+    };
+    let answer = tokio::time::timeout(c.timeout, call_target(&ups, i, &c))
+        .await
+        .ok()
+        .flatten();
+    match answer {
+        Some(_) => ups.succeeded(i),
+        None => ups.errored(i),
+    }
+    (c.token, answer)
+}
+
+async fn call_target(ups: &State, i: usize, c: &HttpCall) -> Option<Answer> {
+    let pool = &ups.pools()[i];
+    let mut up = match pool.take() {
+        Some(up) => up,
+        None => UpConn {
+            stream: ups
+                .connect(i, c.timeout, None, false, Default::default())
+                .await
+                .ok()?,
+            used: 0,
+            opened: std::time::Instant::now(),
+        },
+    };
+    crate::io::write_timeout(&mut up.stream, &c.request, c.timeout)
+        .await
+        .ok()?;
+    let (mut buf, mut resp) = (Buf::new(), Response::default());
+    loop {
+        match parse_response(buf.filled(), c.head, &mut resp) {
+            Ok(true) if resp.status >= 200 => break,
+            Ok(true) => {
+                buf.consume(resp.head_len);
+                continue;
+            }
+            Ok(false) if buf.end < CALL_HEAD_MAX => {}
+            _ => return None,
+        }
+        if buf.fill(&mut up.stream, 4096, CALL_HEAD_MAX).await.ok()? == 0 {
+            return None;
+        }
+    }
+    let mut headers = vec![(b":status".to_vec(), resp.status.to_string().into_bytes())];
+    headers.extend(
+        resp.headers
+            .iter()
+            .filter(|h| !h.kind.is_hop_by_hop())
+            .map(|h| {
+                (
+                    h.name.get(&buf.data).to_ascii_lowercase(),
+                    h.value.get(&buf.data).to_vec(),
+                )
+            }),
+    );
+    let body = read_body(&mut buf, &resp, &mut up, c.timeout, CALL_BODY_MAX).await?;
+    if resp.keep_alive && ups.keepalive && resp.body != Body::Close && buf.end == 0 {
+        up.used += 1;
+        if up.used < ups.keepalive_requests && up.opened.elapsed() < ups.keepalive_time {
+            pool.put(up);
+        }
+    }
+    Some(Answer { headers, body })
 }
 
 pub(crate) struct Local {
@@ -200,17 +356,24 @@ struct Host {
     environment: Arc<[Box<str>]>,
     root_id: Arc<str>,
     plugin_config: Arc<[u8]>,
+    /// The filter's clusters; none while it starts, when no request could
+    /// wait for a call.
+    clusters: Arc<[(Box<str>, u32)]>,
+    next_call: u32,
     stream: Stream,
     limits: StoreLimits,
     /// The plugin exited through proc_exit.
     exited: Option<i32>,
 }
 
+type CallResponse = TypedFunc<(i32, i32, i32, i32, i32), ()>;
+
 struct Exports {
     context_create: TypedFunc<(i32, i32), ()>,
     request_headers: TypedFunc<(i32, i32, i32), i32>,
     request_body: TypedFunc<(i32, i32, i32), i32>,
     response_headers: TypedFunc<(i32, i32, i32), i32>,
+    call_response: Option<CallResponse>,
     done: Option<TypedFunc<i32, i32>>,
     log: Option<TypedFunc<i32, ()>>,
     delete: Option<TypedFunc<i32, ()>>,
@@ -319,6 +482,8 @@ impl Plugin {
             environment: self.environment.clone(),
             root_id: self.root_id.clone(),
             plugin_config: self.plugin_config.clone(),
+            clusters: Arc::default(),
+            next_call: 0,
             stream: Stream::default(),
             limits: StoreLimitsBuilder::new()
                 .memory_size(self.max_memory)
@@ -396,15 +561,30 @@ impl Plugin {
     }
 
     /// Opens a stream context for one request.
-    pub(crate) fn open(self: &Arc<Self>, stream: Stream) -> Result<Session, Failed> {
+    pub(crate) fn open(
+        self: &Arc<Self>,
+        stream: Stream,
+        upstreams: &[Arc<State>],
+    ) -> Result<Session, Failed> {
         let mut vm = self.take()?;
         let id = vm.next_context;
         vm.next_context = vm.next_context.wrapping_add(1).max(ROOT + 1);
-        vm.store.data_mut().stream = stream;
+        let h = vm.store.data_mut();
+        h.stream = stream;
+        if h.clusters.len() != self.filter.clusters.len() {
+            h.clusters = self.filter.clusters.iter().cloned().collect();
+        }
         let mut s = Session {
             plugin: self.clone(),
             vm: Some(vm),
             id,
+            upstreams: self
+                .filter
+                .clusters
+                .iter()
+                .map(|&(_, u)| upstreams[u as usize].clone())
+                .collect(),
+            calls: JoinSet::new(),
         };
         s.call(|vm, id| {
             vm.ex
@@ -421,6 +601,9 @@ pub(crate) struct Session {
     plugin: Arc<Plugin>,
     vm: Option<Vm>,
     id: u32,
+    /// Indexed like the filter's clusters.
+    upstreams: Box<[Arc<State>]>,
+    calls: JoinSet<(u32, Option<Answer>)>,
 }
 
 impl Session {
@@ -458,39 +641,102 @@ impl Session {
         }
     }
 
-    fn step(&mut self, r: Result<i32, Failed>) -> Result<Step, Failed> {
-        r?;
-        Ok(if self.stream().local.is_some() {
-            Step::Respond
-        } else {
-            Step::Continue
-        })
+    /// Ends a step that returned `action`: starts the calls the plugin made
+    /// and, while it holds the stream for them, hands it the answers.
+    async fn settle(&mut self, action: Result<i32, Failed>) -> Result<Step, Failed> {
+        let paused = action? != 0;
+        loop {
+            self.start_calls();
+            let st = self.stream();
+            if st.local.is_some() {
+                return Ok(Step::Respond);
+            }
+            if !paused || std::mem::take(&mut st.resumed) || !self.next_answer().await? {
+                return Ok(Step::Continue);
+            }
+        }
     }
 
-    pub(crate) fn request_headers(&mut self, end: bool) -> Result<Step, Failed> {
+    fn start_calls(&mut self) {
+        for c in std::mem::take(&mut self.stream().calls) {
+            let ups = self.upstreams[c.cluster].clone();
+            self.calls.spawn(http_call(ups, c));
+        }
+    }
+
+    /// Waits for one call and tells the plugin. False when none is open.
+    async fn next_answer(&mut self) -> Result<bool, Failed> {
+        let Some(r) = self.calls.join_next().await else {
+            return Ok(false);
+        };
+        let (token, answer) = r.map_err(|e| Failed(format!("wasm call: {e}")))?;
+        let Some(f) = self.vm.as_ref().and_then(|vm| vm.ex.call_response.clone()) else {
+            return Ok(true);
+        };
+        // A failed call has no headers, as in Envoy.
+        let a = answer.unwrap_or_default();
+        let (headers, body) = (a.headers.len() as i32, a.body.len() as i32);
+        let st = self.stream();
+        st.call_headers = a.headers;
+        st.call_body = a.body;
+        // The plugin context gets it; SDKs find the stream by the token.
+        self.call(|vm, _| {
+            f.call(&mut vm.store, (ROOT as i32, token as i32, headers, body, 0))
+                .map(|_| 0)
+        })?;
+        let st = self.stream();
+        st.call_headers = Vec::new();
+        st.call_body = Vec::new();
+        Ok(true)
+    }
+
+    /// Closes the stream once the calls it did not wait for are answered.
+    pub(crate) fn finish(mut self) {
+        if self.calls.is_empty() {
+            return self.close();
+        }
+        tokio::spawn(async move {
+            loop {
+                match self.next_answer().await {
+                    Ok(true) => self.start_calls(),
+                    Ok(false) => break,
+                    Err(Failed(e)) => {
+                        eprintln!("{e}");
+                        break;
+                    }
+                }
+            }
+            self.close();
+        });
+    }
+
+    pub(crate) async fn request_headers(&mut self, end: bool) -> Result<Step, Failed> {
+        self.stream().resumed = false;
         let n = self.stream().request_headers.len() as i32;
         let r = self.call(|vm, id| {
             vm.ex
                 .request_headers
                 .call(&mut vm.store, (id as i32, n, i32::from(end)))
         });
-        self.step(r)
+        self.settle(r).await
     }
 
-    pub(crate) fn request_body(&mut self) -> Result<Step, Failed> {
+    pub(crate) async fn request_body(&mut self) -> Result<Step, Failed> {
+        self.stream().resumed = false;
         let n = self.stream().request_body.len() as i32;
         let r = self.call(|vm, id| vm.ex.request_body.call(&mut vm.store, (id as i32, n, 1)));
-        self.step(r)
+        self.settle(r).await
     }
 
-    pub(crate) fn response_headers(&mut self) -> Result<Step, Failed> {
+    pub(crate) async fn response_headers(&mut self) -> Result<Step, Failed> {
+        self.stream().resumed = false;
         let n = self.stream().response_headers.len() as i32;
         let r = self.call(|vm, id| {
             vm.ex
                 .response_headers
                 .call(&mut vm.store, (id as i32, n, 0))
         });
-        self.step(r)
+        self.settle(r).await
     }
 
     /// Ends the stream (log, done, delete) and returns the instance.
@@ -533,6 +779,9 @@ fn exports(inst: &Instance, store: &mut Store<Host>) -> wasmtime::Result<Exports
         request_headers: inst.get_typed_func(&mut *store, "proxy_on_request_headers")?,
         request_body: inst.get_typed_func(&mut *store, "proxy_on_request_body")?,
         response_headers: inst.get_typed_func(&mut *store, "proxy_on_response_headers")?,
+        call_response: inst
+            .get_typed_func(&mut *store, "proxy_on_http_call_response")
+            .ok(),
         done: inst.get_typed_func(&mut *store, "proxy_on_done").ok(),
         log: inst.get_typed_func(&mut *store, "proxy_on_log").ok(),
         delete: inst.get_typed_func(&mut *store, "proxy_on_delete").ok(),
@@ -639,6 +888,7 @@ fn map(s: &mut Stream, id: i32) -> Option<&mut Vec<(Vec<u8>, Vec<u8>)>> {
     match id {
         REQUEST_HEADERS => Some(&mut s.request_headers),
         RESPONSE_HEADERS => Some(&mut s.response_headers),
+        CALL_HEADERS => Some(&mut s.call_headers),
         _ => None,
     }
 }
@@ -743,6 +993,7 @@ fn add_host(l: &mut Linker<Host>) -> wasmtime::Result<()> {
             let buf: Vec<u8> = match id {
                 REQUEST_BODY => h.stream.request_body.clone(),
                 RESPONSE_BODY => h.stream.response_body.clone(),
+                CALL_BODY => h.stream.call_body.clone(),
                 VM_CONFIGURATION => h.vm_config.to_vec(),
                 PLUGIN_CONFIGURATION => h.plugin_config.to_vec(),
                 _ => return Ok(NOT_FOUND),
@@ -765,6 +1016,7 @@ fn add_host(l: &mut Linker<Host>) -> wasmtime::Result<()> {
             let n = match id {
                 REQUEST_BODY => h.stream.request_body.len(),
                 RESPONSE_BODY => h.stream.response_body.len(),
+                CALL_BODY => h.stream.call_body.len(),
                 VM_CONFIGURATION => h.vm_config.len(),
                 PLUGIN_CONFIGURATION => h.plugin_config.len(),
                 _ => return NOT_FOUND,
@@ -968,9 +1220,61 @@ fn add_host(l: &mut Linker<Host>) -> wasmtime::Result<()> {
             OK
         },
     )?;
-    l.func_wrap(env, "proxy_continue_stream", |_: C<'_>, _t: i32| -> i32 {
-        OK
-    })?;
+    l.func_wrap(
+        env,
+        "proxy_continue_stream",
+        |mut c: C<'_>, _t: i32| -> i32 {
+            c.data_mut().stream.resumed = true;
+            OK
+        },
+    )?;
+    l.func_wrap(
+        env,
+        "proxy_http_call",
+        |mut c: C<'_>,
+         up: i32,
+         un: i32,
+         hp: i32,
+         hn: i32,
+         bp: i32,
+         bn: i32,
+         _tp: i32,
+         _tn: i32,
+         timeout: i32,
+         ret: i32|
+         -> i32 {
+            let (Some(name), Some(headers), Some(body)) = (
+                read(&mut c, up, un),
+                read(&mut c, hp, hn).and_then(|b| deserialize_map(&b)),
+                read(&mut c, bp, bn),
+            ) else {
+                return INVALID_MEMORY_ACCESS;
+            };
+            let h = c.data_mut();
+            let cluster = h.clusters.iter().position(|(n, _)| n.as_bytes() == name);
+            let (Some(cluster), Some((request, head))) = (cluster, call_request(&headers, &body))
+            else {
+                return BAD_ARGUMENT;
+            };
+            h.next_call = h.next_call.wrapping_add(1);
+            let token = h.next_call;
+            h.stream.calls.push(HttpCall {
+                token,
+                cluster,
+                request,
+                head,
+                timeout: match u64::try_from(timeout) {
+                    Ok(ms) if ms > 0 => Duration::from_millis(ms),
+                    _ => CALL_TIMEOUT,
+                },
+            });
+            if write_u32(&mut c, ret, token) {
+                OK
+            } else {
+                INVALID_MEMORY_ACCESS
+            }
+        },
+    )?;
     l.func_wrap(env, "proxy_close_stream", |_: C<'_>, _t: i32| -> i32 { OK })?;
     l.func_wrap(
         env,
@@ -1475,6 +1779,7 @@ impl Conn {
         &mut self,
         plugins: &Plugins,
         phase: WasmPhase,
+        upstreams: &[Arc<State>],
     ) -> Result<(), u16> {
         let plugins = || plugins.iter().filter(move |p| p.filter.phase == phase);
         if plugins().next().is_none() {
@@ -1499,14 +1804,12 @@ impl Conn {
             let given = body
                 .as_ref()
                 .filter(|b| p.request_body.is_some_and(|m| b.len() as u64 <= m));
-            let r = match p.open(stream) {
+            let r = match p.open(stream, upstreams) {
                 Ok(mut s) => {
-                    let r = s
-                        .request_headers(given.is_none())
-                        .and_then(|step| match step {
-                            Step::Continue if given.is_some() => s.request_body(),
-                            step => Ok(step),
-                        });
+                    let r = match s.request_headers(given.is_none()).await {
+                        Ok(Step::Continue) if given.is_some() => s.request_body().await,
+                        r => r,
+                    };
                     match r {
                         Ok(step) => {
                             let st = s.stream();
@@ -1622,7 +1925,10 @@ impl Conn {
     /// Runs the filters on the upstream response head in `resp`. Returns
     /// the headers as the filters left them when they changed them, paired
     /// with the original ones. `Err` is the status to answer instead.
-    pub(crate) fn wasm_response(&mut self, status: u16) -> Result<Option<(Pairs, Pairs)>, u16> {
+    pub(crate) async fn wasm_response(
+        &mut self,
+        status: u16,
+    ) -> Result<Option<(Pairs, Pairs)>, u16> {
         if self.wasm.is_empty() {
             return Ok(None);
         }
@@ -1645,7 +1951,7 @@ impl Conn {
             st.response_headers = std::mem::take(&mut current);
             st.properties
                 .insert(b"response\0code".to_vec(), u64_le(status.into()));
-            match s.response_headers() {
+            match s.response_headers().await {
                 Ok(step) => {
                     let st = s.stream();
                     current = std::mem::take(&mut st.response_headers);
@@ -1709,7 +2015,7 @@ impl Conn {
                     self.x.waf_rules.push(id);
                 }
             }
-            s.close();
+            s.finish();
         }
     }
 }

@@ -70,9 +70,18 @@ fn start_routes(routes: Vec<Route>) -> SocketAddr {
 }
 
 fn start_modules(routes: Vec<Route>, wasm_modules: Vec<ir::WasmModule>) -> SocketAddr {
+    start_upstreams(routes, wasm_modules, vec![])
+}
+
+fn start_upstreams(
+    routes: Vec<Route>,
+    wasm_modules: Vec<ir::WasmModule>,
+    upstreams: Vec<ir::Upstream>,
+) -> SocketAddr {
     let addr = common::free_addr();
     let snap = ir::Snapshot {
         wasm_modules,
+        upstreams,
         revision: 1,
         listeners: vec![Listener {
             address: addr.to_string(),
@@ -625,6 +634,7 @@ fn wasm_phases() {
     proxelo_server::set_wasm_dir(dir.clone());
     wasm_start();
     wasm_wasi();
+    wasm_http_call();
     let token = format!("Bearer {}", sign(r#"{"sub":"u1"}"#));
     let modules: Vec<_> = [
         header_plugin("x-late", "1"),
@@ -768,4 +778,151 @@ fn wasm_wasi() {
     };
     let addr = start_modules(vec![answer("ok", access)], vec![ir::WasmModule { sha256 }]);
     assert_eq!(&get(addr, "/", "").0[9..12], "200");
+}
+
+/// Answers "/call" with "called" and anything else with the x-answer header
+/// it came with.
+fn call_origin() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut raw = Vec::new();
+            let mut b = [0; 4096];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => raw.extend_from_slice(&b[..n]),
+                    _ => break,
+                }
+            }
+            let raw = String::from_utf8(raw).unwrap();
+            let body = if raw.starts_with("POST /call HTTP/1.1\r\nHost: auth\r\n") {
+                assert!(raw.ends_with("\r\n\r\nask"), "{raw}");
+                "called".to_owned()
+            } else {
+                format!("saw {}", header(&raw, "x-answer").join(","))
+            };
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    addr
+}
+
+/// A plugin holds the request, and the response, until the call it makes is
+/// answered. One that fails says so, and a name it was not given is refused.
+fn wasm_http_call() {
+    let pairs = [
+        (":method", "POST"),
+        (":path", "/call"),
+        (":authority", "auth"),
+    ];
+    let mut map = (pairs.len() as u32).to_le_bytes().to_vec();
+    for (k, v) in pairs {
+        map.extend((k.len() as u32).to_le_bytes());
+        map.extend((v.len() as u32).to_le_bytes());
+    }
+    for (k, v) in pairs {
+        map.extend(format!("{k}\0{v}\0").bytes());
+    }
+    let data: String = map.iter().map(|b| format!("\\{b:02x}")).collect();
+    let wat = format!(
+        r#"(module
+  (import "env" "proxy_http_call"
+    (func $http (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_get_buffer_bytes"
+    (func $buffer (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_add_header_map_value"
+    (func $add (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_continue_stream" (func $go (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (global $map (mut i32) (i32.const 0))
+  (data (i32.const 0) "auth")
+  (data (i32.const 16) "ask")
+  (data (i32.const 32) "x-answer")
+  (data (i32.const 48) "refused")
+  (data (i32.const 64) "failed")
+  (data (i32.const 256) "{data}")
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 4096))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func $tell (param $p i32) (param $n i32)
+    (drop (call $add (global.get $map) (i32.const 32) (i32.const 8) (local.get $p) (local.get $n))))
+  (func $ask (result i32)
+    (if (call $http (i32.const 0) (i32.const 4) (i32.const 256) (i32.const {len})
+        (i32.const 16) (i32.const 3) (i32.const 0) (i32.const 0) (i32.const 2000) (i32.const 128))
+      (then (call $tell (i32.const 48) (i32.const 7)) (return (i32.const 0))))
+    (i32.const 1))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    (global.set $map (i32.const 0))
+    (call $ask))
+  (func (export "proxy_on_request_body") (param i32 i32 i32) (result i32) (i32.const 0))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32)
+    (global.set $map (i32.const 2))
+    (call $ask))
+  (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
+    (if (local.get 2)
+      (then
+        (drop (call $buffer (i32.const 4) (i32.const 0) (local.get 3) (i32.const 132) (i32.const 136)))
+        (call $tell (i32.load (i32.const 132)) (i32.load (i32.const 136))))
+      (else (call $tell (i32.const 64) (i32.const 6))))
+    (drop (call $go (i32.const 0)))))"#,
+        len = map.len(),
+    );
+    let bytes = wat::parse_str(wat).unwrap();
+    let sha256 = proxelo_snapshot::hex(&openssl::sha::sha256(&bytes));
+    proxelo_server::store_wasm_module(&sha256, &bytes).unwrap();
+    let upstream = |addr: SocketAddr| ir::Upstream {
+        targets: vec![ir::Target {
+            address: addr.to_string(),
+            weight: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let run = |clusters: Vec<ir::wasm_filter::Cluster>| {
+        let mut route = answer(
+            "",
+            Access {
+                wasm: vec![ir::WasmFilter {
+                    name: "p".into(),
+                    clusters,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        route.action = Some(Action {
+            kind: Some(action::Kind::Proxy(ir::ProxyAction {
+                upstream: 0,
+                ..Default::default()
+            })),
+        });
+        let module = ir::WasmModule {
+            sha256: sha256.clone(),
+        };
+        let addr = start_upstreams(
+            vec![route],
+            vec![module],
+            vec![upstream(call_origin()), upstream(common::free_addr())],
+        );
+        // Twice, so an instance is used again.
+        get(addr, "/", "");
+        let (head, body) = get(addr, "/", "");
+        assert_eq!(&head[9..12], "200", "{head}");
+        (header(&head, "x-answer").join(","), body)
+    };
+    let cluster = |upstream| ir::wasm_filter::Cluster {
+        name: "auth".into(),
+        upstream,
+    };
+    let want = |a: &str| (a.to_owned(), format!("saw {a}"));
+    assert_eq!(run(vec![cluster(0)]), want("called"));
+    assert_eq!(run(vec![cluster(1)]), want("failed"));
+    assert_eq!(run(vec![]), want("refused"));
 }

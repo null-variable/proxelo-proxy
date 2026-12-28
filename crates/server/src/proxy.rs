@@ -1294,7 +1294,7 @@ impl Conn {
         } else {
             self.resp.status
         };
-        let wasm = match self.wasm_response(status) {
+        let wasm = match self.wasm_response(status).await {
             Ok(w) => w,
             Err(st) => return (self.page(st).await, false),
         };

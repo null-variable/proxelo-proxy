@@ -315,7 +315,8 @@ impl Conn {
         let plugins = (!a.wasm.is_empty() && self.wasm.is_empty())
             .then(|| &active.wasm[site as usize][route as usize]);
         if let Some(p) = plugins {
-            self.wasm_request(p, WasmPhase::Authn).await?;
+            self.wasm_request(p, WasmPhase::Authn, &active.upstreams)
+                .await?;
         }
         if let Some(j) = &a.jwt {
             crate::jwt::check(&mut self.x, j).await?;
@@ -327,11 +328,13 @@ impl Conn {
             Box::pin(crate::oidc::check(&mut self.x, o)).await?;
         }
         if let Some(p) = plugins {
-            self.wasm_request(p, WasmPhase::Authz).await?;
+            self.wasm_request(p, WasmPhase::Authz, &active.upstreams)
+                .await?;
         }
         authorize(&self.x, a)?;
         if let Some(p) = plugins {
-            self.wasm_request(p, WasmPhase::Unspecified).await?;
+            self.wasm_request(p, WasmPhase::Unspecified, &active.upstreams)
+                .await?;
         }
         if let Some(f) = &a.forward_auth {
             self.forward_auth(active, f).await?;
@@ -366,7 +369,8 @@ impl Conn {
         let plugins = (!a.wasm.is_empty() && self.wasm.is_empty())
             .then(|| &active.wasm[site as usize][route as usize]);
         if let Some(p) = plugins {
-            self.wasm_request(p, WasmPhase::Authn).await?;
+            self.wasm_request(p, WasmPhase::Authn, &active.upstreams)
+                .await?;
         }
         let mut allowed = false;
         if !a.rules.is_empty() {
@@ -411,11 +415,13 @@ impl Conn {
             return Err(denied);
         }
         if let Some(p) = plugins {
-            self.wasm_request(p, WasmPhase::Authz).await?;
+            self.wasm_request(p, WasmPhase::Authz, &active.upstreams)
+                .await?;
         }
         authorize(&self.x, a)?;
         if let Some(p) = plugins {
-            self.wasm_request(p, WasmPhase::Unspecified).await?;
+            self.wasm_request(p, WasmPhase::Unspecified, &active.upstreams)
+                .await?;
         }
         Ok(())
     }

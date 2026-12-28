@@ -450,7 +450,8 @@ pub(crate) fn access(
             .iter()
             .enumerate()
             .map(|(i, f)| {
-                crate::wasm::filter(f, wasm_modules).map_err(|(p, e)| (format!("wasm[{i}].{p}"), e))
+                crate::wasm::filter(f, wasm_modules, upstreams)
+                    .map_err(|(p, e)| (format!("wasm[{i}].{p}"), e))
             })
             .collect::<Result<_, _>>()?,
         forward_auth,
