@@ -40,6 +40,12 @@ struct Chunked<'a> {
     web: Option<Web>,
     /// The response is a stream of JSON lines.
     lines: Option<Lines<'a>>,
+    /// grpc-status of the trailers.
+    status: Option<u32>,
+}
+
+fn grpc_status(map: &HeaderMap) -> Option<u32> {
+    map.get("grpc-status")?.to_str().ok()?.parse().ok()
 }
 
 fn push_chunk(out: &mut Vec<u8>, data: &[u8]) {
@@ -84,6 +90,7 @@ impl AsyncRead for Chunked<'_> {
             me.at = 0;
             if me.trailers {
                 let t = ready!(me.body.poll_trailers(cx)).map_err(io::Error::other)?;
+                me.status = t.as_ref().and_then(grpc_status);
                 if let Some(l) = &me.lines {
                     let t = t.unwrap_or_default();
                     let last = l.end(&t).map_err(|()| bad())?;
@@ -421,6 +428,10 @@ impl Conn {
             let web = web.and_then(|w| Some((w, w.content_type(ctype?.as_bytes())?)));
             let rule =
                 rule.filter(|_| ctype.is_some_and(|t| crate::grpcweb::is_grpc(t.as_bytes())));
+            // One turned into JSON is told by its HTTP status.
+            if rule.is_none() && ctype.is_some_and(|t| crate::grpcweb::is_grpc(t.as_bytes())) {
+                self.x.grpc_status = Some(grpc_status(&parts.headers));
+            }
             // A stream that failed at once has an HTTP status too.
             let stream = rule.filter(|r| r.server_streaming && !end);
             let mut json = None;
@@ -509,9 +520,13 @@ impl Conn {
                 trailers: false,
                 web: web.map(|(w, _)| w),
                 lines: stream.map(Lines::new),
+                status: None,
             };
             let relayed =
                 crate::upstream::until(deadline, self.relay(&mut rd, route, p.read_timeout)).await;
+            if let (Some(None), Some(s)) = (self.x.grpc_status, rd.status) {
+                self.x.grpc_status = Some(Some(s));
+            }
             // Past the deadline: a 504 while nothing went to the client,
             // else the response is cut off.
             let Some((keep, complete)) = relayed else {

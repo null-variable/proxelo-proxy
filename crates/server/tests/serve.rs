@@ -2038,6 +2038,52 @@ fn shared_bandwidth() {
     );
 }
 
+/// Requests are turned away while the upstream fails; a route whose zone
+/// counts the same status as a success, and other routes, go on.
+#[test]
+fn admission_control() {
+    use path_match::Kind::Prefix;
+    let bad = canned(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\n\r\nbad");
+    let limited = |path: &str, zone: Option<u32>| {
+        let mut r = route(Prefix, path, proxy(0));
+        r.admission = zone;
+        r
+    };
+    let mut snap = snapshot(
+        vec![
+            limited("/strict/", Some(0)),
+            limited("/lax/", Some(1)),
+            limited("/free/", None),
+        ],
+        vec![upstream(&[bad], 0)],
+    );
+    let zone = |id: &str, last: u32| ir::AdmissionZone {
+        id: id.into(),
+        window_ms: 60_000,
+        threshold_bp: 9500,
+        aggression: 1.0,
+        min_rps: 0,
+        max_rejection_bp: 10_000,
+        http_success: vec![ir::admission_zone::StatusRange { first: 100, last }],
+        grpc_success: vec![0],
+    };
+    snap.admission_zones = vec![zone("strict", 399), zone("lax", 599)];
+    let (_, addr) = start(&snap);
+    let ask = |path: &str| {
+        let (h, _) = get(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+        );
+        status(&h)
+    };
+    // After n failures n/(n+1) of the requests are turned away.
+    assert_eq!(ask("/strict/"), 500);
+    let turned = (0..200).filter(|_| ask("/strict/") == 503).count();
+    assert!(turned > 100, "{turned}");
+    assert!((0..20).all(|_| ask("/lax/") == 500));
+    assert!((0..20).all(|_| ask("/free/") == 500));
+}
+
 /// Header rules take the proxy's own Server header away or replace it, on
 /// files, returns, error pages, proxied answers and those made before a
 /// route is chosen (headers-more, Caddy's `header -Server`).

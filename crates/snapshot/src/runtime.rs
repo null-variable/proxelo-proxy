@@ -43,6 +43,7 @@ pub struct Runtime {
     pub rate_zones: Box<[RateZone]>,
     pub conn_zones: Box<[ConnZone]>,
     pub bandwidth_zones: Box<[BandwidthZone]>,
+    pub admission_zones: Box<[access::AdmissionZone]>,
     pub streams: Box<[Stream]>,
     pub mails: Box<[crate::Mail]>,
     /// Variables of map, geo and split_clients, by `Part::Lookup` index.
@@ -863,6 +864,8 @@ pub struct Route {
     pub access: Access,
     pub bandwidth: Option<Bandwidth>,
     pub shared_bandwidths: Box<[SharedBandwidth]>,
+    /// Index into `Runtime::admission_zones`.
+    pub admission: Option<u32>,
     /// Index into `Runtime::compressions`.
     pub compression: Option<u32>,
     pub cache: Option<Box<Cache>>,
@@ -2329,6 +2332,7 @@ impl Runtime {
                 rate_zones: snap.rate_zones.len(),
                 conn_zones: snap.conn_zones.len(),
                 bandwidth_zones: snap.bandwidth_zones.len(),
+                admission_zones: snap.admission_zones.len(),
                 upstreams: snap.upstreams.len(),
                 wasm_modules: snap.wasm_modules.len(),
                 cache_zones: snap.cache_zones.len(),
@@ -2695,6 +2699,17 @@ impl Runtime {
                 })
             })
             .collect::<Result<_, _>>()?;
+        let admission_zones = snap
+            .admission_zones
+            .iter()
+            .enumerate()
+            .map(|(i, z)| {
+                access::admission_zone(z).map_err(|(f, error)| BuildError::Field {
+                    field: format!("admission_zones[{i}].{f}"),
+                    error,
+                })
+            })
+            .collect::<Result<_, _>>()?;
         let bandwidth_zones = snap
             .bandwidth_zones
             .iter()
@@ -2764,6 +2779,7 @@ impl Runtime {
             rate_zones,
             conn_zones,
             bandwidth_zones,
+            admission_zones,
             lookups: lookups.into(),
             compressions: compressions.into(),
             cache_zones,
@@ -2793,6 +2809,7 @@ struct SiteBuilder<'a> {
     rate_zones: usize,
     conn_zones: usize,
     bandwidth_zones: usize,
+    admission_zones: usize,
     upstreams: usize,
     wasm_modules: usize,
     cache_zones: usize,
@@ -3081,6 +3098,12 @@ impl SiteBuilder<'_> {
                 None => Access::default(),
             },
             bandwidth: route.bandwidth.as_ref().and_then(access::bandwidth),
+            admission: match route.admission {
+                Some(z) if z as usize >= self.admission_zones => {
+                    return Err(self.err(format!("{at}.admission"), "no such admission zone"));
+                }
+                z => z,
+            },
             shared_bandwidths: route
                 .shared_bandwidths
                 .iter()
@@ -3390,6 +3413,7 @@ impl Runtime {
             rate_zones: Box::default(),
             conn_zones: Box::default(),
             bandwidth_zones: Box::default(),
+            admission_zones: Box::default(),
             streams: Box::default(),
             mails: Box::default(),
             lookups: Arc::from([]),

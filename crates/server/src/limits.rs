@@ -2,7 +2,7 @@
 //! nginx keeps it in shared memory, and carried over snapshot swaps by zone
 //! ID.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -195,11 +195,67 @@ pub(crate) async fn draw(shared: &[Shared], bytes: u64) {
     }
 }
 
+/// The requests of an admission zone's window, one entry per second.
+#[derive(Default)]
+struct Window {
+    slots: VecDeque<(Instant, u32, u32)>,
+    requests: u32,
+    successes: u32,
+}
+
+impl Window {
+    fn expire(&mut self, window: Duration, now: Instant) {
+        while let Some(&(at, n, ok)) = self.slots.front()
+            && now.saturating_duration_since(at) >= window
+        {
+            self.requests -= n;
+            self.successes -= ok;
+            self.slots.pop_front();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct AdmissionState(Mutex<Window>);
+
+impl AdmissionState {
+    fn record(&self, window: Duration, success: bool, now: Instant) {
+        let mut w = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        w.expire(window, now);
+        if w.slots
+            .back()
+            .is_none_or(|s| now.saturating_duration_since(s.0) >= Duration::from_secs(1))
+        {
+            w.slots.push_back((now, 0, 0));
+        }
+        let ok = u32::from(success);
+        if let Some(s) = w.slots.back_mut() {
+            s.1 += 1;
+            s.2 += ok;
+        }
+        w.requests += 1;
+        w.successes += ok;
+    }
+
+    /// The share of requests to turn away now.
+    fn rejection(&self, z: &proxelo_snapshot::AdmissionZone, now: Instant) -> f64 {
+        let mut w = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        w.expire(z.window, now);
+        let (n, ok) = (f64::from(w.requests), f64::from(w.successes));
+        if n / z.window.as_secs_f64().max(1.0) < f64::from(z.min_rps) {
+            return 0.0;
+        }
+        let p = ((n - ok / z.threshold) / (n + 1.0)).max(0.0);
+        p.powf(1.0 / z.aggression).min(z.max_rejection)
+    }
+}
+
 /// The state of every zone of a snapshot, indexed like its zones.
 pub(crate) struct Zones {
     rate: Box<[Arc<RateState>]>,
     conn: Box<[Arc<ConnState>]>,
     bandwidth: Box<[Arc<BandwidthState>]>,
+    admission: Box<[Arc<AdmissionState>]>,
 }
 
 impl Zones {
@@ -238,11 +294,45 @@ impl Zones {
                 .unwrap_or_else(|| Arc::new(BandwidthState::new()))
             })
             .collect();
+        let admission = rt
+            .admission_zones
+            .iter()
+            .map(|z| {
+                old.and_then(|(ort, oz)| {
+                    let i = ort.admission_zones.iter().position(|o| o.id == z.id)?;
+                    Some(oz.admission[i].clone())
+                })
+                .unwrap_or_default()
+            })
+            .collect();
         Self {
             rate,
             conn,
             bandwidth,
+            admission,
         }
+    }
+
+    /// Whether admission zone `i` of `rt`, whose state this is, turns the
+    /// next request away.
+    pub fn turns_away(&self, rt: &Runtime, i: u32) -> bool {
+        let p =
+            self.admission[i as usize].rejection(&rt.admission_zones[i as usize], Instant::now());
+        ((crate::upstream::rand() % 10_000) as f64) < p * 10_000.0
+    }
+
+    /// Counts a request of admission zone `i` by the status it got, and the
+    /// grpc-status when it is gRPC.
+    pub fn admitted(&self, rt: &Runtime, i: u32, status: u16, grpc: Option<Option<u32>>) {
+        let z = &rt.admission_zones[i as usize];
+        let ok = match grpc {
+            Some(s) => s.is_some_and(|s| z.grpc_success.contains(&s)),
+            None => z
+                .http_success
+                .iter()
+                .any(|&(a, b)| (a..=b).contains(&status)),
+        };
+        self.admission[i as usize].record(z.window, ok, Instant::now());
     }
 
     /// Bandwidth zone `i` of `rt`, whose state this is.
@@ -478,6 +568,45 @@ mod tests {
             dry_run: false,
             max_keys: 2,
         }
+    }
+
+    #[test]
+    fn admission() {
+        let z = proxelo_snapshot::AdmissionZone {
+            id: "z".into(),
+            window: Duration::from_secs(10),
+            threshold: 0.5,
+            aggression: 1.0,
+            min_rps: 1,
+            max_rejection: 0.8,
+            http_success: Box::default(),
+            grpc_success: Box::default(),
+        };
+        let s = AdmissionState::default();
+        let t = Instant::now();
+        assert_eq!(s.rejection(&z, t), 0.0);
+        for _ in 0..9 {
+            s.record(z.window, false, t);
+        }
+        // Fewer than 10 in 10 seconds.
+        assert_eq!(s.rejection(&z, t), 0.0);
+        s.record(z.window, false, t);
+        assert_eq!(s.rejection(&z, t), 0.8);
+        for _ in 0..5 {
+            s.record(z.window, true, t + Duration::from_secs(5));
+        }
+        // (15 - 5 / 0.5) / 16
+        let later = t + Duration::from_secs(5);
+        assert_eq!(s.rejection(&z, later), 0.3125);
+        let steep = proxelo_snapshot::AdmissionZone {
+            aggression: 2.0,
+            ..z
+        };
+        assert_eq!(s.rejection(&steep, later), 0.3125f64.sqrt());
+        // The failures are out of the window: 5 left, under 1 per second.
+        s.record(z.window, true, t + Duration::from_secs(10));
+        let w = s.0.lock().unwrap();
+        assert_eq!((w.requests, w.successes), (6, 6));
     }
 
     #[test]

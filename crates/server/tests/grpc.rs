@@ -628,3 +628,60 @@ fn grpc_web() {
         );
     });
 }
+
+/// The admission zone counts gRPC answers by grpc-status, of the trailers or
+/// of an answer without a body, not by their HTTP status.
+#[test]
+fn admission_by_grpc_status() {
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt = workers.handle().clone();
+    let up = echo(&rt);
+    let start = |success: u32, http: bool| {
+        let addr = common::free_addr();
+        let mut snap = snapshot(addr, &[up], &[], None, "");
+        snap.sites[0].routes[0].admission = Some(0);
+        let all = ir::admission_zone::StatusRange {
+            first: 100,
+            last: 599,
+        };
+        snap.admission_zones = vec![ir::AdmissionZone {
+            id: "z".into(),
+            window_ms: 60_000,
+            threshold_bp: 9500,
+            aggression: 1.0,
+            min_rps: 0,
+            max_rejection_bp: 10_000,
+            http_success: http.then_some(all).into_iter().collect(),
+            grpc_success: vec![success],
+        }];
+        proxelo_snapshot::validate(&snap).unwrap();
+        let server = Server::new(Runtime::empty(), 2);
+        let mut listeners = Listeners::new(vec![rt.clone()], false);
+        listeners
+            .apply(&server, Runtime::build(&snap).unwrap())
+            .unwrap();
+        std::mem::forget(listeners);
+        addr
+    };
+    let turned = |addr, path: &'static str| {
+        workers.block_on(async move {
+            let ct = "Content-Type: application/grpc-web\r\n";
+            let mut n = 0;
+            for _ in 0..40 {
+                let (head, _) = post(addr, path, ct, b"\0\0\0\0\x02hi").await;
+                n += usize::from(head.starts_with("http/1.1 503"));
+            }
+            n
+        })
+    };
+    assert_eq!(turned(start(0, false), "/s/m"), 0);
+    assert_eq!(turned(start(12, false), "/only"), 0);
+    let n = turned(start(5, true), "/s/m");
+    assert!(n > 10, "{n}");
+    let n = turned(start(0, true), "/only");
+    assert!(n > 10, "{n}");
+}

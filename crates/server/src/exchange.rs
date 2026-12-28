@@ -131,6 +131,10 @@ pub(crate) struct Exchange {
     pub oidc_email: Vec<u8>,
     /// Response throttling of the route that serves the request.
     pub bandwidth: Option<proxelo_snapshot::Bandwidth>,
+    /// The admission zone that let the request in, which counts its outcome.
+    pub admission: Option<u32>,
+    /// The grpc-status of a gRPC answer, `Some(None)` while it has none.
+    pub grpc_status: Option<Option<u32>>,
     /// Bytes written to the client so far, for the bandwidth limit.
     pub paced: u64,
     /// Byte rates the request body shares with other requests.
@@ -385,6 +389,8 @@ impl Exchange {
             oidc_sub: Vec::new(),
             oidc_email: Vec::new(),
             bandwidth: None,
+            admission: None,
+            grpc_status: None,
             paced: 0,
             shared_request: Vec::new(),
             shared_response: Vec::new(),
@@ -537,6 +543,8 @@ impl Exchange {
         self.uid_lines.clear();
         self.err_lines.clear();
         self.bandwidth = None;
+        self.admission = None;
+        self.grpc_status = None;
         self.paced = 0;
         self.shared_request.clear();
         self.shared_response.clear();

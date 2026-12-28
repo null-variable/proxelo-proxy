@@ -587,6 +587,55 @@ pub(crate) fn shared_bandwidth(
     })
 }
 
+/// Turns requests away while too few of the recent ones succeeded.
+#[derive(Debug)]
+pub struct AdmissionZone {
+    pub id: Box<str>,
+    pub window: std::time::Duration,
+    /// Success rate below which requests are turned away, in (0, 1].
+    pub threshold: f64,
+    pub aggression: f64,
+    pub min_rps: u32,
+    /// Share turned away at most, in [0, 1].
+    pub max_rejection: f64,
+    pub http_success: Box<[(u16, u16)]>,
+    pub grpc_success: Box<[u32]>,
+}
+
+pub(crate) fn admission_zone(z: &ir::AdmissionZone) -> Result<AdmissionZone, Invalid> {
+    let bad = |f: &str, e: &str| Err((f.into(), e.into()));
+    if z.window_ms == 0 {
+        return bad("window_ms", "must be positive");
+    }
+    if !(1..=10_000).contains(&z.threshold_bp) {
+        return bad("threshold_bp", "must be 1 to 10000");
+    }
+    if !z.aggression.is_finite() || z.aggression <= 0.0 {
+        return bad("aggression", "must be positive");
+    }
+    if z.max_rejection_bp > 10_000 {
+        return bad("max_rejection_bp", "must be at most 10000");
+    }
+    let http_success = z
+        .http_success
+        .iter()
+        .map(|r| Some((u16::try_from(r.first).ok()?, u16::try_from(r.last).ok()?)))
+        .collect::<Option<_>>();
+    let Some(http_success) = http_success else {
+        return bad("http_success", "no such status");
+    };
+    Ok(AdmissionZone {
+        id: z.id.as_str().into(),
+        window: std::time::Duration::from_millis(z.window_ms.into()),
+        threshold: f64::from(z.threshold_bp) / 10_000.0,
+        aggression: z.aggression,
+        min_rps: z.min_rps,
+        max_rejection: f64::from(z.max_rejection_bp) / 10_000.0,
+        http_success,
+        grpc_success: z.grpc_success.as_slice().into(),
+    })
+}
+
 pub(crate) fn bandwidth(b: &ir::Bandwidth) -> Option<Bandwidth> {
     (b.rate > 0).then_some(Bandwidth {
         rate: b.rate,

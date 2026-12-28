@@ -752,6 +752,11 @@ impl Conn {
         if let Some(i) = log_index {
             log::write(&active.logs, &rt.access_logs, i, &mut self.x);
         }
+        if let Some(z) = self.x.admission.take() {
+            active
+                .zones
+                .admitted(rt, z, self.x.sent.status, self.x.grpc_status);
+        }
         active.metrics.request(
             site,
             done.route,
@@ -895,6 +900,7 @@ impl Conn {
         // found (nginx's find_config phase); error_page redirects do not
         // check it again.
         let mut body_checked = false;
+        let mut admission_checked = false;
         let mut image = None;
         let mut xslt = None;
         loop {
@@ -907,6 +913,21 @@ impl Conn {
             }
             let outcome = phases.run(&mut self.x);
             done.route = phases.route;
+            if !admission_checked
+                && !self.x.is_sub()
+                && matches!(outcome, Outcome::Proxy(_) | Outcome::Pass(_))
+            {
+                // Error pages do not decide again.
+                admission_checked = true;
+                if let Some(z) = phases.route.and_then(|r| site.routes[r as usize].admission) {
+                    if active.zones.turns_away(&active.rt, z) {
+                        phases.mirrors.clear();
+                        phases.refused(503);
+                        continue;
+                    }
+                    self.x.admission = Some(z);
+                }
+            }
             self.x.shared_request.clear();
             self.x.shared_response.clear();
             if let Some(r) = phases.route {
