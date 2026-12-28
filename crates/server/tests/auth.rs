@@ -636,6 +636,8 @@ fn wasm_phases() {
     wasm_wasi();
     wasm_http_call();
     wasm_bodies();
+    wasm_path();
+    wasm_empty_answer();
     let token = format!("Bearer {}", sign(r#"{"sub":"u1"}"#));
     let modules: Vec<_> = [
         header_plugin("x-late", "1"),
@@ -812,6 +814,110 @@ fn call_origin() -> SocketAddr {
         }
     });
     addr
+}
+
+/// A plugin's own answer without a body has none: no default page.
+fn wasm_empty_answer() {
+    for status in [200, 403] {
+        let wat = format!(
+            r#"(module
+  (import "env" "proxy_send_local_response"
+    (func $send (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 4096))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    (drop (call $send (i32.const {status}) (i32.const 0) (i32.const 0) (i32.const 0)
+      (i32.const 0) (i32.const 0) (i32.const 4) (i32.const -1)))
+    (i32.const 1)))"#
+        );
+        let bytes = wat::parse_str(wat).unwrap();
+        let sha256 = proxelo_snapshot::hex(&openssl::sha::sha256(&bytes));
+        proxelo_server::store_wasm_module(&sha256, &bytes).unwrap();
+        let access = Access {
+            wasm: vec![ir::WasmFilter {
+                name: "p".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let addr = start_modules(vec![answer("ok", access)], vec![ir::WasmModule { sha256 }]);
+        let (head, body) = get(addr, "/", "");
+        assert_eq!(head[9..12], status.to_string(), "{head}");
+        assert_eq!(header(&head, "content-length"), ["0"], "{head}");
+        assert_eq!(body, "");
+    }
+}
+
+/// An upstream that answers with the target it was asked for.
+fn target_origin() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut raw = Vec::new();
+            let mut b = [0; 4096];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => raw.extend_from_slice(&b[..n]),
+                    _ => break,
+                }
+            }
+            let raw = String::from_utf8(raw).unwrap();
+            let target = raw.split(' ').nth(1).unwrap_or_default();
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{target}",
+                target.len()
+            );
+        }
+    });
+    addr
+}
+
+/// The upstream is asked for the `:path` a plugin leaves, in every phase, and
+/// what is no path fails the request.
+fn wasm_path() {
+    use ir::wasm_filter::Phase;
+    let run = |path: &str, phase: Phase| {
+        let plugin = header_plugin(":path", path);
+        let mut route = answer(
+            "",
+            Access {
+                wasm: vec![ir::WasmFilter {
+                    name: "p".into(),
+                    phase: phase as i32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        route.action = Some(Action {
+            kind: Some(action::Kind::Proxy(ir::ProxyAction::default())),
+        });
+        let addr = start_upstreams(
+            vec![route],
+            vec![ir::WasmModule { sha256: plugin }],
+            vec![ir::Upstream {
+                targets: vec![ir::Target {
+                    address: target_origin().to_string(),
+                    weight: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        );
+        let (head, body) = get(addr, "/a%20b?key=1&x=2", "");
+        format!("{} {body}", &head[9..12])
+    };
+    for phase in [Phase::Unspecified, Phase::Authz, Phase::Authn] {
+        assert_eq!(run("/a%20b?x=2", phase), "200 /a%20b?x=2");
+        assert_eq!(run("/c/../d", phase), "200 /c/../d");
+        assert!(run("nowhere", phase).starts_with("500 "));
+    }
 }
 
 /// A plugin holds the request, and the response, until the call it makes is

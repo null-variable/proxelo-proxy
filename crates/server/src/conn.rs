@@ -1393,10 +1393,9 @@ impl Conn {
         // An over-limit answer of the global rate limit service.
         self.out.extend_from_slice(&self.x.rate_headers);
         let head = self.x.req.method == Method::Head;
-        // A filter's response; without a body it gets the default page.
+        // A filter's response, as it is: also one without a body.
         if self.wasm_local.is_some()
             && let Some(body) = self.wasm_local_head(wire)
-            && (!body.is_empty() || self.x.denied)
         {
             // These have no body, and a 204 no length either.
             let head = head || matches!(wire, 204 | 304);

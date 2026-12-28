@@ -22,7 +22,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use proxelo_http1::{
-    Body, ChunkedDecoder, HeaderKind, Response, Version, is_token, parse_response, push_hex,
+    Body, ChunkedDecoder, HeaderKind, Response, Span, Version, is_token, parse_response, push_hex,
 };
 use proxelo_snapshot::{WasmFilter, WasmModule, WasmPhase, hex};
 use tokio::task::JoinSet;
@@ -1879,6 +1879,44 @@ fn request_pairs(x: &Exchange) -> Pairs {
     out
 }
 
+/// Takes the `:path` plugins changed from `before` to `now`. The route stays,
+/// as it was chosen already. `Err` when it is no path.
+fn replace_path(x: &mut Exchange, before: &Pairs, now: &Pairs) -> Result<(), u16> {
+    let path = |pairs: &Pairs| {
+        let p = pairs.iter().rfind(|(n, _)| n == b":path");
+        p.map(|(_, v)| v.clone())
+    };
+    let (Some(old), Some(new)) = (path(before), path(now)) else {
+        return Ok(());
+    };
+    if old == new {
+        return Ok(());
+    }
+    if !new.starts_with(b"/") || !new.iter().all(|&c| c > b' ' && c != 0x7f && c != b'#') {
+        eprintln!("wasm: a plugin set :path to what is no path");
+        return Err(500);
+    }
+    let split = |t: &[u8]| t.iter().position(|&c| c == b'?').unwrap_or(t.len());
+    let (was, end) = (split(&old), split(&new));
+    // A rewrite may have changed the path since; it stays unless the
+    // plugins changed theirs.
+    if old[..was] != new[..end] {
+        let mut path = Vec::new();
+        proxelo_http1::normalize_path_with(&new[..end], &mut path, !x.keep_slashes)
+            .map_err(|_| 500u16)?;
+        x.path = path;
+    }
+    if old.get(was + 1..) != new.get(end + 1..) {
+        x.args = new.get(end + 1..).unwrap_or_default().to_vec();
+    }
+    let start = x.head.len();
+    x.head.extend_from_slice(&new);
+    x.req.target = Span::new(start, x.head.len());
+    x.req.path = Span::new(start, start + end);
+    x.lookup_vals.fill(None);
+    Ok(())
+}
+
 /// Changes the request headers of `x` from `before` to `now`.
 fn replace_headers(x: &mut Exchange, before: &Pairs, now: &Pairs) {
     let mut headers = std::mem::take(&mut x.req.headers);
@@ -2089,6 +2127,7 @@ impl Conn {
             set_lengths(pairs, &framing);
         }
         if current != headers {
+            replace_path(&mut self.x, &headers, &current)?;
             if phase == WasmPhase::Unspecified {
                 self.wasm_req = Some((headers, current));
             } else {
