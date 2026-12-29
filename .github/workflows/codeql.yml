@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    paths-ignore: ['*.md']
   schedule:
     - cron: '43 3 * * 2'
   workflow_dispatch:
@@ -13,11 +14,16 @@ permissions:
   contents: read
   security-events: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   analyze:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         language: [actions, c-cpp, rust]
     steps:
