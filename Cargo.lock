@@ -2105,7 +2105,7 @@ version = "0.1.19"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bcrypt",
  "brotli",
  "bytes",
@@ -2147,7 +2147,7 @@ dependencies = [
 name = "proxelo-snapshot"
 version = "0.1.19"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "cel",
  "foldhash 0.2.0",
  "maxminddb",
