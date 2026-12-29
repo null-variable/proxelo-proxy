@@ -612,6 +612,26 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
                     return field(at, "no such connection zone");
                 }
             }
+            if st.udp && route.direct_response.is_some() {
+                return field(
+                    format!("{at}.routes[{r}].direct_response"),
+                    "is only for TCP",
+                );
+            }
+            if !route.shared_bandwidths.is_empty() {
+                let at = format!("{at}.routes[{r}].shared_bandwidths");
+                if st.udp {
+                    return field(at, "is only for TCP");
+                }
+                let zones = snap.bandwidth_zones.len();
+                if route
+                    .shared_bandwidths
+                    .iter()
+                    .any(|b| b.zone as usize >= zones)
+                {
+                    return field(at, "no such bandwidth zone");
+                }
+            }
             if !route.rate_limits.is_empty() {
                 let at = format!("{at}.routes[{r}].rate_limits");
                 if st.udp {

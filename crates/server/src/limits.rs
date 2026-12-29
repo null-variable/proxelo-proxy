@@ -180,18 +180,25 @@ pub(crate) struct Shared {
     pub rate: u64,
 }
 
-/// Waits until every zone of `shared` lets `bytes` pass.
-pub(crate) async fn draw(shared: &[Shared], bytes: u64) {
+/// Takes `bytes` from every zone of `shared` and returns how long to wait
+/// before passing them on.
+pub(crate) fn take(shared: &[Shared], bytes: u64) -> Duration {
     if bytes == 0 || shared.is_empty() {
-        return;
+        return Duration::ZERO;
     }
     let now = Instant::now();
-    let wait = shared
+    shared
         .iter()
         .map(|s| s.state.take(s.rate, bytes, now))
-        .max();
-    if let Some(d) = wait.filter(|d| !d.is_zero()) {
-        tokio::time::sleep(d).await;
+        .max()
+        .unwrap_or_default()
+}
+
+/// Waits until every zone of `shared` lets `bytes` pass.
+pub(crate) async fn draw(shared: &[Shared], bytes: u64) {
+    let wait = take(shared, bytes);
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
     }
 }
 

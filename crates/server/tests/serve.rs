@@ -3602,6 +3602,95 @@ fn connection_rates_and_authorizations_by_destination() {
     assert!(proxelo_snapshot::validate(&snap).is_err());
 }
 
+/// The sessions of a route share its bandwidth, each way by itself, and a
+/// route may answer without its upstream.
+#[test]
+fn stream_shared_bandwidth_and_direct_response() {
+    const N: usize = 25_000;
+    // Sends N bytes, or takes as many first when asked with "u".
+    let up = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_addr = up.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in up.incoming() {
+            thread::spawn(move || {
+                let mut s = s.unwrap();
+                let mut b = vec![0; N];
+                s.read_exact(&mut b[..1]).unwrap();
+                if b[0] == b'u' {
+                    s.read_exact(&mut b[1..]).unwrap();
+                    s.write_all(b"done").unwrap();
+                } else {
+                    s.write_all(&b).unwrap();
+                }
+            });
+        }
+    });
+    let mut snap = snapshot(vec![], vec![upstream(&[up_addr], 0)]);
+    let zone = |id: &str| ir::BandwidthZone {
+        id: id.into(),
+        rate: 20_000,
+    };
+    snap.bandwidth_zones = vec![zone("up"), zone("down")];
+    snap.listeners[0].proxy_protocol = true;
+    snap.listeners[0].destination_stream = Some(0);
+    let share = |zone, request| ir::SharedBandwidth {
+        zone,
+        request,
+        response: !request,
+    };
+    snap.streams = vec![ir::Stream {
+        routes: vec![
+            ir::StreamRoute {
+                destinations: vec!["10.96.0.9:1".into()],
+                shared_bandwidths: vec![share(0, true), share(1, false)],
+                ..Default::default()
+            },
+            ir::StreamRoute {
+                destinations: vec!["10.96.0.9:2".into()],
+                direct_response: Some(b"no $service\n".to_vec()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }];
+    let (_, addr) = start(&snap);
+    let open = |port: u16| {
+        let mut s = client(addr);
+        s.write_all(&mesh_header(([10, 96, 0, 9], port), ""))
+            .unwrap();
+        s
+    };
+    let mut got = Vec::new();
+    open(2).read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"no $service\n");
+
+    // Two sessions of 25 kB at 20 kB/s, of which the first second's is free.
+    for (first, len) in [(b'd', N), (b'u', 4)] {
+        let started = std::time::Instant::now();
+        thread::scope(|t| {
+            for _ in 0..2 {
+                t.spawn(|| {
+                    let mut s = open(1);
+                    let mut b = vec![first; if first == b'u' { N } else { 1 }];
+                    s.write_all(&b).unwrap();
+                    b.resize(len, 0);
+                    s.read_exact(&mut b).unwrap();
+                });
+            }
+        });
+        let took = started.elapsed();
+        let (least, most) = (Duration::from_millis(1400), Duration::from_secs(4));
+        assert!(took >= least && took < most, "{first}: {took:?}");
+    }
+
+    let mut bad = snap.clone();
+    bad.streams[0].routes[0].shared_bandwidths[0].zone = 2;
+    assert!(proxelo_snapshot::validate(&bad).is_err());
+    snap.streams[0].routes.remove(0);
+    snap.streams[0].udp = true;
+    assert!(proxelo_snapshot::validate(&snap).is_err());
+}
+
 #[test]
 fn stream_proxy_protocol_and_realip() {
     // The upstream answers with the first line it got: the PROXY header the

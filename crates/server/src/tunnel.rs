@@ -114,7 +114,7 @@ impl Conn {
                 upstream_send: p.send_timeout,
             },
             false,
-            (0, 0),
+            &crate::stream::Rates::default(),
             &mut picked,
             None,
         )

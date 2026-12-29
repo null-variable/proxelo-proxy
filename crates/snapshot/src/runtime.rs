@@ -2036,6 +2036,9 @@ pub struct StreamRoute {
     pub conn_limits: Box<[u32]>,
     /// Indexes into [`Runtime::rate_zones`]; a session is a request.
     pub rate_limits: Box<[u32]>,
+    pub shared_bandwidths: Box<[SharedBandwidth]>,
+    /// Sent instead of proxying.
+    pub direct_response: Option<Box<[u8]>>,
     pub upstream: u32,
     /// proxy_pass with variables: the expanded host:port; the upstream is
     /// dynamic.
@@ -2171,6 +2174,17 @@ fn stream(
                     .collect::<Result<_, _>>()?,
                 conn_limits: route.conn_limits.clone().into(),
                 rate_limits: route.rate_limits.clone().into(),
+                // validate() checked the zones.
+                shared_bandwidths: route
+                    .shared_bandwidths
+                    .iter()
+                    .map(|b| SharedBandwidth {
+                        zone: b.zone,
+                        request: b.request,
+                        response: b.response,
+                    })
+                    .collect(),
+                direct_response: route.direct_response.as_ref().map(|d| d[..].into()),
                 wasm: route
                     .wasm
                     .iter()

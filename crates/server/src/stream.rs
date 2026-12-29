@@ -427,24 +427,33 @@ fn server_name(x: &Exchange) -> Option<&[u8]> {
         })
 }
 
-/// The upstream of the session's SNI name and its state, through the
-/// route's target when it has one, and the route's plugins, of `plugins` by
+/// What a route makes of its session.
+enum Routed<'a> {
+    /// The upstream and its state, through the route's target when it has
+    /// one, the route's plugins and its shared bandwidth.
+    Upstream(u32, crate::dynamic::Ups<'a>, Chain, Rates),
+    /// Bytes to answer with.
+    Answer(&'a [u8]),
+}
+
+/// The route of the session's SNI name, with its plugins of `plugins` by
 /// route; `Err` is the status, 500 when no route matches. The route's
 /// limits count the session, in `holds` until it ends.
 async fn route<'a>(
     active: &'a Active,
-    s: &Stream,
+    s: &'a Stream,
     plugins: &[crate::wasm::Plugins],
     x: &mut Exchange,
     holds: &mut Vec<Hold>,
-) -> Result<(u32, crate::dynamic::Ups<'a>, Chain), u16> {
+) -> Result<Routed<'a>, u16> {
+    let mut rates = Rates::default();
     let to = x.proxy.as_ref().map(|h| h.dst);
     let mut chain = Chain::default();
     let (upstream, target) = match s.route_index(server_name(x), to) {
         Ok(Some(i)) => {
             let r = &s.routes[i];
-            let (rates, limits) = (&r.rate_limits, &r.conn_limits);
-            if !crate::limits::connection(x, &active.rt, &active.zones, rates, limits, holds).await
+            let (zones, limits) = (&r.rate_limits, &r.conn_limits);
+            if !crate::limits::connection(x, &active.rt, &active.zones, zones, limits, holds).await
             {
                 return Err(503);
             }
@@ -466,6 +475,18 @@ async fn route<'a>(
                     return Err(403);
                 }
             }
+            if let Some(d) = &r.direct_response {
+                return Ok(Routed::Answer(d));
+            }
+            for b in &r.shared_bandwidths {
+                let zone = active.zones.shared(&active.rt, b.zone);
+                if b.request {
+                    rates.shared_up.push(zone.clone());
+                }
+                if b.response {
+                    rates.shared_down.push(zone);
+                }
+            }
             chain
                 .open(
                     plugins,
@@ -480,7 +501,7 @@ async fn route<'a>(
         _ => return Err(500),
     };
     let (upstream, ups) = crate::dynamic::upstream(active, x, upstream, target, false).await?;
-    Ok((upstream, ups, chain))
+    Ok(Routed::Upstream(upstream, ups, chain, rates))
 }
 
 /// Picks a target of `upstream` and connects, trying the next one on
@@ -539,6 +560,17 @@ async fn connect<'a>(
             }
         }
     }
+}
+
+/// The bandwidth of a relay, each way.
+#[derive(Default)]
+pub(crate) struct Rates {
+    /// Bytes per second of this session. 0: no limit.
+    upload: u64,
+    download: u64,
+    /// Shared with other sessions.
+    shared_up: Vec<crate::limits::Shared>,
+    shared_down: Vec<crate::limits::Shared>,
 }
 
 /// Per-direction pacing of a relay (proxy_upload_rate,
@@ -643,7 +675,11 @@ async fn pump<R, W>(
     to: &mut W,
     (read, send): (Option<Duration>, Duration),
     activity: &Activity,
-    (pace, done): (Pace, &std::sync::atomic::AtomicU64),
+    (pace, shared, done): (
+        Pace,
+        &[crate::limits::Shared],
+        &std::sync::atomic::AtomicU64,
+    ),
     tap: Option<(&Tap, Way)>,
     mut first: impl FnMut(),
 ) -> Result<(), ()>
@@ -682,6 +718,11 @@ where
         activity.touch(Duration::ZERO);
         if n > 0 && done.load(Relaxed) == 0 {
             first();
+        }
+        let wait = crate::limits::take(shared, n as u64);
+        if !wait.is_zero() {
+            activity.touch(wait);
+            tokio::time::sleep(wait).await;
         }
         let changed;
         let out = match tap {
@@ -722,7 +763,7 @@ pub(crate) async fn relay<C, U>(
     up: U,
     idle: Idle,
     half_close: bool,
-    (upload, download): (u64, u64),
+    rates: &Rates,
     picked: &mut Picked<'_>,
     tap: Option<&Tap>,
 ) -> (u64, u64)
@@ -745,11 +786,11 @@ where
         (Some(idle.upstream_read), idle.client_send),
     );
     let up_pace = Pace {
-        rate: upload,
+        rate: rates.upload,
         started,
     };
     let down_pace = Pace {
-        rate: download,
+        rate: rates.download,
         started,
     };
     {
@@ -759,7 +800,7 @@ where
                 &mut uw,
                 up_limits,
                 &activity,
-                (up_pace, &sent_up),
+                (up_pace, &rates.shared_up, &sent_up),
                 tap.map(|t| (t, Way::Up)),
                 || {},
             )
@@ -775,7 +816,7 @@ where
                 &mut cw,
                 down_limits,
                 &activity,
-                (down_pace, &sent_down),
+                (down_pace, &rates.shared_down, &sent_down),
                 tap.map(|t| (t, Way::Down)),
                 || header.store(true, Relaxed),
             )
@@ -1138,6 +1179,18 @@ enum Ended {
     Pass(TcpStream, SocketAddr),
 }
 
+/// Sends `out` to the client and closes.
+async fn answer(mut client: Client, out: &[u8], limit: Duration, x: &mut Exchange) -> Ended {
+    if !out.is_empty() {
+        if !matches!(timeout(limit, client.write_all(out)).await, Ok(Ok(()))) {
+            return Ended::Status(200);
+        }
+        x.sent.bytes += out.len() as u64;
+    }
+    let _ = timeout(limit, client.shutdown()).await;
+    Ended::Status(200)
+}
+
 async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exchange) -> Ended {
     let s = &active.rt.streams[si];
     let mut holds = Vec::new();
@@ -1213,15 +1266,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         StreamContent::Return(t) => {
             let mut out = Vec::new();
             crate::vars::expand_into(x, t, &mut out, None);
-            let mut client = client;
-            if !out.is_empty() {
-                if !matches!(timeout(s.timeout, client.write_all(&out)).await, Ok(Ok(()))) {
-                    return Ended::Status(200);
-                }
-                x.sent.bytes += out.len() as u64;
-            }
-            let _ = timeout(s.timeout, client.shutdown()).await;
-            return Ended::Status(200);
+            return answer(client, &out, s.timeout, x).await;
         }
         StreamContent::Pass(t) => {
             // nginx cannot pass a TLS connection or one with preread data.
@@ -1242,9 +1287,10 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         }
         StreamContent::Proxy => {}
     }
-    let (upstream, ups, mut chain) =
+    let (upstream, ups, mut chain, mut rates) =
         match route(active, s, &active.stream_wasm[si], x, &mut holds).await {
-            Ok(u) => u,
+            Ok(Routed::Upstream(u, ups, chain, rates)) => (u, ups, chain, rates),
+            Ok(Routed::Answer(d)) => return answer(client, d, s.timeout, x).await,
             Err(status) => return Ended::Status(status),
         };
     let (mut up, mut picked) = match connect(x, active, s, upstream, &ups).await {
@@ -1252,6 +1298,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         Err(status) => return Ended::Status(status),
     };
     chain.connected = true;
+    crate::limits::draw(&rates.shared_up, early.len() as u64).await;
     let tap = (!chain.is_empty()).then(|| Tap::new(chain));
     if let Some(t) = &tap
         && !early.is_empty()
@@ -1278,16 +1325,14 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         }
         session(x).upstream_sent += early.len() as u64;
     }
-    let rates = (
-        rate(x, s.upload_rate.as_ref()),
-        rate(x, s.download_rate.as_ref()),
-    );
+    rates.upload = rate(x, s.upload_rate.as_ref());
+    rates.download = rate(x, s.download_rate.as_ref());
     let (up_n, down_n) = relay(
         client,
         up,
         Idle::all(s.timeout),
         s.half_close,
-        rates,
+        &rates,
         &mut picked,
         tap.as_ref(),
     )
@@ -1390,9 +1435,10 @@ async fn udp_session(
         StreamContent::Pass(_) => return 500,
         StreamContent::Proxy => {}
     }
-    // validate() refuses plugins for UDP.
-    let (upstream, ups, _) = match route(active, s, &[], x, &mut holds).await {
-        Ok(u) => u,
+    // validate() refuses plugins, answers and shared bandwidth for UDP.
+    let (upstream, ups) = match route(active, s, &[], x, &mut holds).await {
+        Ok(Routed::Upstream(u, ups, ..)) => (u, ups),
+        Ok(Routed::Answer(_)) => return 500,
         Err(status) => return status,
     };
     crate::proxy::balancing_key(x, &active.rt.upstreams[upstream as usize]);
