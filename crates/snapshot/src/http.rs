@@ -38,6 +38,20 @@ pub struct RequestHead {
     pub unescape_slashes: bool,
     /// A request without an X-Request-Id gets one.
     pub generate_request_id: bool,
+    pub host: HostRules,
+    /// From the end of the head to the end of the body at most.
+    pub request_timeout: Option<Duration>,
+}
+
+/// How the Host is rewritten before anything reads it, as in Envoy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostRules {
+    /// Without a dot at the end of the name.
+    pub strip_dot: bool,
+    /// Without a port.
+    pub strip_port: bool,
+    /// Without the port the client connected to.
+    pub strip_matching_port: bool,
 }
 
 impl Default for RequestHead {
@@ -56,6 +70,8 @@ impl Default for RequestHead {
             merge_target_slashes: false,
             unescape_slashes: false,
             generate_request_id: false,
+            host: HostRules::default(),
+            request_timeout: None,
         }
     }
 }
@@ -81,6 +97,13 @@ impl RequestHead {
             merge_target_slashes: h.merge_target_slashes,
             unescape_slashes: h.unescape_slashes,
             generate_request_id: h.generate_request_id,
+            host: HostRules {
+                strip_dot: h.strip_host_dot,
+                strip_port: h.strip_host_port,
+                strip_matching_port: h.strip_matching_host_port,
+            },
+            request_timeout: (h.request_timeout_ms != 0)
+                .then(|| Duration::from_millis(h.request_timeout_ms.into())),
         }
     }
 }

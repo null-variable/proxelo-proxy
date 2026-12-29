@@ -282,6 +282,10 @@ impl Headers {
     }
 
     /// Keeps only the headers `f` holds for.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Header> {
+        self.list.iter_mut()
+    }
+
     pub fn retain(&mut self, f: impl FnMut(&Header) -> bool) {
         self.list.retain(f);
     }

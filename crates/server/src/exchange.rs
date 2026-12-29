@@ -266,6 +266,7 @@ pub(crate) struct Exchange {
     pub target_rules: proxelo_http1::TargetRules,
     /// A request without an X-Request-Id gets one.
     pub generate_request_id: bool,
+    pub host_rules: proxelo_snapshot::HostRules,
     /// The snapshot answering the request, for its subrequests. `None`
     /// between requests and in the simulator.
     pub active: Option<std::sync::Arc<crate::Active>>,
@@ -307,6 +308,25 @@ fn host_port(raw: &[u8]) -> Option<u16> {
         port = port.checked_mul(10)?.checked_add(u16::from(d - b'0'))?;
     }
     (port != 0).then_some(port)
+}
+
+/// `raw` as `rules` leave it for a client that connected to port `to`.
+fn strip_host(raw: &[u8], rules: proxelo_snapshot::HostRules, to: u16) -> Vec<u8> {
+    // The colon of a port; those within brackets are of an IPv6 address.
+    let colon = raw
+        .iter()
+        .rposition(|&c| c == b':')
+        .filter(|&i| !raw[i..].contains(&b']'));
+    let (name, port) = raw.split_at(colon.unwrap_or(raw.len()));
+    let strip_port = !port[port.len().min(1)..].is_empty()
+        && port[1..].iter().all(u8::is_ascii_digit)
+        && (rules.strip_port || rules.strip_matching_port && host_port(raw) == Some(to));
+    let name = match name.strip_suffix(b".") {
+        Some(n) if rules.strip_dot => n,
+        _ => name,
+    };
+    let port = if strip_port { &b""[..] } else { port };
+    [name, port].concat()
 }
 
 fn host_key(raw: &[u8], out: &mut Vec<u8>) {
@@ -463,6 +483,7 @@ impl Exchange {
             keep_slashes: false,
             target_rules: proxelo_http1::TargetRules::default(),
             generate_request_id: false,
+            host_rules: proxelo_snapshot::HostRules::default(),
             active: None,
             paged: false,
             ssi: None,
@@ -598,6 +619,7 @@ impl Exchange {
         if !self.is_sub() {
             self.ssi = None;
         }
+        self.rewrite_host();
         match self.req.host {
             Some(h) => host_key(h.get(&self.head), &mut self.host),
             None => self.host.clear(),
@@ -619,6 +641,29 @@ impl Exchange {
             self.args.extend_from_slice(&target[q + 1..]);
         }
         Ok(())
+    }
+
+    /// Applies the host rules to the host and the Host header.
+    fn rewrite_host(&mut self) {
+        let Some(h) = self.req.host else { return };
+        if self.host_rules == proxelo_snapshot::HostRules::default() {
+            return;
+        }
+        let to = self.proxy.as_ref().map_or(self.local, |p| p.dst).port();
+        let raw = h.get(&self.head);
+        let host = strip_host(raw, self.host_rules, to);
+        if host == raw {
+            return;
+        }
+        let start = self.head.len();
+        self.head.extend_from_slice(&host);
+        let new = proxelo_http1::Span::new(start, self.head.len());
+        self.req.host = Some(new);
+        for h in self.req.headers.iter_mut() {
+            if h.kind == proxelo_http1::HeaderKind::Host {
+                h.value = new;
+            }
+        }
     }
 
     /// Adds an X-Request-Id to a request without one: `$request_id` as a
@@ -978,6 +1023,8 @@ pub(crate) fn to_get(x: &mut Exchange) {
 
 #[cfg(test)]
 mod tests {
+    use proxelo_snapshot::HostRules;
+
     use super::*;
 
     #[test]
@@ -996,6 +1043,47 @@ mod tests {
             (b"[::1]:443", Some(443)),
         ] {
             assert_eq!(host_port(raw), want, "{}", String::from_utf8_lossy(raw));
+        }
+    }
+
+    #[test]
+    fn stripped_hosts() {
+        let rules = |strip_dot, strip_port, strip_matching_port| proxelo_snapshot::HostRules {
+            strip_dot,
+            strip_port,
+            strip_matching_port,
+        };
+        let (dot, any, same) = (
+            rules(true, false, false),
+            rules(false, true, false),
+            rules(false, false, true),
+        );
+        for (raw, rules, want) in [
+            ("a.b.", dot, "a.b"),
+            ("a.b.:80", dot, "a.b:80"),
+            ("a.b:80", dot, "a.b:80"),
+            ("[::1]:80", dot, "[::1]:80"),
+            ("a:80", any, "a"),
+            ("a.:81", any, "a."),
+            ("a", any, "a"),
+            ("a:", any, "a:"),
+            ("a:x", any, "a:x"),
+            ("[::1]", any, "[::1]"),
+            ("[::1]:81", any, "[::1]"),
+            ("a:80", same, "a"),
+            ("a:81", same, "a:81"),
+            (
+                "a.:80",
+                HostRules {
+                    strip_dot: true,
+                    ..same
+                },
+                "a",
+            ),
+            ("", rules(true, true, false), ""),
+        ] {
+            let got = strip_host(raw.as_bytes(), rules, 80);
+            assert_eq!(String::from_utf8_lossy(&got), want, "{raw} {rules:?}");
         }
     }
 

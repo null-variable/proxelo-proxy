@@ -432,15 +432,11 @@ impl Conn {
                     status = 502;
                 }
                 Err(Err(Fail::Client)) => return Ok(false),
-                Err(Err(Fail::BadBody)) => {
-                    self.x.req.keep_alive = false;
-                    return Ok(self.page(400).await);
-                }
-                Err(Err(Fail::TooLarge)) => {
-                    self.x.req.keep_alive = false;
-                    return Ok(self.page(413).await);
-                }
                 Err(Err(f)) => {
+                    if let Some(s) = f.client_status() {
+                        self.x.req.keep_alive = false;
+                        return Ok(self.page(s).await);
+                    }
                     let timed_out = matches!(f, Fail::UpstreamTimeout);
                     status = if timed_out { 504 } else { 502 };
                     // A pooled connection the upstream closed while idle says
@@ -609,9 +605,10 @@ impl Conn {
         let status = match r {
             Ok(()) if self.x.spool.failed => 500,
             Ok(()) => return None,
-            Err(Fail::BadBody) => 400,
-            Err(Fail::TooLarge) => 413,
-            Err(_) => return Some(false),
+            Err(f) => match f.client_status() {
+                Some(s) => s,
+                None => return Some(false),
+            },
         };
         self.x.req.keep_alive = false;
         Some(self.page(status).await)

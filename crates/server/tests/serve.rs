@@ -3682,6 +3682,76 @@ fn generated_request_ids() {
 }
 
 #[test]
+fn stripped_hosts() {
+    let mut snap = snapshot(vec![], vec![]);
+    snap.listeners[0].head = Some(ir::RequestHead {
+        strip_host_dot: true,
+        strip_matching_host_port: true,
+        ..Default::default()
+    });
+    snap.sites = vec![Site {
+        listeners: vec![0],
+        r#return: Some(ir::ReturnAction {
+            status: 200,
+            text: "$http_host".into(),
+        }),
+        ..Default::default()
+    }];
+    let (_, addr) = start(&snap);
+    let mut s = client(addr);
+    let mut ask = |host: &str| {
+        write!(s, "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        String::from_utf8(read_response(&mut s).1).unwrap()
+    };
+    assert_eq!(ask(&format!("A.b.:{}", addr.port())), "A.b");
+    assert_eq!(ask("a.b.:1"), "a.b:1");
+    assert_eq!(ask("a.b"), "a.b");
+}
+
+#[test]
+fn request_timeouts() {
+    let up = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_addr = up.local_addr().unwrap();
+    std::thread::spawn(move || {
+        // Never answers: the requests are not whole.
+        let held: Vec<_> = up.incoming().collect();
+        drop(held);
+    });
+    for buffered in [true, false] {
+        let mut route = route(path_match::Kind::Prefix, "/", proxy(0));
+        if let Some(Action {
+            kind: Some(action::Kind::Proxy(p)),
+        }) = &mut route.action
+        {
+            p.no_request_buffering = !buffered;
+        }
+        let mut snap = snapshot(vec![route], vec![upstream(&[up_addr], 0)]);
+        snap.listeners[0].head = Some(ir::RequestHead {
+            request_timeout_ms: 600,
+            ..Default::default()
+        });
+        let (_, addr) = start(&snap);
+        let mut s = client(addr);
+        let began = std::time::Instant::now();
+        s.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n")
+            .unwrap();
+        // Each byte comes in time; all of them do not.
+        let mut w = s.try_clone().unwrap();
+        std::thread::spawn(move || {
+            while w.write_all(b"x").is_ok() && began.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let (head, _) = read_response(&mut s);
+        assert!(head.starts_with("HTTP/1.1 408 "), "{head}");
+        assert!(head.contains("Connection: close"), "{head}");
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(500), "{took:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+}
+
+#[test]
 fn heads_by_destination() {
     let up = TcpListener::bind("127.0.0.1:0").unwrap();
     let up_addr = up.local_addr().unwrap();

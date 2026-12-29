@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use proxelo_http1::{Body, Method, normalize_path};
 use proxelo_snapshot::{Action, Dav};
 
-use crate::conn::{Conn, Fail, KeepAlive, Sink, keeps_alive};
+use crate::conn::{Conn, KeepAlive, Sink, keeps_alive};
 use crate::exchange::Exchange;
 use crate::reply;
 
@@ -229,13 +229,9 @@ impl Conn {
         let mut body = Vec::new();
         match self.pump_body(Sink::Collect(&mut body, u64::MAX)).await {
             Ok(()) => {}
-            Err(Fail::TooLarge) => {
+            Err(f) => {
                 self.x.req.keep_alive = false;
-                return Err(413);
-            }
-            Err(_) => {
-                self.x.req.keep_alive = false;
-                return Err(400);
+                return Err(f.client_status().unwrap_or(400));
             }
         }
         out.write_all(&body).map_err(|e| error(&e, 500))?;

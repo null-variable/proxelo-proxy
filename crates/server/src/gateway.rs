@@ -348,15 +348,13 @@ impl Conn {
         self.gw_body = body;
         match r {
             Ok(()) => None,
-            Err(Fail::BadBody) => {
+            Err(f) => {
+                let Some(status) = f.client_status() else {
+                    return Some(false);
+                };
                 self.x.req.keep_alive = false;
-                Some(self.page(400).await)
+                Some(self.page(status).await)
             }
-            Err(Fail::TooLarge) => {
-                self.x.req.keep_alive = false;
-                Some(self.page(413).await)
-            }
-            Err(_) => Some(false),
         }
     }
 
@@ -699,13 +697,15 @@ impl Conn {
                 sent = self
                     .stream_body(&mut stream, g.protocol, p.send_timeout)
                     .await;
-                if matches!(sent, Err(Fail::Client | Fail::BadBody | Fail::TooLarge)) {
-                    self.x.req.keep_alive = false;
-                    return match sent {
-                        Err(Fail::BadBody) => Ok(self.page(400).await),
-                        Err(Fail::TooLarge) => Ok(self.page(413).await),
-                        _ => Ok(false),
-                    };
+                if let Err(f) = &sent {
+                    let status = f.client_status();
+                    if status.is_some() || matches!(f, Fail::Client) {
+                        self.x.req.keep_alive = false;
+                        return Ok(match status {
+                            Some(s) => self.page(s).await,
+                            None => false,
+                        });
+                    }
                 }
             }
             let mut up = match g.protocol {

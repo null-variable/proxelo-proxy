@@ -40,8 +40,8 @@ pub use filters::{
     Userid, UseridMode, Xslt, XsltParam, XsltSheet,
 };
 pub use http::{
-    BodyInFile, Expires, ExpiresTime, Http, IfModifiedSince, KeepaliveDisable, LingeringClose,
-    Referers, RequestHead, SecureLink, ServerTokens, Symlinks,
+    BodyInFile, Expires, ExpiresTime, HostRules, Http, IfModifiedSince, KeepaliveDisable,
+    LingeringClose, Referers, RequestHead, SecureLink, ServerTokens, Symlinks,
 };
 pub use lookup::{GeoTable, Lookup, MapTable, SplitTable, Table, murmur2};
 pub use mail::{AuthMethods, Capabilities, Mail, MailProtocol, MailStartTls};

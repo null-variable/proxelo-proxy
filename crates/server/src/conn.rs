@@ -35,8 +35,22 @@ pub(crate) enum Fail {
     Client,
     BadBody,
     TooLarge,
+    /// Past the request timeout.
+    Late,
     Upstream,
     UpstreamTimeout,
+}
+
+impl Fail {
+    /// The answer when the client is at fault and still there.
+    pub(crate) fn client_status(&self) -> Option<u16> {
+        match self {
+            Fail::BadBody => Some(400),
+            Fail::Late => Some(408),
+            Fail::TooLarge => Some(413),
+            Fail::Client | Fail::Upstream | Fail::UpstreamTimeout => None,
+        }
+    }
 }
 
 pub(crate) fn upstream_fail(e: io::Error) -> Fail {
@@ -413,6 +427,7 @@ impl Conn {
                 self.head = now.rt.head(l, to.map(|h| (h.dst, h.source_namespace())));
                 self.x.keep_slashes = self.head.keep_slashes;
                 self.x.generate_request_id = self.head.generate_request_id;
+                self.x.host_rules = self.head.host;
                 self.x.target_rules = proxelo_http1::TargetRules {
                     normalize: self.head.normalize_path,
                     merge_slashes: self.head.merge_target_slashes,
@@ -1298,14 +1313,26 @@ impl Conn {
                 return Ok(());
             }
             if self.buf.end == 0 {
+                let mut limit = self.x.http.body_timeout;
+                let mut last = false;
+                if let Some(t) = self.head.request_timeout {
+                    let left = t.saturating_sub(self.x.started.elapsed());
+                    // Also with data there: one that never pauses is late too.
+                    if left.is_zero() {
+                        return Err(Fail::Late);
+                    }
+                    last = left < limit;
+                    limit = limit.min(left);
+                }
                 match crate::io::timed(
-                    self.x.http.body_timeout,
+                    limit,
                     self.buf
                         .fill(&mut self.client, self.head.buffer_size, self.head.max_size),
                 )
                 .await
                 {
                     Ok(Ok(n)) if n > 0 => {}
+                    Err(_) if last => return Err(Fail::Late),
                     Err(_) => {
                         // client_body_timeout.
                         self.client.timed_out = true;
@@ -1433,12 +1460,11 @@ impl Conn {
     pub(crate) async fn discard_body(&mut self) -> bool {
         match self.pump_body(Sink::Drop).await {
             Ok(()) => true,
-            Err(Fail::BadBody) => {
+            Err(f @ (Fail::BadBody | Fail::Late)) => {
                 self.x.req.keep_alive = false;
-                let status = if self.x.paged {
-                    self.x.sent.status
-                } else {
-                    400
+                let status = match f.client_status() {
+                    Some(s) if !self.x.paged => s,
+                    _ => self.x.sent.status,
                 };
                 Box::pin(self.page(status)).await;
                 false

@@ -33,7 +33,7 @@ use wasmtime::{
 };
 
 use crate::buf::Buf;
-use crate::conn::{BodyLeft, Conn, Fail, Sink};
+use crate::conn::{BodyLeft, Conn, Sink};
 use crate::exchange::Exchange;
 use crate::extauth::read_body;
 use crate::upstream::{Choice, Conn as UpConn, State};
@@ -2271,13 +2271,9 @@ impl Conn {
         let mut body = Vec::new();
         match self.pump_body(Sink::Collect(&mut body, limit)).await {
             Ok(()) => {}
-            Err(Fail::TooLarge) => {
+            Err(f) => {
                 self.x.req.keep_alive = false;
-                return Err(413);
-            }
-            Err(_) => {
-                self.x.req.keep_alive = false;
-                return Err(400);
+                return Err(f.client_status().unwrap_or(400));
             }
         }
         let mut data = Vec::with_capacity(body.len() + 32 + self.buf.end);
