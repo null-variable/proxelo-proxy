@@ -3443,6 +3443,96 @@ fn sites_by_proxy_protocol_destination() {
     assert_eq!(send([10, 96, 0, 10], &id("shop")).0, 404);
 }
 
+/// Connections to a destination, HTTP or not, are counted until they close;
+/// one over the limit is closed without an answer, after the zone's delay.
+#[test]
+fn connection_limits_by_destination() {
+    use path_match::Kind::Prefix;
+    let db = TcpListener::bind("127.0.0.1:0").unwrap();
+    let db_addr = db.local_addr().unwrap();
+    thread::spawn(move || {
+        for s in db.incoming() {
+            thread::spawn(move || {
+                let mut s = s.unwrap();
+                s.write_all(b"hello\n").unwrap();
+                let _ = s.read(&mut [0; 1]);
+            });
+        }
+    });
+    let web = action::Kind::Return(ir::ReturnAction {
+        status: 200,
+        text: "web".into(),
+    });
+    let mut snap = snapshot(vec![route(Prefix, "/", web)], vec![upstream(&[db_addr], 0)]);
+    let zone = |id: &str, delay_ms| ir::ConnZone {
+        id: id.into(),
+        key: "all".into(),
+        max: 1,
+        delay_ms,
+        ..Default::default()
+    };
+    snap.conn_zones = vec![zone("web", 0), zone("db", 400)];
+    snap.listeners[0].proxy_protocol = true;
+    snap.listeners[0].destination_stream = Some(0);
+    snap.sites[0].destinations = vec!["10.96.0.9:80".into()];
+    snap.sites[0].conn_limits = vec![0];
+    snap.streams = vec![ir::Stream {
+        routes: vec![ir::StreamRoute {
+            upstream: 0,
+            destinations: vec!["10.96.0.9:3306".into()],
+            conn_limits: vec![1],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    let (_, addr) = start(&snap);
+    let open = |port: u16| {
+        let mut s = client(addr);
+        let mut v = mesh_header(([10, 96, 0, 9], port), "");
+        if port == 80 {
+            v.extend(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        }
+        s.write_all(&v).unwrap();
+        s
+    };
+    // What a connection gets first, and how long that took.
+    let first = |s: &mut TcpStream| {
+        let started = std::time::Instant::now();
+        let mut b = [0; 5];
+        let n = s.read(&mut b).unwrap_or(0);
+        (b[..n].to_vec(), started.elapsed())
+    };
+    // A closed connection gives its place back a moment later.
+    let again = |port| {
+        for _ in 0..40 {
+            let mut s = open(port);
+            if !first(&mut s).0.is_empty() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{port}: still limited");
+    };
+    for (port, want, delay) in [(80, &b"HTTP/"[..], 0), (3306, b"hello", 400)] {
+        let mut held = open(port);
+        assert_eq!(first(&mut held).0, want, "{port}");
+        let (got, took) = first(&mut open(port));
+        assert!(got.is_empty(), "{port}: {got:?}");
+        assert!(took >= Duration::from_millis(delay), "{port}: {took:?}");
+        drop(held);
+        again(port);
+    }
+
+    let mut bad = snap.clone();
+    bad.sites[0].conn_limits = vec![2];
+    assert!(proxelo_snapshot::validate(&bad).is_err());
+    let mut bad = snap.clone();
+    bad.streams[0].routes[0].conn_limits = vec![2];
+    assert!(proxelo_snapshot::validate(&bad).is_err());
+    snap.sites[0].destinations.clear();
+    assert!(proxelo_snapshot::validate(&snap).is_err());
+}
+
 #[test]
 fn stream_proxy_protocol_and_realip() {
     // The upstream answers with the first line it got: the PROXY header the

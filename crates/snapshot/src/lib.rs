@@ -472,6 +472,7 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
     let sites = snap.sites.len();
     let listeners = snap.listeners.len();
     let upstreams = snap.upstreams.len();
+    let no_zone = |l: &[u32]| l.iter().any(|&z| z as usize >= snap.conn_zones.len());
     let dynamic: Vec<bool> = snap.upstreams.iter().map(|u| u.dynamic).collect();
 
     let certs = snap.certificates.len();
@@ -601,6 +602,15 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
             if st.udp && !route.wasm.is_empty() {
                 return field(format!("{at}.routes[{r}].wasm"), "is only for TCP");
             }
+            if !route.conn_limits.is_empty() {
+                let at = format!("{at}.routes[{r}].conn_limits");
+                if st.udp {
+                    return field(at, "is only for TCP");
+                }
+                if no_zone(&route.conn_limits) {
+                    return field(at, "no such connection zone");
+                }
+            }
             if route.upstream as usize >= upstreams {
                 return field(format!("{at}.routes[{r}].upstream"), "no such upstream");
             }
@@ -633,11 +643,7 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
                 }
             }
         }
-        if st
-            .conn_limits
-            .iter()
-            .any(|&z| z as usize >= snap.conn_zones.len())
-        {
+        if no_zone(&st.conn_limits) {
             return field(format!("{at}.conn_limits"), "no such connection zone");
         }
         if st.access_log.is_some_and(|l| l as usize >= logs) {
@@ -749,6 +755,15 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
     }
 
     for (s, site) in snap.sites.iter().enumerate() {
+        if !site.conn_limits.is_empty() {
+            let at = format!("sites[{s}].conn_limits");
+            if site.destinations.is_empty() {
+                return field(at, "needs destinations");
+            }
+            if no_zone(&site.conn_limits) {
+                return field(at, "no such connection zone");
+            }
+        }
         if let Some(&listener) = site.listeners.iter().find(|&&l| l as usize >= listeners) {
             return Err(LoadError::SiteListener { site: s, listener });
         }

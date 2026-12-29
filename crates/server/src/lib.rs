@@ -381,6 +381,20 @@ impl Server {
                 return;
             }
         }
+        // Held until the connection ends.
+        let mut holds = Vec::new();
+        if let Some(h) = &proxy
+            && let Some(site) = index
+                .and_then(|i| active.rt.listeners[i].destination_site(h.dst, h.source_namespace()))
+            && let limits = &active.rt.sites[site as usize].conn_limits
+            && !limits.is_empty()
+        {
+            let mut x = stream::exchange(&active, local, peer, false);
+            x.proxy = proxy.clone();
+            if !limits::connection(&mut x, &active.rt, &active.zones, limits, &mut holds).await {
+                return;
+            }
+        }
         let acceptor = index.and_then(|i| active.tls[i].as_ref());
         let listener_tls = index.and_then(|i| active.rt.listeners[i].tls.as_ref());
         let client_auth = listener_tls

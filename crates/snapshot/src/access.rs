@@ -107,6 +107,8 @@ pub struct ConnZone {
     pub status: u16,
     pub dry_run: bool,
     pub max_keys: usize,
+    /// How long a connection over the limit is held before it is closed.
+    pub delay: std::time::Duration,
 }
 
 #[derive(Debug)]
@@ -277,6 +279,7 @@ pub(crate) fn conn_zone(z: &ir::ConnZone, names: &[Box<str>]) -> Result<ConnZone
         status: status(z.status).map_err(|e| ("status".to_string(), e))?,
         dry_run: z.dry_run,
         max_keys: max_keys(z.max_keys),
+        delay: std::time::Duration::from_millis(z.delay_ms.into()),
     })
 }
 

@@ -805,6 +805,9 @@ struct Level {
 #[derive(Debug)]
 pub struct Site {
     pub id: Box<str>,
+    /// Indexes into [`Runtime::conn_zones`]; a connection to one of the
+    /// site's destinations counts as one.
+    pub conn_limits: Box<[u32]>,
     /// The top-level routes, one level per tier, lowest tier first.
     tiers: Box<[Level]>,
     /// Every route: the tree in pre-order, then the named routes. Route
@@ -2025,6 +2028,8 @@ pub struct StreamRoute {
     pub authorizations: Box<[crate::cond::Authorization]>,
     /// Plugins run on the session's bytes, in order.
     pub wasm: Box<[crate::wasm::WasmFilter]>,
+    /// Indexes into [`Runtime::conn_zones`]; a session counts as one.
+    pub conn_limits: Box<[u32]>,
     pub upstream: u32,
     /// proxy_pass with variables: the expanded host:port; the upstream is
     /// dynamic.
@@ -2158,6 +2163,7 @@ fn stream(
                         })
                     })
                     .collect::<Result<_, _>>()?,
+                conn_limits: route.conn_limits.clone().into(),
                 wasm: route
                     .wasm
                     .iter()
@@ -2399,6 +2405,7 @@ impl Runtime {
                 .collect::<Result<_, _>>()?;
             sites.push(Site {
                 id: site.id.as_str().into(),
+                conn_limits: site.conn_limits.clone().into(),
                 tiers,
                 rewrites: b.rewrites(&site.rewrites, "rewrites")?,
                 ret: match &site.r#return {

@@ -377,7 +377,12 @@ impl V2Tls {
 }
 
 /// A session's exchange: the stream variables over the snapshot's lookups.
-fn exchange(active: &Active, local: SocketAddr, peer: SocketAddr, udp: bool) -> Exchange {
+pub(crate) fn exchange(
+    active: &Active,
+    local: SocketAddr,
+    peer: SocketAddr,
+    udp: bool,
+) -> Exchange {
     let mut x = Exchange::new(local, peer);
     x.conn_id = crate::conn::next_id();
     x.lookups = Arc::clone(&active.rt.lookups);
@@ -408,17 +413,9 @@ fn finish(active: &Active, s: &Stream, x: &mut Exchange, status: u16) {
     }
 }
 
-/// The upstream of the session's SNI name and its state, through the
-/// route's target when it has one, and the route's plugins, of `plugins` by
-/// route; `Err` is the status, 500 when no route matches.
-async fn route<'a>(
-    active: &'a Active,
-    s: &Stream,
-    plugins: &[crate::wasm::Plugins],
-    x: &mut Exchange,
-) -> Result<(u32, crate::dynamic::Ups<'a>, Chain), u16> {
-    let name = x
-        .tls
+/// The name the client sent in SNI, read by the handshake or ssl_preread.
+fn server_name(x: &Exchange) -> Option<&[u8]> {
+    x.tls
         .as_ref()
         .map(|t| &*t.server_name)
         .filter(|n| !n.is_empty())
@@ -427,12 +424,30 @@ async fn route<'a>(
                 .as_ref()
                 .map(|s| &s.preread_server_name[..])
                 .filter(|n| !n.is_empty())
-        });
+        })
+}
+
+/// The upstream of the session's SNI name and its state, through the
+/// route's target when it has one, and the route's plugins, of `plugins` by
+/// route; `Err` is the status, 500 when no route matches. The route's
+/// connection limits count the session in `holds`.
+async fn route<'a>(
+    active: &'a Active,
+    s: &Stream,
+    plugins: &[crate::wasm::Plugins],
+    x: &mut Exchange,
+    holds: &mut Vec<Hold>,
+) -> Result<(u32, crate::dynamic::Ups<'a>, Chain), u16> {
     let to = x.proxy.as_ref().map(|h| h.dst);
     let mut chain = Chain::default();
-    let (upstream, target) = match s.route_index(name, to) {
+    let (upstream, target) = match s.route_index(server_name(x), to) {
         Ok(Some(i)) => {
             let r = &s.routes[i];
+            let limits = &r.conn_limits;
+            if !crate::limits::connection(x, &active.rt, &active.zones, limits, holds).await {
+                return Err(503);
+            }
+            let name = server_name(x);
             let plugins = plugins.get(i).map_or(&[][..], |p| p);
             let sni = name.unwrap_or_default();
             chain
@@ -1226,10 +1241,11 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         }
         StreamContent::Proxy => {}
     }
-    let (upstream, ups, mut chain) = match route(active, s, &active.stream_wasm[si], x).await {
-        Ok(u) => u,
-        Err(status) => return Ended::Status(status),
-    };
+    let (upstream, ups, mut chain) =
+        match route(active, s, &active.stream_wasm[si], x, &mut holds).await {
+            Ok(u) => u,
+            Err(status) => return Ended::Status(status),
+        };
     let (mut up, mut picked) = match connect(x, active, s, upstream, &ups).await {
         Ok(c) => c,
         Err(status) => return Ended::Status(status),
@@ -1374,7 +1390,7 @@ async fn udp_session(
         StreamContent::Proxy => {}
     }
     // validate() refuses plugins for UDP.
-    let (upstream, ups, _) = match route(active, s, &[], x).await {
+    let (upstream, ups, _) = match route(active, s, &[], x, &mut holds).await {
         Ok(u) => u,
         Err(status) => return status,
     };

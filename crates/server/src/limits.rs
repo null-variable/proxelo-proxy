@@ -525,6 +525,50 @@ pub(crate) fn conn(
     limits: &[u32],
     holds: &mut Vec<Hold>,
 ) -> Result<(), u16> {
+    count(x, rt, zones, limits, holds).map_err(|zi| rt.conn_zones[zi as usize].status)
+}
+
+/// [`conn`] for a whole connection, as Envoy's connection_limit: one over
+/// the limit counts too while it is held for the zone's delay. `false`: the
+/// caller closes it.
+pub(crate) async fn connection(
+    x: &mut Exchange,
+    rt: &Runtime,
+    zones: &Zones,
+    limits: &[u32],
+    holds: &mut Vec<Hold>,
+) -> bool {
+    let Err(zi) = count(x, rt, zones, limits, holds) else {
+        return true;
+    };
+    let delay = rt.conn_zones[zi as usize].delay;
+    if !delay.is_zero() {
+        // A key the full zone has no room for stays uncounted.
+        let state = &zones.conn[zi as usize];
+        {
+            let mut m = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = m.get_mut(&x.tmpl[..]) {
+                *c += 1;
+                holds.push(Hold {
+                    zone: state.clone(),
+                    key: x.tmpl[..].into(),
+                });
+            }
+        }
+        tokio::time::sleep(delay).await;
+    }
+    false
+}
+
+/// Counts in each of `limits`; `Err` is the first zone over its limit, with
+/// its key left in `x.tmpl`.
+fn count(
+    x: &mut Exchange,
+    rt: &Runtime,
+    zones: &Zones,
+    limits: &[u32],
+    holds: &mut Vec<Hold>,
+) -> Result<(), u32> {
     for &zi in limits {
         let z: &ConnZone = &rt.conn_zones[zi as usize];
         expand(x, &z.key);
@@ -541,7 +585,7 @@ pub(crate) fn conn(
             if z.dry_run {
                 continue;
             }
-            return Err(z.status);
+            return Err(zi);
         }
         *m.entry(x.tmpl[..].into()).or_insert(0) += 1;
         drop(m);
