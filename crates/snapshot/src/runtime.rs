@@ -802,6 +802,32 @@ struct Level {
     regex: Box<[(Pattern, u32)]>,
 }
 
+/// Changes to the responses the proxy makes itself (Envoy
+/// local_reply_config).
+#[derive(Debug)]
+pub struct LocalReplies {
+    /// The first that matches applies.
+    pub mappers: Box<[LocalReplyMapper]>,
+    /// For responses whose mapper has no format of its own.
+    pub format: Option<LocalReplyFormat>,
+}
+
+#[derive(Debug)]
+pub struct LocalReplyMapper {
+    pub expr: crate::cond::Expr,
+    pub status: Option<u16>,
+    pub body: Option<Box<[u8]>>,
+    pub format: Option<LocalReplyFormat>,
+    pub headers: HeaderOps,
+}
+
+#[derive(Debug)]
+pub struct LocalReplyFormat {
+    pub text: Template,
+    pub escape_json: bool,
+    pub content_type: Box<[u8]>,
+}
+
 #[derive(Debug)]
 pub struct Site {
     pub id: Box<str>,
@@ -814,6 +840,7 @@ pub struct Site {
     pub conn_authorizations: Box<[crate::cond::Authorization]>,
     /// In place of the listener's.
     pub head: Option<RequestHead>,
+    pub local_replies: Option<Arc<LocalReplies>>,
     /// The top-level routes, one level per tier, lowest tier first.
     tiers: Box<[Level]>,
     /// Every route: the tree in pre-order, then the named routes. Route
@@ -2430,6 +2457,7 @@ impl Runtime {
                 id: site.id.as_str().into(),
                 conn_limits: site.conn_limits.clone().into(),
                 head: site.head.as_ref().map(|h| RequestHead::build(Some(h))),
+                local_replies: b.local_replies(site.local_replies.as_ref())?,
                 conn_rate_limits: site.conn_rate_limits.clone().into(),
                 conn_authorizations: site
                     .conn_authorizations
@@ -3270,6 +3298,58 @@ impl SiteBuilder<'_> {
                 })
             })
             .collect()
+    }
+
+    fn local_replies(
+        &self,
+        l: Option<&ir::LocalReplies>,
+    ) -> Result<Option<Arc<LocalReplies>>, BuildError> {
+        let Some(l) = l else { return Ok(None) };
+        let mappers = l
+            .mappers
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let at = format!("local_replies.mappers[{i}]");
+                Ok(LocalReplyMapper {
+                    expr: crate::cond::Expr::compile(&m.expr)
+                        .map_err(|e| self.err(format!("{at}.expr"), e))?,
+                    status: match m.status {
+                        0 => None,
+                        s @ 200..=599 => Some(s as u16),
+                        _ => return Err(self.err(format!("{at}.status"), "must be 200 to 599")),
+                    },
+                    body: m.body.as_ref().map(|b| b.as_bytes().into()),
+                    format: self.local_reply_format(m.format.as_ref(), &at)?,
+                    headers: self.header_ops(m.headers.as_ref(), &format!("{at}.headers"))?,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Some(Arc::new(LocalReplies {
+            mappers,
+            format: self.local_reply_format(l.format.as_ref(), "local_replies")?,
+        })))
+    }
+
+    fn local_reply_format(
+        &self,
+        f: Option<&ir::LocalReplyFormat>,
+        at: &str,
+    ) -> Result<Option<LocalReplyFormat>, BuildError> {
+        let Some(f) = f else { return Ok(None) };
+        if f.content_type.bytes().any(|c| c < b' ' || c == 0x7f) {
+            return Err(self.err(format!("{at}.format.content_type"), "not a header value"));
+        }
+        let content_type = match &*f.content_type {
+            "" if f.escape_json => "application/json",
+            "" => "text/plain",
+            t => t,
+        };
+        Ok(Some(LocalReplyFormat {
+            text: self.template(&f.text, &format!("{at}.format.text"))?,
+            escape_json: f.escape_json,
+            content_type: content_type.as_bytes().into(),
+        }))
     }
 
     fn header_ops(&self, ops: Option<&ir::HeaderOps>, at: &str) -> Result<HeaderOps, BuildError> {

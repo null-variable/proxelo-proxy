@@ -658,6 +658,7 @@ impl Conn {
         if let Some(Ok(Some(i))) = active.rt.listener(self.x.listener).map(|l| l.site(None)) {
             let site = &active.rt.sites[i as usize];
             self.x.http = std::sync::Arc::clone(&site.http);
+            self.x.local_replies = site.local_replies.clone();
             headers::response(&mut self.x, &site.response_headers, wire, None, |_| false);
         }
         self.out.clear();
@@ -670,6 +671,8 @@ impl Conn {
             false,
             &self.x.resp_extra,
         );
+        let body = body_len(&self.out);
+        self.local_reply(wire, body, None);
         let _ = self.client.send(&self.out, self.x.http.send_timeout).await;
     }
 
@@ -862,6 +865,9 @@ impl Conn {
         done.site = Some(site_index);
         let site = &active.rt.sites[site_index as usize];
         self.x.http = std::sync::Arc::clone(&site.http);
+        if !self.x.is_sub() {
+            self.x.local_replies = site.local_replies.clone();
+        }
         // For answers made before a route's rules apply.
         self.x.no_server = headers::clears_server(&site.response_headers, false);
         // nginx allow_connect: CONNECT over HTTP/1.1 to a server that
@@ -1243,6 +1249,8 @@ impl Conn {
             out.extend_from_slice(&self.x.tmpl);
             body = self.x.tmpl.len();
         }
+        let text = self.x.local_replies.is_some().then(|| self.x.tmpl.clone());
+        let (status, body) = self.local_reply(status, body, text.as_deref());
         self.send(keep, status, body).await
     }
 
@@ -1270,6 +1278,7 @@ impl Conn {
         let head = self.x.req.method == Method::Head;
         reply::page(out, &self.x, status, keep, head, &self.x.resp_extra);
         let body = body_len(out);
+        let (status, body) = self.local_reply(status, body, None);
         self.send(keep, status, body).await
     }
 
@@ -1296,7 +1305,8 @@ impl Conn {
         let head = self.x.req.method == Method::Head;
         reply::page(out, &self.x, 301, keep, head, b"");
         let body = body_len(out);
-        self.send(keep, 301, body).await
+        let (status, body) = self.local_reply(301, body, None);
+        self.send(keep, status, body).await
     }
 
     /// Reads the rest of the request body. With `up` the bytes are forwarded
@@ -1466,6 +1476,7 @@ impl Conn {
                 self.x.req.keep_alive = false;
                 let status = match f.client_status() {
                     Some(s) if !self.x.paged => s,
+                    _ if self.x.local_from != 0 => self.x.local_from,
                     _ => self.x.sent.status,
                 };
                 Box::pin(self.page(status)).await;
@@ -1516,6 +1527,7 @@ impl Conn {
             if !head {
                 self.out.extend_from_slice(&body);
             }
+            let (wire, n) = self.local_reply(wire, n, Some(&body));
             return self.send(keep, wire, n).await;
         }
         reply::page(
@@ -1527,6 +1539,7 @@ impl Conn {
             &self.x.resp_extra,
         );
         let body = body_len(&self.out);
+        let (wire, body) = self.local_reply(wire, body, None);
         self.send(keep, wire, body).await
     }
 }

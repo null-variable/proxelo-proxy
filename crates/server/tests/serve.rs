@@ -6532,3 +6532,157 @@ fn headers_by_presence() {
     );
     assert!(!head.contains("x-old"), "{head}");
 }
+
+/// Envoy local_reply_config: the first mapper that matches changes a
+/// response the proxy made; an upstream's stays.
+#[test]
+fn local_replies() {
+    use path_match::Kind::Prefix;
+    let e = echo("a");
+    let ret = |status, text: &str| {
+        action::Kind::Return(ir::ReturnAction {
+            status,
+            text: text.into(),
+        })
+    };
+    let header = |name: &str, value: &str| ir::HeaderValue {
+        name: name.into(),
+        value: value.into(),
+        ..Default::default()
+    };
+    let format = |text: &str, escape_json, content_type: &str| {
+        Some(ir::LocalReplyFormat {
+            text: text.into(),
+            escape_json,
+            content_type: content_type.into(),
+        })
+    };
+    let dead = common::free_addr();
+    let mut snap = snapshot(
+        vec![
+            route(Prefix, "/", proxy(0)),
+            route(Prefix, "/dead", proxy(1)),
+            route(Prefix, "/403", ret(403, "no \"entry\"")),
+            route(Prefix, "/404", ret(404, "")),
+            route(Prefix, "/429", ret(429, "slow")),
+            route(Prefix, "/moved", ret(301, "/new")),
+            route(Prefix, "/ok", ret(200, "fine")),
+        ],
+        vec![upstream(&[e.addr], 0), upstream(&[dead], 0)],
+    );
+    snap.sites[0].local_replies = Some(ir::LocalReplies {
+        mappers: vec![
+            ir::LocalReplyMapper {
+                expr: "response.code == 502".into(),
+                status: 503,
+                body: Some("gone".into()),
+                headers: Some(ir::HeaderOps {
+                    set: vec![header("Server", "wp"), header("X-Was", "$status")],
+                    add: vec![header("X-Empty", "$arg_none")],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ir::LocalReplyMapper {
+                expr: "response.code == 403".into(),
+                format: format(
+                    r#"{"code":$status,"text":"$local_reply_body","q":"$arg_q"}"#,
+                    true,
+                    "",
+                ),
+                ..Default::default()
+            },
+            ir::LocalReplyMapper {
+                expr: "response.code == 429".into(),
+                headers: Some(ir::HeaderOps {
+                    add: vec![header("Retry-After", "7")],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ir::LocalReplyMapper {
+                expr: "response.code >= 400 && 'x-html' in request.headers".into(),
+                format: format("<b>$local_reply_body</b>", false, "text/html"),
+                ..Default::default()
+            },
+        ],
+        format: None,
+    });
+    let (_, addr) = start(&snap);
+    let ask = |method: &str, path: &str, more: &str| {
+        let (head, body) = get(
+            addr,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: example.com\r\n{more}Connection: close\r\n\r\n"
+            ),
+        );
+        (head, String::from_utf8(body).unwrap())
+    };
+    let (head, body) = ask("GET", "/dead", "");
+    assert!(
+        head.starts_with("HTTP/1.1 503 Service Temporarily Unavailable\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\nServer: wp\r\n") && !head.contains("proxelo"),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\nX-Was: 502\r\n") && !head.contains("X-Empty"),
+        "{head}"
+    );
+    assert!(head.contains("\r\nContent-Type: text/plain\r\n"), "{head}");
+    assert_eq!(body, "gone");
+
+    let json = r#"{"code":403,"text":"no \"entry\"","q":"-"}"#;
+    let (head, body) = ask("GET", "/403", "");
+    assert_eq!((status(&head), &*body), (403, json));
+    assert_eq!(
+        head.matches("Content-Type: application/json\r\n").count(),
+        1,
+        "{head}"
+    );
+    // HEAD has the length and no body.
+    let (head, body) = ask("HEAD", "/403", "");
+    assert!(
+        head.contains(&format!("Content-Length: {}\r\n", json.len())),
+        "{head}"
+    );
+    assert_eq!(body, "");
+
+    // Only a header: the text and its type stay.
+    let (head, body) = ask("GET", "/429", "X-Html: 1\r\n");
+    assert!(head.contains("\r\nRetry-After: 7\r\n"), "{head}");
+    assert_eq!((status(&head), &*body), (429, "slow"));
+
+    let (head, body) = ask("GET", "/404", "X-Html: 1\r\n");
+    assert!(head.contains("\r\nContent-Type: text/html\r\n"), "{head}");
+    assert_eq!((status(&head), &*body), (404, "<b>Not Found</b>"));
+    let (_, body) = ask("GET", "/404", "");
+    assert!(body.contains("<h1>404 Not Found</h1>"), "{body}");
+    assert_eq!(ask("GET", "/ok", "").1, "fine");
+    let (head, body) = ask("GET", "/up", "X-Html: 1\r\n");
+    assert_eq!(status(&head), 200);
+    assert!(body.starts_with("a "), "{body}");
+
+    // A format for all: redirects keep their Location.
+    snap.listeners[0].address = common::free_addr().to_string();
+    snap.sites[0].local_replies = Some(ir::LocalReplies {
+        mappers: vec![],
+        format: format("$status:$local_reply_body", false, ""),
+    });
+    let (_, addr) = start(&snap);
+    for (path, want) in [
+        ("/moved", "301:"),
+        ("/ok", "200:fine"),
+        ("/dead", "502:Bad Gateway"),
+    ] {
+        let raw = format!("GET {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
+        let (head, body) = get(addr, &raw);
+        assert_eq!(String::from_utf8(body).unwrap(), want);
+        assert_eq!(head.contains("Location: "), path == "/moved", "{head}");
+    }
+    // A request that does not parse has the default site's.
+    let (head, body) = get(addr, "GET / HTTP/1.1\r\nBad Header\r\n\r\n");
+    assert_eq!((status(&head), &body[..]), (400, &b"400:Bad Request"[..]));
+}

@@ -103,6 +103,8 @@ pub enum Var {
     BodyBytesSent,
     Connection,
     ConnectionRequests,
+    /// `$local_reply_body`: the body a local reply's format wraps.
+    LocalReplyBody,
     /// `$invalid_referer`: "1" unless valid_referers accepts the Referer.
     InvalidReferer,
     /// `$secure_link` and `$secure_link_expires` (secure_link).
@@ -425,6 +427,7 @@ fn var(name: &str) -> Option<Part> {
         "body_bytes_sent" => Var::BodyBytesSent,
         "connection" => Var::Connection,
         "connection_requests" => Var::ConnectionRequests,
+        "local_reply_body" => Var::LocalReplyBody,
         "invalid_referer" => Var::InvalidReferer,
         "secure_link" => Var::SecureLink,
         "secure_link_expires" => Var::SecureLinkExpires,
