@@ -1,0 +1,27 @@
+{
+  "projectName": "proxelo-proxy",
+  "projectOwner": "null-variable",
+  "repoType": "github",
+  "repoHost": "https://github.com",
+  "files": ["README.md"],
+  "imageSize": 100,
+  "contributorsPerLine": 7,
+  "commit": false,
+  "skipCi": false,
+  "contributors": [
+    {
+      "login": "th-release",
+      "name": "cth.release",
+      "avatar_url": "https://avatars.githubusercontent.com/u/84012697?v=4",
+      "profile": "https://github.com/th-release",
+      "contributions": ["code"]
+    },
+    {
+      "login": "pmh-only",
+      "name": "Minhyeok Park",
+      "avatar_url": "https://avatars.githubusercontent.com/u/39158228?v=4",
+      "profile": "https://github.com/pmh-only",
+      "contributions": ["infra"]
+    }
+  ]
+}
