@@ -1,0 +1,35 @@
+documentation:
+  - changed-files:
+      - any-glob-to-any-file: '**/*.md'
+
+sdlc:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '.github/**'
+          - '.all-contributorsrc'
+          - 'release-please-config.json'
+          - '.release-please-manifest.json'
+          - 'CONTRIBUTING.md'
+          - 'CODE_OF_CONDUCT.md'
+          - 'SECURITY.md'
+          - 'deny.toml'
+
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file: ['**/Cargo.toml', '**/Cargo.lock', 'deny.toml']
+
+docker:
+  - changed-files:
+      - any-glob-to-any-file: ['Dockerfile', '.dockerignore', 'compose*.yaml']
+
+rust:
+  - changed-files:
+      - any-glob-to-any-file: ['**/*.rs', '**/Cargo.toml', '**/Cargo.lock']
+
+tests:
+  - changed-files:
+      - any-glob-to-any-file: ['**/tests/**', '**/tests.rs', 'fuzz/**']
+
+fuzz:
+  - changed-files:
+      - any-glob-to-any-file: 'fuzz/**'
