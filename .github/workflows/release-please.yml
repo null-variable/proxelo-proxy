@@ -1,0 +1,46 @@
+name: release-please
+
+# Prepare a PR only. Coordinate the same version with proxelo and publish
+# the proxy tag first so the control plane image can build from it.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency: release-please
+
+jobs:
+  release-pr:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the last release and clear its pending label
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          version=$(gh api "$repo/contents/.release-please-manifest.json?ref=main" \
+            -H 'Accept: application/vnd.github.raw+json' --jq '.["."]')
+          latest=$(gh api --paginate "$repo/tags?per_page=100" --jq '.[].name' |
+            grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          if [[ "v$version" != "$latest" ]]; then
+            echo "::error::Manifest v$version differs from latest tag $latest. Reconcile them before preparing another release."
+            exit 1
+          fi
+
+          # External tagging leaves this label behind, blocking the next PR.
+          pr=$(gh api "$repo/commits/$latest/pulls" --jq '.[] |
+            select(.merged_at and .head.ref == "release-please--branches--main") |
+            select(any(.labels[]; .name == "autorelease: pending")) | .number')
+          if [[ -n "$pr" ]]; then
+            gh api --method DELETE "$repo/issues/$pr/labels/autorelease%3A%20pending"
+          fi
+
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          skip-github-release: true
