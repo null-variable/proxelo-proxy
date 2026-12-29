@@ -75,6 +75,11 @@ pub struct RealIp {
     /// Lowercase header name.
     pub header: Box<[u8]>,
     pub recursive: bool,
+    /// Then the address this many places from the right of X-Forwarded-For,
+    /// whoever sent it. 0: not read.
+    pub forwarded_hop: u32,
+    /// Or, for a client in these, the last address outside of them.
+    pub forwarded_from: Box<[Cidr]>,
 }
 
 impl RealIp {
@@ -290,6 +295,12 @@ pub(crate) fn real_ip(r: &ir::RealIp) -> Result<RealIp, Invalid> {
         .enumerate()
         .map(|(i, c)| Cidr::parse(c).map_err(|e| (format!("from[{i}]"), e)))
         .collect::<Result<_, _>>()?;
+    let forwarded_from = r
+        .forwarded_from
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Cidr::parse(c).map_err(|e| (format!("forwarded_from[{i}]"), e)))
+        .collect::<Result<_, _>>()?;
     let header = if r.header.is_empty() {
         "x-real-ip"
     } else {
@@ -299,6 +310,8 @@ pub(crate) fn real_ip(r: &ir::RealIp) -> Result<RealIp, Invalid> {
         from,
         header: header.to_ascii_lowercase().into_bytes().into(),
         recursive: r.recursive,
+        forwarded_hop: r.forwarded_hop,
+        forwarded_from,
     })
 }
 

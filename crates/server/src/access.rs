@@ -79,6 +79,38 @@ pub(crate) fn forwarded_for(x: &Exchange, addr: &mut SocketAddr, ri: &RealIp) ->
     !matches!(rc, Found::Declined)
 }
 
+/// The client X-Forwarded-For gives by Envoy's rules
+/// (getLastAddressFromXFF and getLastNonTrustedAddressFromXFF).
+fn forwarded_client(x: &Exchange, ri: &RealIp) -> Option<IpAddr> {
+    let from_right = || {
+        x.req
+            .headers
+            .iter()
+            .rev()
+            .filter(|h| h.name.get(&x.head).eq_ignore_ascii_case(b"x-forwarded-for"))
+            .flat_map(|h| h.value.get(&x.head).rsplit(|&c| c == b','))
+    };
+    let parse = |s: &[u8]| std::str::from_utf8(s.trim_ascii()).ok()?.parse().ok();
+    if ri.forwarded_from.is_empty() {
+        let skip = ri.forwarded_hop.checked_sub(1)?;
+        return parse(from_right().nth(skip as usize)?);
+    }
+    let trusted = |ip| ri.forwarded_from.iter().any(|c| c.contains(ip));
+    // Envoy reads no list of more than 20.
+    if !trusted(x.peer.ip()) || from_right().nth(20).is_some() {
+        return None;
+    }
+    let mut last = None;
+    for s in from_right() {
+        let ip = parse(s)?;
+        last = Some(ip);
+        if !trusted(ip) {
+            break;
+        }
+    }
+    last
+}
+
 /// nginx realip: replaces the client address with the one the trusted proxy
 /// in front reported. X-Forwarded-For headers are read from the last.
 pub(crate) fn real_ip(x: &mut Exchange, ri: &RealIp) {
@@ -103,6 +135,9 @@ pub(crate) fn real_ip(x: &mut Exchange, ri: &RealIp) {
     };
     if changed {
         x.peer = addr;
+    }
+    if let Some(ip) = forwarded_client(x, ri) {
+        x.peer = SocketAddr::new(ip, 0);
     }
 }
 
@@ -450,6 +485,53 @@ mod tests {
             from: from.iter().map(|c| Cidr::parse(c).unwrap()).collect(),
             header: header.as_bytes().into(),
             recursive,
+            forwarded_hop: 0,
+            forwarded_from: Box::default(),
+        }
+    }
+
+    #[test]
+    fn forwarded_clients_as_envoy() {
+        let peer = "192.0.2.1:5000";
+        let client = |hop, from: &[&str], headers: &[&str]| {
+            let headers: Vec<_> = headers.iter().map(|v| ("X-Forwarded-For", *v)).collect();
+            let mut x = exchange(peer, &headers);
+            let mut r = ri(&["127.0.0.1"], "proxy_protocol", false);
+            r.forwarded_hop = hop;
+            r.forwarded_from = from.iter().map(|c| Cidr::parse(c).unwrap()).collect();
+            real_ip(&mut x, &r);
+            x.peer.ip().to_string()
+        };
+        let kept = "192.0.2.1";
+        for (hop, headers, want) in [
+            (0, &["1.1.1.1"][..], kept),
+            (1, &[], kept),
+            (1, &["1.1.1.1, 2.2.2.2"], "2.2.2.2"),
+            (2, &["1.1.1.1, 2.2.2.2"], "1.1.1.1"),
+            (3, &["1.1.1.1, 2.2.2.2"], kept),
+            // Several headers are one list.
+            (1, &["1.1.1.1", "2001:db8::1"], "2001:db8::1"),
+            (2, &["1.1.1.1", "2.2.2.2"], "1.1.1.1"),
+            // Only addresses count, without a port.
+            (1, &["1.1.1.1,"], kept),
+            (1, &["1.1.1.1, unknown"], kept),
+            (1, &["1.1.1.1:80"], kept),
+        ] {
+            assert_eq!(client(hop, &[], headers), want, "{hop} {headers:?}");
+        }
+        let near = ["192.0.2.0/24", "10.0.0.0/8"];
+        for (from, headers, want) in [
+            (&near[..], &["1.1.1.1, 2.2.2.2, 10.0.0.1"][..], "2.2.2.2"),
+            (&near, &["10.0.0.2, 10.0.0.1"], "10.0.0.2"),
+            (&near, &["1.1.1.1, x, 10.0.0.1"], kept),
+            (&near, &["1.1.1.1, 10.0.0.1,"], kept),
+            (&near, &[&vec!["1.1.1.1"; 20].join(",")], "1.1.1.1"),
+            (&near, &[&vec!["1.1.1.1"; 21].join(",")], kept),
+            (&near, &[], kept),
+            // The client itself is not trusted.
+            (&["10.0.0.0/8"], &["1.1.1.1"], kept),
+        ] {
+            assert_eq!(client(0, from, headers), want, "{from:?} {headers:?}");
         }
     }
 

@@ -351,6 +351,8 @@ fn forwarded(
         from,
         header: b"x-forwarded-for".as_slice().into(),
         recursive,
+        forwarded_hop: 0,
+        forwarded_from: Box::default(),
     }))
 }
 
