@@ -1,0 +1,19 @@
+name: labeler
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write # Create missing labels.
+
+jobs:
+  labeler:
+    runs-on: ubuntu-latest
+    steps:
+      # Use the base repository's configuration. Never check out PR code here.
+      - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+        with:
+          sync-labels: true
