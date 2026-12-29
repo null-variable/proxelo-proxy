@@ -473,6 +473,7 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
     let listeners = snap.listeners.len();
     let upstreams = snap.upstreams.len();
     let no_zone = |l: &[u32]| l.iter().any(|&z| z as usize >= snap.conn_zones.len());
+    let no_rate = |l: &[u32]| l.iter().any(|&z| z as usize >= snap.rate_zones.len());
     let dynamic: Vec<bool> = snap.upstreams.iter().map(|u| u.dynamic).collect();
 
     let certs = snap.certificates.len();
@@ -609,6 +610,15 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
                 }
                 if no_zone(&route.conn_limits) {
                     return field(at, "no such connection zone");
+                }
+            }
+            if !route.rate_limits.is_empty() {
+                let at = format!("{at}.routes[{r}].rate_limits");
+                if st.udp {
+                    return field(at, "is only for TCP");
+                }
+                if no_rate(&route.rate_limits) {
+                    return field(at, "no such rate zone");
                 }
             }
             if route.upstream as usize >= upstreams {
@@ -755,14 +765,20 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
     }
 
     for (s, site) in snap.sites.iter().enumerate() {
-        if !site.conn_limits.is_empty() {
+        if site.destinations.is_empty()
+            && !(site.conn_limits.is_empty()
+                && site.conn_rate_limits.is_empty()
+                && site.conn_authorizations.is_empty())
+        {
+            return field(format!("sites[{s}].destinations"), "conn_* need them");
+        }
+        if no_zone(&site.conn_limits) {
             let at = format!("sites[{s}].conn_limits");
-            if site.destinations.is_empty() {
-                return field(at, "needs destinations");
-            }
-            if no_zone(&site.conn_limits) {
-                return field(at, "no such connection zone");
-            }
+            return field(at, "no such connection zone");
+        }
+        if no_rate(&site.conn_rate_limits) {
+            let at = format!("sites[{s}].conn_rate_limits");
+            return field(at, "no such rate zone");
         }
         if let Some(&listener) = site.listeners.iter().find(|&&l| l as usize >= listeners) {
             return Err(LoadError::SiteListener { site: s, listener });

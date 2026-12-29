@@ -3533,6 +3533,75 @@ fn connection_limits_by_destination() {
     assert!(proxelo_snapshot::validate(&snap).is_err());
 }
 
+/// Connections to a destination, HTTP or not, pass at a rate, and those to a
+/// site only when its authorizations let them.
+#[test]
+fn connection_rates_and_authorizations_by_destination() {
+    use path_match::Kind::Prefix;
+    let web = action::Kind::Return(ir::ReturnAction {
+        status: 200,
+        text: "web".into(),
+    });
+    let up = canned(b"hello");
+    let mut snap = snapshot(vec![route(Prefix, "/", web)], vec![upstream(&[up], 0)]);
+    // One connection in 100 seconds, for each client address.
+    let zone = |id: &str| ir::RateZone {
+        id: id.into(),
+        key: "$remote_addr".into(),
+        rate_milli: 10,
+        ..Default::default()
+    };
+    snap.rate_zones = vec![zone("web"), zone("db")];
+    snap.listeners[0].proxy_protocol = true;
+    snap.listeners[0].destination_stream = Some(0);
+    let mut closed = snap.sites[0].clone();
+    closed.id = "closed".into();
+    closed.destinations = vec!["10.96.0.10:80".into()];
+    closed.conn_authorizations = vec![ir::Authorization {
+        deny: vec![r#"auth.principal != "" || request.remote_addr != "10.0.0.1""#.into()],
+        ..Default::default()
+    }];
+    snap.sites[0].destinations = vec!["10.96.0.9:80".into()];
+    snap.sites[0].conn_rate_limits = vec![0];
+    snap.sites.push(closed);
+    snap.streams = vec![ir::Stream {
+        routes: vec![ir::StreamRoute {
+            upstream: 0,
+            destinations: vec!["10.96.0.9:3306".into()],
+            rate_limits: vec![1],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    let (_, addr) = start(&snap);
+    let first = |host: u8, port: u16, id: &str| {
+        let mut s = client(addr);
+        let mut v = mesh_header(([10, 96, 0, host], port), id);
+        v.extend(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        s.write_all(&v).unwrap();
+        let mut b = [0; 5];
+        let n = s.read(&mut b).unwrap_or(0);
+        String::from_utf8_lossy(&b[..n]).into_owned()
+    };
+    for (port, want) in [(80, "HTTP/"), (3306, "hello")] {
+        assert_eq!(first(9, port, ""), want, "{port}");
+        assert_eq!(first(9, port, ""), "", "{port}: over the rate");
+    }
+    for _ in 0..2 {
+        assert_eq!(first(10, 80, ""), "HTTP/");
+        assert_eq!(first(10, 80, "spiffe://cluster.local/ns/a/sa/b"), "");
+    }
+
+    let mut bad = snap.clone();
+    bad.sites[0].conn_rate_limits = vec![2];
+    assert!(proxelo_snapshot::validate(&bad).is_err());
+    let mut bad = snap.clone();
+    bad.streams[0].routes[0].rate_limits = vec![2];
+    assert!(proxelo_snapshot::validate(&bad).is_err());
+    snap.sites[1].destinations.clear();
+    assert!(proxelo_snapshot::validate(&snap).is_err());
+}
+
 #[test]
 fn stream_proxy_protocol_and_realip() {
     // The upstream answers with the first line it got: the PROXY header the

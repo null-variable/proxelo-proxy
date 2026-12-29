@@ -430,7 +430,7 @@ fn server_name(x: &Exchange) -> Option<&[u8]> {
 /// The upstream of the session's SNI name and its state, through the
 /// route's target when it has one, and the route's plugins, of `plugins` by
 /// route; `Err` is the status, 500 when no route matches. The route's
-/// connection limits count the session in `holds`.
+/// limits count the session, in `holds` until it ends.
 async fn route<'a>(
     active: &'a Active,
     s: &Stream,
@@ -443,8 +443,9 @@ async fn route<'a>(
     let (upstream, target) = match s.route_index(server_name(x), to) {
         Ok(Some(i)) => {
             let r = &s.routes[i];
-            let limits = &r.conn_limits;
-            if !crate::limits::connection(x, &active.rt, &active.zones, limits, holds).await {
+            let (rates, limits) = (&r.rate_limits, &r.conn_limits);
+            if !crate::limits::connection(x, &active.rt, &active.zones, rates, limits, holds).await
+            {
                 return Err(503);
             }
             let name = server_name(x);

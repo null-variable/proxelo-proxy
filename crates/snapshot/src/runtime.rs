@@ -808,6 +808,10 @@ pub struct Site {
     /// Indexes into [`Runtime::conn_zones`]; a connection to one of the
     /// site's destinations counts as one.
     pub conn_limits: Box<[u32]>,
+    /// Indexes into [`Runtime::rate_zones`]; such a connection is a request.
+    pub conn_rate_limits: Box<[u32]>,
+    /// Every one must let such a connection pass.
+    pub conn_authorizations: Box<[crate::cond::Authorization]>,
     /// The top-level routes, one level per tier, lowest tier first.
     tiers: Box<[Level]>,
     /// Every route: the tree in pre-order, then the named routes. Route
@@ -2030,6 +2034,8 @@ pub struct StreamRoute {
     pub wasm: Box<[crate::wasm::WasmFilter]>,
     /// Indexes into [`Runtime::conn_zones`]; a session counts as one.
     pub conn_limits: Box<[u32]>,
+    /// Indexes into [`Runtime::rate_zones`]; a session is a request.
+    pub rate_limits: Box<[u32]>,
     pub upstream: u32,
     /// proxy_pass with variables: the expanded host:port; the upstream is
     /// dynamic.
@@ -2164,6 +2170,7 @@ fn stream(
                     })
                     .collect::<Result<_, _>>()?,
                 conn_limits: route.conn_limits.clone().into(),
+                rate_limits: route.rate_limits.clone().into(),
                 wasm: route
                     .wasm
                     .iter()
@@ -2406,6 +2413,16 @@ impl Runtime {
             sites.push(Site {
                 id: site.id.as_str().into(),
                 conn_limits: site.conn_limits.clone().into(),
+                conn_rate_limits: site.conn_rate_limits.clone().into(),
+                conn_authorizations: site
+                    .conn_authorizations
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        crate::cond::Authorization::build(a)
+                            .map_err(|(f, e)| b.err(format!("conn_authorizations[{i}].{f}"), e))
+                    })
+                    .collect::<Result<_, _>>()?,
                 tiers,
                 rewrites: b.rewrites(&site.rewrites, "rewrites")?,
                 ret: match &site.r#return {

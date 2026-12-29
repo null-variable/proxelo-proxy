@@ -386,12 +386,25 @@ impl Server {
         if let Some(h) = &proxy
             && let Some(site) = index
                 .and_then(|i| active.rt.listeners[i].destination_site(h.dst, h.source_namespace()))
-            && let limits = &active.rt.sites[site as usize].conn_limits
-            && !limits.is_empty()
+            && let site = &active.rt.sites[site as usize]
+            && let (rates, limits, auths) = (
+                &site.conn_rate_limits,
+                &site.conn_limits,
+                &site.conn_authorizations,
+            )
+            && !(rates.is_empty() && limits.is_empty() && auths.is_empty())
         {
-            let mut x = stream::exchange(&active, local, peer, false);
+            let (rt, zones) = (&active.rt, &active.zones);
+            // The client is the header's, as the destination is.
+            let mut x = stream::exchange(&active, local, h.src, false);
             x.proxy = proxy.clone();
-            if !limits::connection(&mut x, &active.rt, &active.zones, limits, &mut holds).await {
+            if !limits::connection(&mut x, rt, zones, rates, limits, &mut holds).await
+                || !proxelo_snapshot::Authorization::pass(
+                    auths,
+                    &x,
+                    &access::connection_auth(&x, b""),
+                )
+            {
                 return;
             }
         }

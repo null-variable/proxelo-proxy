@@ -528,16 +528,22 @@ pub(crate) fn conn(
     count(x, rt, zones, limits, holds).map_err(|zi| rt.conn_zones[zi as usize].status)
 }
 
-/// [`conn`] for a whole connection, as Envoy's connection_limit: one over
-/// the limit counts too while it is held for the zone's delay. `false`: the
-/// caller closes it.
+/// [`rate`] over `rates` and [`conn`] for a whole connection, the latter as
+/// Envoy's connection_limit: one over the limit counts too while it is held
+/// for the zone's delay. `false`: the caller closes it.
 pub(crate) async fn connection(
     x: &mut Exchange,
     rt: &Runtime,
     zones: &Zones,
+    rates: &[u32],
     limits: &[u32],
     holds: &mut Vec<Hold>,
 ) -> bool {
+    match rate(x, rt, zones, rates) {
+        Limited::Pass => {}
+        Limited::Delay(d) => tokio::time::sleep(d).await,
+        Limited::Reject(_) => return false,
+    }
     let Err(zi) = count(x, rt, zones, limits, holds) else {
         return true;
     };
