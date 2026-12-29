@@ -106,7 +106,7 @@ pub(crate) fn part(x: &mut Exchange, p: &Part, out: &mut Vec<u8>) -> bool {
         }
         // The bridge to HTTP/1.1 adds "Connection: close"; HTTP/2 and HTTP/3
         // clients send no such header.
-        Part::Header(name) => x.request_header(name).filter(|v| {
+        Part::Header(name) => x.header_variable(name).filter(|v| {
             bridged_protocol(x).is_none() || &name[..] != b"connection" || *v != b"close"
         }),
         Part::Cookie(name) => x.cookie(name),

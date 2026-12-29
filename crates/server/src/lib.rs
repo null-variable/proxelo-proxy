@@ -415,7 +415,10 @@ impl Server {
             .map(|c| c.mode);
         let early_data = listener_tls.is_some_and(|t| t.early_data);
         let Some(acceptor) = acceptor else {
-            let head = index.map(|i| active.rt.listeners[i].head);
+            let head = index.map(|i| {
+                let to = proxy.as_ref().map(|h| (h.dst, h.source_namespace()));
+                active.rt.head(&active.rt.listeners[i], to)
+            });
             drop(active);
             // A client that opens with the HTTP/2 preface speaks HTTP/2
             // without TLS (h2c prior knowledge, as gRPC clients do).

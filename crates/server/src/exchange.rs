@@ -334,6 +334,15 @@ static NO_LOOKUPS: std::sync::LazyLock<std::sync::Arc<[proxelo_snapshot::Lookup]
 static NO_COMPRESSIONS: std::sync::LazyLock<std::sync::Arc<[proxelo_snapshot::Compression]>> =
     std::sync::LazyLock::new(|| std::sync::Arc::from([]));
 
+/// Whether header names `a` and `b` are the same when `_` counts as `-`.
+fn same_name(a: &[u8], b: &[u8]) -> bool {
+    let dash = |c: u8| if c == b'_' { b'-' } else { c };
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(&a, &b)| dash(a).eq_ignore_ascii_case(&dash(b)))
+}
+
 impl Exchange {
     pub fn new(local: SocketAddr, peer: SocketAddr) -> Self {
         let now = Instant::now();
@@ -671,15 +680,11 @@ impl Exchange {
     /// Whether the client's header `name` is one the forward auth decides.
     /// `_` counts as `-`, which CGI-style upstreams cannot tell apart.
     pub fn auth_owns(&self, name: &[u8]) -> bool {
-        let same = |a: u8, b: u8| {
-            let dash = |c: u8| if c == b'_' { b'-' } else { c };
-            dash(a).eq_ignore_ascii_case(&dash(b))
-        };
         !self.auth_names.is_empty()
             && self
                 .auth_names
                 .split(|&c| c == b'\n')
-                .any(|n| n.len() == name.len() && n.iter().zip(name).all(|(&a, &b)| same(a, b)))
+                .any(|n| same_name(n, name))
     }
 
     /// Whether the CORS policy or the forward auth replaces the response's
@@ -697,9 +702,7 @@ impl Exchange {
     fn up_headers<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
         self.up_head.split(|&c| c == b'\n').filter_map(move |l| {
             let colon = l.iter().position(|&c| c == b':')?;
-            l[..colon]
-                .eq_ignore_ascii_case(name)
-                .then(|| l[colon + 1..].trim_ascii())
+            same_name(&l[..colon], name).then(|| l[colon + 1..].trim_ascii())
         })
     }
 
@@ -726,7 +729,7 @@ impl Exchange {
             let Some(colon) = l.iter().position(|&c| c == b':') else {
                 continue;
             };
-            if !l[..colon].eq_ignore_ascii_case(name) {
+            if !same_name(&l[..colon], name) {
                 continue;
             }
             if found {
@@ -752,6 +755,16 @@ impl Exchange {
                 .trim_ascii_start();
             Some(&rest[..rest.iter().position(|&c| c == b';').unwrap_or(rest.len())])
         })
+    }
+
+    /// The request header a variable names ($http_<name>): as in nginx, `_`
+    /// in the header's name is what `-` is.
+    pub fn header_variable(&self, name: &[u8]) -> Option<&[u8]> {
+        self.req
+            .headers
+            .iter()
+            .find(|h| same_name(h.name.get(&self.head), name))
+            .map(|h| h.value.get(&self.head))
     }
 
     pub fn request_header(&self, name: &[u8]) -> Option<&[u8]> {
@@ -970,5 +983,9 @@ mod tests {
         x.up_head = b"Set-Cookie: k=val; Path=/\n".to_vec();
         assert_eq!(x.upstream_cookie(b"k"), Some(&b"val"[..]));
         assert_eq!(x.upstream_cookie(b"none"), None);
+        x.up_head = b"X_Y: 1\n".to_vec();
+        out.clear();
+        assert!(x.upstream_header(b"x-y", &mut out));
+        assert_eq!(out, b"1");
     }
 }

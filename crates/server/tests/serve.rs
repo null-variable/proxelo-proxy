@@ -3602,6 +3602,57 @@ fn connection_rates_and_authorizations_by_destination() {
     assert!(proxelo_snapshot::validate(&snap).is_err());
 }
 
+/// The site of a connection's destination may read heads its own way.
+#[test]
+fn heads_by_destination() {
+    let up = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_addr = up.local_addr().unwrap();
+    drop(up);
+    let mut snap = snapshot(vec![], vec![upstream(&[up_addr], 0)]);
+    snap.listeners[0].proxy_protocol = true;
+    let site = |port: u16, head| Site {
+        listeners: vec![0],
+        destinations: vec![format!("10.96.0.9:{port}")],
+        head,
+        r#return: Some(ir::ReturnAction {
+            status: 200,
+            text: "[$http_x_y]".into(),
+        }),
+        ..Default::default()
+    };
+    snap.sites = vec![
+        site(1, None),
+        site(
+            2,
+            Some(ir::RequestHead {
+                underscores: true,
+                max_headers: 3,
+                ..Default::default()
+            }),
+        ),
+    ];
+    let (_, addr) = start(&snap);
+    let ask = |port: u16, more: &str| {
+        let mut s = client(addr);
+        s.write_all(&mesh_header(([10, 96, 0, 9], port), ""))
+            .unwrap();
+        let req = format!("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nx_y: 1\r\n{more}\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut got = String::new();
+        s.read_to_string(&mut got).unwrap();
+        got
+    };
+    let got = ask(1, "a: 1\r\n");
+    assert!(got.ends_with("[]"), "{got}");
+    let got = ask(2, "");
+    assert!(got.ends_with("[1]"), "{got}");
+    let got = ask(2, "a: 1\r\n");
+    assert!(got.starts_with("HTTP/1.1 400"), "{got}");
+
+    snap.sites[1].destinations.clear();
+    assert!(proxelo_snapshot::validate(&snap).is_err());
+}
+
 /// The sessions of a route share its bandwidth, each way by itself, and a
 /// route may answer without its upstream.
 #[test]

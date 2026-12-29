@@ -43,6 +43,8 @@ pub struct HeadRules {
     /// Header names may contain `_`. nginx accepts letters, digits and `-`
     /// in names; anything else makes the header invalid.
     pub underscores: bool,
+    /// Header names may contain anything else a token may.
+    pub token_names: bool,
     /// An invalid header name is a 400 instead of the line being dropped.
     pub strict_names: bool,
 }
@@ -54,6 +56,7 @@ impl HeadRules {
         line_size: LINE_SIZE,
         buffer_size: BUFFER_SIZE,
         underscores: false,
+        token_names: false,
         strict_names: false,
     };
 
@@ -64,6 +67,7 @@ impl HeadRules {
         line_size: usize::MAX,
         buffer_size: usize::MAX,
         underscores: true,
+        token_names: true,
         strict_names: true,
     };
 
@@ -72,14 +76,14 @@ impl HeadRules {
         if !is_token(name) {
             return None;
         }
-        if *self == Self::LENIENT {
+        if self.token_names && self.underscores {
             return Some(true);
         }
-        Some(
-            name.iter().all(|&c| {
-                c.is_ascii_alphanumeric() || c == b'-' || (c == b'_' && self.underscores)
-            }),
-        )
+        Some(name.iter().all(|&c| match c {
+            b'_' => self.underscores,
+            b'-' => true,
+            c => self.token_names || c.is_ascii_alphanumeric(),
+        }))
     }
 }
 

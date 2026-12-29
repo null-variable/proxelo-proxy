@@ -812,6 +812,8 @@ pub struct Site {
     pub conn_rate_limits: Box<[u32]>,
     /// Every one must let such a connection pass.
     pub conn_authorizations: Box<[crate::cond::Authorization]>,
+    /// In place of the listener's.
+    pub head: Option<RequestHead>,
     /// The top-level routes, one level per tier, lowest tier first.
     tiers: Box<[Level]>,
     /// Every route: the tree in pre-order, then the named routes. Route
@@ -2427,6 +2429,7 @@ impl Runtime {
             sites.push(Site {
                 id: site.id.as_str().into(),
                 conn_limits: site.conn_limits.clone().into(),
+                head: site.head.as_ref().map(|h| RequestHead::build(Some(h))),
                 conn_rate_limits: site.conn_rate_limits.clone().into(),
                 conn_authorizations: site
                     .conn_authorizations
@@ -3532,6 +3535,14 @@ impl Runtime {
                 m.addrs = Box::default();
             }
         }
+    }
+
+    /// How request heads on `l` are read: as the site of the connection's
+    /// destination says, given with the client's namespace, or else `l`.
+    pub fn head(&self, l: &Listener, to: Option<(SocketAddr, Option<&str>)>) -> RequestHead {
+        to.and_then(|(to, namespace)| l.destination_site(to, namespace))
+            .and_then(|s| self.sites[s as usize].head)
+            .unwrap_or(l.head)
     }
 
     /// The listener bound to `addr`. Snapshots are small and a connection

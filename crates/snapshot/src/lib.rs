@@ -788,9 +788,13 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
         if site.destinations.is_empty()
             && !(site.conn_limits.is_empty()
                 && site.conn_rate_limits.is_empty()
-                && site.conn_authorizations.is_empty())
+                && site.conn_authorizations.is_empty()
+                && site.head.is_none())
         {
-            return field(format!("sites[{s}].destinations"), "conn_* need them");
+            return field(
+                format!("sites[{s}].destinations"),
+                "conn_* and head need them",
+            );
         }
         if no_zone(&site.conn_limits) {
             let at = format!("sites[{s}].conn_limits");

@@ -407,10 +407,13 @@ impl Conn {
         loop {
             // The listener's head limits of the newest snapshot, for the
             // head about to be read.
-            if let Some(l) = active().rt.listener(self.x.listener) {
-                self.head = l.head;
-                self.x.keep_slashes = l.head.keep_slashes;
+            let now = active();
+            if let Some(l) = now.rt.listener(self.x.listener) {
+                let to = self.x.proxy.as_ref();
+                self.head = now.rt.head(l, to.map(|h| (h.dst, h.source_namespace())));
+                self.x.keep_slashes = self.head.keep_slashes;
             }
+            drop(now);
             self.stat.enter(if self.buf.end > 0 {
                 Phase::Reading
             } else {
@@ -552,6 +555,7 @@ impl Conn {
             line_size: self.head.line_size,
             buffer_size: self.head.buffer_size,
             underscores: self.head.underscores,
+            token_names: self.head.token_names,
             strict_names: self.head.strict_names,
         };
         loop {

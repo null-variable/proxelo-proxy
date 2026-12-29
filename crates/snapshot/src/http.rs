@@ -24,6 +24,8 @@ pub struct RequestHead {
     pub timeout: Duration,
     /// underscores_in_headers.
     pub underscores: bool,
+    /// Names may be any token but for underscores.
+    pub token_names: bool,
     /// ignore_invalid_headers off.
     pub strict_names: bool,
     /// merge_slashes off.
@@ -39,6 +41,7 @@ impl Default for RequestHead {
             max_headers: 1000,
             timeout: Duration::from_secs(60),
             underscores: false,
+            token_names: false,
             strict_names: false,
             keep_slashes: false,
         }
@@ -59,6 +62,7 @@ impl RequestHead {
             max_headers: or(h.max_headers, d.max_headers),
             timeout: millis(h.timeout_ms, d.timeout),
             underscores: h.underscores,
+            token_names: h.token_names,
             strict_names: h.strict_names,
             keep_slashes: h.keep_slashes,
         }

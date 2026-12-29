@@ -80,7 +80,7 @@ pub(crate) async fn serve<T: Transport>(
     // nginx http2_max_concurrent_streams, and keepalive_requests, which
     // bounds the streams of a connection: the server the handshake's name
     // chose sets it, as in nginx.
-    let (max_streams, http) = {
+    let (max_streams, http, head_size) = {
         let active = server.active();
         let rt = &active.rt;
         let l = rt.listener(listener);
@@ -90,7 +90,10 @@ pub(crate) async fn serve<T: Transport>(
         let http = l
             .and_then(|l| l.site(name).ok().flatten())
             .map(|s| Arc::clone(&rt.sites[s as usize].http));
-        (l.map_or(128, |l| l.h2_streams), http)
+        let to = proxy.as_ref().map(|h| (h.dst, h.source_namespace()));
+        // Each stream's own limits apply once its head is written out.
+        let head = l.map_or(0, |l| rt.head(l, to).max_size).max(32 * 1024);
+        (l.map_or(128, |l| l.h2_streams), http, head)
     };
     let keepalive = Keepalive::new(http.as_deref());
     // The socket again, for the lingering close once h2 is done with it.
@@ -105,7 +108,7 @@ pub(crate) async fn serve<T: Transport>(
     builder
         .enable_connect_protocol()
         .max_concurrent_streams(max_streams)
-        .max_header_list_size(32 * 1024)
+        .max_header_list_size(u32::try_from(head_size).unwrap_or(u32::MAX))
         .max_send_buffer_size(PIPE);
     let early = crate::h2_early::last_early_stream(tls.early());
     // h2 writes each frame head and payload separately; buffered, the frames

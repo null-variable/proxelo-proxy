@@ -716,12 +716,18 @@ async fn websocket_over_extended_connect() {
 
 /// Starts a proxy with one plain listener before an upstream answering ok.
 fn start_plain() -> SocketAddr {
+    start_plain_with(None)
+}
+
+/// Like [`start_plain`], reading request heads as `head` says.
+fn start_plain_with(head: Option<ir::RequestHead>) -> SocketAddr {
     let (up, _) = slow_upstream(Duration::ZERO);
     let addr = common::free_addr();
     let snap = ir::Snapshot {
         revision: 1,
         listeners: vec![Listener {
             address: addr.to_string(),
+            head,
             ..Default::default()
         }],
         sites: vec![Site {
@@ -797,6 +803,28 @@ async fn cleartext_prior_knowledge() {
         "{}",
         String::from_utf8_lossy(&out)
     );
+}
+
+/// A listener that takes larger heads takes them over HTTP/2 too.
+#[tokio::test]
+async fn large_heads() {
+    let large = ir::RequestHead {
+        max_size: 60 << 10,
+        line_size: 60 << 10,
+        ..Default::default()
+    };
+    for (head, want) in [(None, 431), (Some(large), 200)] {
+        let tcp = TcpStream::connect(start_plain_with(head)).await.unwrap();
+        let (send, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(conn);
+        let mut send = send.ready().await.unwrap();
+        let req = http::Request::get("http://example.com/")
+            .header("x-big", "a".repeat(40_000))
+            .body(())
+            .unwrap();
+        let (resp, _) = send.send_request(req, true).unwrap();
+        assert_eq!(resp.await.unwrap().status(), want);
+    }
 }
 
 /// The first bytes of a plain connection may come in pieces: the preface is

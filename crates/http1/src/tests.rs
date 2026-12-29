@@ -422,6 +422,16 @@ fn header_names_like_nginx() {
     };
     assert_eq!(parse_request_with(raw, &mut r, &rules), Ok(true));
     assert_eq!(header(raw, &r.headers, b"x_y"), Some(&b"1"[..]));
+    let dotted = b"GET / HTTP/1.1\r\nHost: a\r\nx.y: 1\r\nx_y: 2\r\n\r\n";
+    for (token_names, want) in [(false, None), (true, Some(&b"1"[..]))] {
+        let rules = HeadRules {
+            token_names,
+            ..HeadRules::DEFAULT
+        };
+        assert_eq!(parse_request_with(dotted, &mut r, &rules), Ok(true));
+        assert_eq!(header(dotted, &r.headers, b"x.y"), want);
+        assert_eq!(header(dotted, &r.headers, b"x_y"), None);
+    }
     let rules = HeadRules {
         strict_names: true,
         ..HeadRules::DEFAULT
