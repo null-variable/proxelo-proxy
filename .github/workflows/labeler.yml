@@ -1,8 +1,9 @@
 name: labeler
 
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize]
+  workflow_run:
+    workflows: [ci]
+    types: [requested]
 
 permissions:
   contents: read
@@ -11,9 +12,31 @@ permissions:
 
 jobs:
   labeler:
+    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      # Use the base repository's configuration. Never check out PR code here.
+      # Fork runs can omit pull_requests. Match only open PRs at this exact head.
+      - name: Find pull requests for the CI run
+        id: prs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          {
+            echo 'numbers<<EOF'
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" |
+              jq -r --slurpfile event "$GITHUB_EVENT_PATH" '
+                $event[0].workflow_run as $run | .[] |
+                select(.head.repo.id == $run.head_repository.id and
+                       .head.ref == $run.head_branch and .head.sha == $run.head_sha) |
+                .number'
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
+      # Read rules from the default branch; never load PR code or artifacts.
       - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+        if: steps.prs.outputs.numbers != ''
         with:
-          sync-labels: true
+          pr-number: ${{ steps.prs.outputs.numbers }}
+          # Dependabot supplies its own ecosystem and dependencies labels.
+          sync-labels: ${{ !startsWith(github.event.workflow_run.head_branch, 'dependabot/') }}
