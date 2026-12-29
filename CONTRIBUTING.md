@@ -7,7 +7,12 @@ skipped, or pending required check.
 
 ## Start a change
 
-Create a branch from the latest `main`. Use the [crate map](README.md#layout)
+Create a `feat/<name>`, `fix/<name>`, or `chore/<name>` branch from the
+latest `main` in your fork or this repository. Make related commits on that
+branch, then open one PR for the whole task. Do not open a separate PR for
+each small change.
+
+Use the [crate map](README.md#layout)
 to find the component responsible for the behavior. For a bug, include a
 minimal request or snapshot configuration and the expected and actual results.
 Remove secrets and private traffic data before sharing a reproducer.
