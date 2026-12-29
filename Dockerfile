@@ -9,7 +9,7 @@
 # Encrypted Client Hello needs OpenSSL 4, which Alpine does not package yet.
 # The options are those of Alpine's own openssl. Its security updates do not
 # come with the base image: raise the version and checksum here.
-FROM alpine:3.24 AS openssl
+FROM alpine:3.25 AS openssl
 ARG OPENSSL_VERSION=4.1.1
 ARG OPENSSL_SHA256=cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
 RUN apk add --no-cache build-base perl linux-headers
@@ -24,7 +24,7 @@ RUN wget -qO /openssl.tar.gz "https://github.com/openssl/openssl/releases/downlo
  && make -j"$(nproc)" \
  && make install_sw DESTDIR=/out
 
-FROM rust:1.98-alpine3.24 AS build
+FROM rust:1.100-alpine3.24 AS build
 RUN apk add --no-cache musl-dev make git pkgconf perl gd-dev libxml2-dev libxslt-dev
 COPY --from=openssl /out/usr/local/ /usr/local/
 ENV OPENSSL_DIR=/usr/local
@@ -40,7 +40,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p proxelo-proxy ${FEATURES:+--features "$FEATURES"} \
  && cp target/release/proxelo-proxy /proxelo-proxy
 
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates libgcc gd libxml2 libxslt \
  && addgroup -S -g 10001 proxelo \
  && adduser -S -D -H -u 10001 -G proxelo -h /var/lib/proxelo proxelo \
