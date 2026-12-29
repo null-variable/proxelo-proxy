@@ -13,6 +13,7 @@
 //! environment, stdout and stderr). There is no file system, and the only
 //! network is proxy_http_call to the upstreams the filter names.
 
+mod external;
 mod l4;
 
 use std::collections::HashMap;
@@ -187,6 +188,7 @@ fn compiled(m: &WasmModule) -> Result<Module, String> {
     Ok(module)
 }
 
+use external::External;
 pub(crate) use l4::{Chain, Tap, Way};
 
 /// The property the plugins of a request share: each finds what the one before
@@ -453,14 +455,15 @@ pub(crate) enum Step {
 impl Plugin {
     /// Prepares a filter: its module compiled, one instance started to
     /// check the configuration.
-    pub(crate) fn new(f: &WasmFilter, m: &WasmModule) -> Result<Arc<Self>, String> {
-        let (code, broken) = match Self::code(m) {
-            Ok(c) => (Some(c), None),
+    /// An external processor has no module.
+    pub(crate) fn new(f: &WasmFilter, m: Option<&WasmModule>) -> Result<Arc<Self>, String> {
+        let (code, broken) = match m.map(Self::code).transpose() {
+            Ok(c) => (c, None),
             Err(e) if f.fail_late => (None, Some(format!("wasm {}: {e}", f.name))),
             Err(e) => return Err(e),
         };
         let mut p = Self {
-            sha256: m.sha256,
+            sha256: m.map_or([0; 32], |m| m.sha256),
             filter: WasmFilter {
                 module: 0,
                 ..f.clone()
@@ -481,7 +484,7 @@ impl Plugin {
             response_body: f.response_body,
             idle: Mutex::new(Vec::new()),
         };
-        if p.broken.is_none() {
+        if p.broken.is_none() && m.is_some() {
             match p.start() {
                 Ok(vm) => p.put(vm),
                 Err(e) if f.fail_late => p.broken = Some(e),
@@ -599,6 +602,17 @@ impl Plugin {
         stream: Stream,
         upstreams: &[Arc<State>],
     ) -> Result<Session, Failed> {
+        if let Some(e) = self.filter.external {
+            let ups = upstreams[e.upstream as usize].clone();
+            return Ok(Session {
+                plugin: self.clone(),
+                vm: None,
+                external: Some(Box::new(External::new(e, self.clone(), ups, stream))),
+                id: 0,
+                upstreams: Box::default(),
+                calls: JoinSet::new(),
+            });
+        }
         let mut vm = self.take()?;
         let id = vm.next_context;
         vm.next_context = vm.next_context.wrapping_add(1).max(ROOT + 1);
@@ -610,6 +624,7 @@ impl Plugin {
         let mut s = Session {
             plugin: self.clone(),
             vm: Some(vm),
+            external: None,
             id,
             upstreams: self
                 .filter
@@ -633,6 +648,8 @@ impl Plugin {
 pub(crate) struct Session {
     plugin: Arc<Plugin>,
     vm: Option<Vm>,
+    /// The service that takes the instance's place.
+    external: Option<Box<External>>,
     id: u32,
     /// Indexed like the filter's clusters.
     upstreams: Box<[Arc<State>]>,
@@ -644,7 +661,16 @@ impl Session {
         self.plugin.fail_open
     }
 
+    /// The largest response body it takes now.
+    fn response_max(&self) -> Option<u64> {
+        let done = self.external.as_ref().is_some_and(|e| e.done);
+        self.plugin.response_body.filter(|_| !done)
+    }
+
     pub(crate) fn stream(&mut self) -> &mut Stream {
+        if let Some(e) = &mut self.external {
+            return &mut e.stream;
+        }
         &mut self
             .vm
             .as_mut()
@@ -744,6 +770,9 @@ impl Session {
     }
 
     pub(crate) async fn request_headers(&mut self, end: bool) -> Result<Step, Failed> {
+        if let Some(e) = &mut self.external {
+            return Ok(e.request_headers().await);
+        }
         self.stream().resumed = false;
         let n = self.stream().request_headers.len() as i32;
         let r = self.call(|vm, id| {
@@ -755,6 +784,9 @@ impl Session {
     }
 
     pub(crate) async fn request_body(&mut self) -> Result<Step, Failed> {
+        if let Some(e) = &mut self.external {
+            return Ok(e.request_body().await);
+        }
         self.stream().resumed = false;
         let n = self.stream().request_body.len() as i32;
         let r = self.call(|vm, id| match &vm.ex.request_body {
@@ -765,6 +797,9 @@ impl Session {
     }
 
     pub(crate) async fn response_headers(&mut self, end: bool) -> Result<Step, Failed> {
+        if let Some(e) = &mut self.external {
+            return Ok(e.response_headers().await);
+        }
         self.stream().resumed = false;
         let n = self.stream().response_headers.len() as i32;
         let r = self.call(|vm, id| {
@@ -776,6 +811,9 @@ impl Session {
     }
 
     pub(crate) async fn response_body(&mut self) -> Result<Step, Failed> {
+        if let Some(e) = &mut self.external {
+            return Ok(e.response_body().await);
+        }
         self.stream().resumed = false;
         let n = self.stream().response_body.len() as i32;
         let r = self.call(|vm, id| match &vm.ex.response_body {
@@ -786,6 +824,9 @@ impl Session {
     }
 
     async fn response_trailers(&mut self) -> Result<Step, Failed> {
+        if let Some(e) = &mut self.external {
+            return Ok(e.response_trailers().await);
+        }
         self.stream().resumed = false;
         let n = self.stream().response_trailers.len() as i32;
         let r = self.call(|vm, id| match &vm.ex.response_trailers {
@@ -797,6 +838,9 @@ impl Session {
 
     /// Ends the stream (log, done, delete) and returns the instance.
     pub(crate) fn close(mut self) {
+        if let Some(e) = self.external.take() {
+            return e.finish();
+        }
         let ex = self
             .vm
             .as_ref()
@@ -1750,14 +1794,18 @@ pub(crate) fn build(
     let mut plugins = |filters: &[WasmFilter], at: &dyn Fn() -> String| {
         let mut ps = Vec::with_capacity(filters.len());
         for (fi, f) in filters.iter().enumerate() {
-            let m = &rt.wasm_modules[f.module as usize];
+            let m = f
+                .external
+                .is_none()
+                .then(|| &rt.wasm_modules[f.module as usize]);
+            let sha = m.map_or([0; 32], |m| m.sha256);
             let key = WasmFilter {
                 module: 0,
                 ..f.clone()
             };
             let p = match made
                 .iter()
-                .find(|p| p.sha256 == m.sha256 && p.filter == key && p.broken.is_none())
+                .find(|p| p.sha256 == sha && p.filter == key && p.broken.is_none())
             {
                 Some(p) => p.clone(),
                 None => {
@@ -2065,10 +2113,15 @@ impl Conn {
 
     /// The largest response body a plugin of this request takes.
     pub(crate) fn wasm_body_max(&self) -> Option<u64> {
+        self.wasm.iter().filter_map(Session::response_max).max()
+    }
+
+    /// Whether an external processor must have the whole response body, also
+    /// that of a stream, as in Envoy.
+    pub(crate) fn external_body(&self) -> bool {
         self.wasm
             .iter()
-            .filter_map(|s| s.plugin.response_body)
-            .max()
+            .any(|s| s.external.is_some() && s.response_max().is_some())
     }
 
     /// Runs the route's proxy-wasm filters of `phase` on the request head
@@ -2086,6 +2139,7 @@ impl Conn {
         }
         self.wasm_req = None;
         let max = plugins().filter_map(|p| p.request_body).max();
+        let end = matches!(self.body, BodyLeft::None);
         let mut body = match max {
             Some(max) => self.peek_body(max).await?,
             None => None,
@@ -2107,8 +2161,15 @@ impl Conn {
             let given = body
                 .as_ref()
                 .is_some_and(|b| p.request_body.is_some_and(|m| b.len() as u64 <= m));
+            if p.filter.external.is_some() && p.request_body.is_some() && !given && !end {
+                self.x.req.keep_alive = false;
+                return Err(413);
+            }
             let r = match p.open(stream, upstreams) {
                 Ok(mut s) => {
+                    if let Some(e) = &mut s.external {
+                        (e.given, e.end) = (given, end);
+                    }
                     let r = match s.request_headers(!given).await {
                         Ok(Step::Continue) if given => s.request_body().await,
                         r => r,
@@ -2256,6 +2317,7 @@ impl Conn {
                 h.value.get(&self.ubuf.data).to_vec(),
             ));
         }
+        let end = matches!(self.resp.body, Body::None | Body::Length(0));
         let mut body = held.as_ref().map(|h| h.body.clone());
         let mut current = headers.clone();
         let mut meta = self.wasm.last_mut().and_then(|s| shared(s.stream()));
@@ -2263,12 +2325,20 @@ impl Conn {
         while i > 0 {
             i -= 1;
             let s = &mut self.wasm[i];
-            let max = s.plugin.response_body;
+            let max = s.response_max();
             let given = body
                 .as_ref()
                 .filter(|b| max.is_some_and(|m| b.len() as u64 <= m))
                 .cloned();
             let has_body = given.is_some();
+            if let Some(e) = &mut s.external {
+                if body.is_some() && max.is_some() && !has_body {
+                    eprintln!("ext_proc {}: the response body is too large", s.plugin.name);
+                    return Err(500);
+                }
+                // A HEAD's answer has a length but no body.
+                (e.given, e.end) = (has_body, end || max.is_some() && !has_body);
+            }
             let st = s.stream();
             st.response_body = given.unwrap_or_default();
             st.response_headers = std::mem::take(&mut current);
@@ -2319,6 +2389,18 @@ impl Conn {
         }
         for pairs in [&mut headers, &mut current] {
             set_lengths(pairs, &framing);
+        }
+        // Only between statuses that have a body, as it is framed already.
+        let now = current.iter().find(|(n, _)| n == b":status");
+        if let Some(now) = now
+            .and_then(|(_, v)| std::str::from_utf8(v).ok()?.parse::<u16>().ok())
+            .filter(|s| matches!(s, 200..=203 | 205..=303 | 305..=599))
+            && now != status
+            && self.x.err_status == 0
+            && !matches!(status, 204 | 304)
+        {
+            self.resp.status = now;
+            self.resp.reason = Default::default();
         }
         Ok((current != headers).then_some((headers, current)))
     }

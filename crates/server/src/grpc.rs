@@ -220,6 +220,23 @@ pub(crate) fn unframe(data: &[u8]) -> Option<&[u8]> {
     rest.get(4..4 + len)
 }
 
+/// The head of a call of `path` on target `i`.
+pub(crate) fn call_head(ups: &State, i: usize, path: &str) -> Option<Request<()>> {
+    let authority = if ups.host.is_empty() {
+        ups.pools()[i].addr.to_string()
+    } else {
+        ups.host.to_string()
+    };
+    let scheme = if ups.has_tls() { "https" } else { "http" };
+    Request::builder()
+        .method(http::Method::POST)
+        .uri(format!("{scheme}://{authority}{path}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .ok()
+}
+
 /// One unary call of `path` on target `i`: the response message, at most
 /// `max` bytes. `None` for a failed call or a status other than OK.
 pub(crate) async fn unary<R: prost::Message + Default>(
@@ -233,19 +250,7 @@ pub(crate) async fn unary<R: prost::Message + Default>(
     let mut send = connection(ups, i, connect_timeout, None, false, Default::default())
         .await
         .ok()?;
-    let authority = if ups.host.is_empty() {
-        ups.pools()[i].addr.to_string()
-    } else {
-        ups.host.to_string()
-    };
-    let scheme = if ups.has_tls() { "https" } else { "http" };
-    let head = Request::builder()
-        .method(http::Method::POST)
-        .uri(format!("{scheme}://{authority}{path}"))
-        .header("content-type", "application/grpc")
-        .header("te", "trailers")
-        .body(())
-        .ok()?;
+    let head = call_head(ups, i, path)?;
     let (resp, mut stream) = send.send_request(head, false).ok()?;
     stream.send_data(frame(req), true).ok()?;
     let resp = resp.await.ok()?;

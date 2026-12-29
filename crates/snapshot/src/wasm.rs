@@ -55,6 +55,43 @@ pub struct WasmFilter {
     /// What the plugin may call over HTTP: a name and an index into
     /// `Runtime::upstreams`.
     pub clusters: Box<[(Box<str>, u32)]>,
+    /// The service that takes the module's place.
+    pub external: Option<ExternalProcessor>,
+}
+
+/// An Envoy external processing service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternalProcessor {
+    /// Index into `Runtime::upstreams`.
+    pub upstream: u32,
+    pub request_headers: bool,
+    pub response_headers: bool,
+    pub response_trailers: bool,
+    /// When the service fails; `None`: 500, or 504 when it is late.
+    pub status_on_error: Option<u16>,
+}
+
+fn external(e: &ir::ExternalProcessor, upstreams: usize) -> Result<ExternalProcessor, Invalid> {
+    if e.upstream as usize >= upstreams {
+        return Err(("external.upstream".into(), "no such upstream".into()));
+    }
+    let status_on_error = match e.status_on_error {
+        0 => None,
+        s @ 400..=599 => Some(s as u16),
+        _ => {
+            return Err((
+                "external.status_on_error".into(),
+                "must be 400 to 599".into(),
+            ));
+        }
+    };
+    Ok(ExternalProcessor {
+        upstream: e.upstream,
+        request_headers: !e.skip_request_headers,
+        response_headers: !e.skip_response_headers,
+        response_trailers: e.response_trailers,
+        status_on_error,
+    })
 }
 
 pub(crate) fn module(m: &ir::WasmModule) -> Result<WasmModule, String> {
@@ -82,7 +119,8 @@ pub(crate) fn filter(
     modules: usize,
     upstreams: usize,
 ) -> Result<WasmFilter, Invalid> {
-    if f.module as usize >= modules {
+    let external = f.external.map(|e| external(&e, upstreams)).transpose()?;
+    if external.is_none() && f.module as usize >= modules {
         return Err(("module".into(), "no such wasm module".into()));
     }
     if let Some(i) = f
@@ -131,5 +169,6 @@ pub(crate) fn filter(
             .iter()
             .map(|c| (c.name.as_str().into(), c.upstream))
             .collect(),
+        external,
     })
 }

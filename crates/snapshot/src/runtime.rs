@@ -2159,6 +2159,12 @@ fn stream(
                     .iter()
                     .enumerate()
                     .map(|(i, f)| {
+                        if f.external.is_some() {
+                            return Err(err(
+                                format!("{at}.routes[{r}].wasm[{i}].external"),
+                                "does not apply to streams".into(),
+                            ));
+                        }
                         crate::wasm::filter(f, wasm_modules, upstreams)
                             .map_err(|(f, e)| err(format!("{at}.routes[{r}].wasm[{i}].{f}"), e))
                     })

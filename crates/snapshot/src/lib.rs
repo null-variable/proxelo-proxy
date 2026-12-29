@@ -63,7 +63,7 @@ pub use template::{
 pub use transcode::{
     Matched, Options as TranscodeOptions, Rule as TranscodeRule, StreamStyle, Transcoder,
 };
-pub use wasm::{WasmFilter, WasmModule, WasmPhase, hex};
+pub use wasm::{ExternalProcessor, WasmFilter, WasmModule, WasmPhase, hex};
 
 use prost::Message;
 use proxelo_api::snapshot::v1::{

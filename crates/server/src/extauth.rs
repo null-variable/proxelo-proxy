@@ -192,7 +192,7 @@ impl HeaderOption {
 }
 
 /// Whether the service may set or remove the header `name`.
-fn settable(name: &[u8]) -> bool {
+pub(crate) fn settable(name: &[u8]) -> bool {
     const KEPT: [&[u8]; 9] = [
         b"host",
         b"content-length",

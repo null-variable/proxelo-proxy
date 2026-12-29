@@ -1334,7 +1334,12 @@ impl Conn {
             Ok(w) => w,
             Err(st) => return (self.page(st).await, false),
         };
-        // A plugin may have changed the length.
+        // A plugin may have changed the status and the length.
+        let status = if self.x.err_status != 0 {
+            status
+        } else {
+            self.resp.status
+        };
         let mode = match (mode, self.resp.body) {
             (Mode::Length(_), Body::Length(n)) => Mode::Length(n),
             _ => mode,
@@ -1638,6 +1643,14 @@ impl Conn {
                 .eq_ignore_ascii_case(b"content-type")
                 && (starts(b"text/event-stream") || starts(b"application/grpc"))
         });
+        let whole = self.external_body();
+        let over = || {
+            if whole {
+                eprintln!("ext_proc: the response body is too large");
+                return Err(500);
+            }
+            Ok(None)
+        };
         let unread = self.x.drop_upstream_body
             || self
                 .fill
@@ -1645,8 +1658,8 @@ impl Conn {
                 .is_some_and(|f| f.head_only || f.silent);
         match mode {
             Mode::None | Mode::Length(0) => return Ok(None),
-            Mode::Length(n) if n > max => return Ok(None),
-            _ if stream || unread => return Ok(None),
+            _ if unread || (stream && !whole) => return Ok(None),
+            Mode::Length(n) if n > max => return over(),
             _ => {}
         }
         let max = usize::try_from(max).unwrap_or(usize::MAX);
@@ -1687,7 +1700,7 @@ impl Conn {
                 }
             };
             if held.body.len() > max || held.trailer.len() > HEAD_BUF || held.end - head > most {
-                return Ok(None);
+                return over();
             }
             if done {
                 return Ok(Some(held));
