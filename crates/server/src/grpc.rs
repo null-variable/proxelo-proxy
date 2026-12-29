@@ -311,9 +311,7 @@ impl Conn {
         // nginx grpc_pass passes the upstream's trailers (grpc-status).
         self.x.pass_trailers = true;
         let ups = &active.upstreams[p.upstream as usize];
-        let Some(_admitted) = ups.admit() else {
-            return Err(503);
-        };
+        let _admitted = ups.admit()?;
         let mut choice = Choice {
             prefer: self.sticky(active, p.upstream),
             ..Default::default()

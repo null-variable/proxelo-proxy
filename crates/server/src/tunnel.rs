@@ -28,9 +28,7 @@ impl Conn {
                 .await?;
         crate::proxy::balancing_key(&mut self.x, &active.rt.upstreams[upstream as usize]);
         let local = crate::edits::bind(&mut self.x, route.edits.as_deref());
-        let Some(_admitted) = ups.admit() else {
-            return Err(503);
-        };
+        let _admitted = ups.admit()?;
         let mut choice = Choice::default();
         let (mut tries, first, mut status) = (0u32, Instant::now(), 502);
         let (mut up, mut picked) = loop {

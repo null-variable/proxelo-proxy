@@ -667,9 +667,7 @@ impl Conn {
         // Not while proxy_store saves the response.
         self.x.force_ranges = p.force_ranges && !crate::proxy::stores(route);
         let ups = &active.upstreams[p.upstream as usize];
-        let Some(_admitted) = ups.admit() else {
-            return Err(503);
-        };
+        let _admitted = ups.admit()?;
         let replayable =
             streamed.is_none() && (p.next.non_idempotent || idempotent(self.x.req.method));
         let mut choice = Choice {
@@ -834,9 +832,7 @@ impl Conn {
 
         let p = &m.proxy;
         let ups = &active.upstreams[p.upstream as usize];
-        let Some(_admitted) = ups.admit() else {
-            return Err(503);
-        };
+        let _admitted = ups.admit()?;
         let mut choice = Choice {
             prefer: self.sticky(active, p.upstream),
             ..Default::default()

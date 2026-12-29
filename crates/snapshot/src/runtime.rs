@@ -1354,6 +1354,10 @@ pub struct Adaptive {
     pub min_limit: u32,
     pub max_limit: u32,
     pub tolerance_percent: u32,
+    /// The latency compared with, instead of the lowest one seen.
+    pub fixed_min_rtt: Option<Duration>,
+    /// Of a request over the limit.
+    pub status: u16,
 }
 
 /// Envoy outlier detection by errors in a row (0: not counted) and by
@@ -1402,6 +1406,10 @@ fn adaptive(a: &ir::AdaptiveConcurrency, at: &str) -> Result<Adaptive, BuildErro
     if min_limit > max_limit {
         return Err(bad("min_limit", "must not exceed max_limit"));
     }
+    let status = or(a.status, 503);
+    if !(400..=599).contains(&status) {
+        return Err(bad("status", "must be 400 to 599"));
+    }
     Ok(Adaptive {
         interval: ms(a.interval_ms, Duration::from_millis(100)),
         min_rtt_window: ms(a.min_rtt_window_ms, Duration::from_secs(30)),
@@ -1409,6 +1417,9 @@ fn adaptive(a: &ir::AdaptiveConcurrency, at: &str) -> Result<Adaptive, BuildErro
         min_limit,
         max_limit,
         tolerance_percent: or(a.tolerance_percent, 10),
+        fixed_min_rtt: (a.fixed_min_rtt_ms != 0)
+            .then(|| Duration::from_millis(a.fixed_min_rtt_ms.into())),
+        status: status as u16,
     })
 }
 

@@ -172,9 +172,7 @@ impl Conn {
         let (upstream, ups) =
             crate::dynamic::upstream(active, &mut self.x, p.upstream, p.target.as_deref(), true)
                 .await?;
-        let Some(_admitted) = ups.admit() else {
-            return Err(503);
-        };
+        let _admitted = ups.admit()?;
         let started = Instant::now();
         let mut choice = Choice {
             prefer: self.sticky(active, upstream),

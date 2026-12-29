@@ -280,6 +280,8 @@ pub(crate) enum Outcome {
 /// Latencies that adaptive concurrency learns from, in microseconds.
 #[derive(Default)]
 struct Gradient {
+    /// The settings all of this was learned under.
+    settings: Option<Adaptive>,
     /// The interval's latencies.
     samples: Vec<u32>,
     interval_start: Option<Instant>,
@@ -322,12 +324,28 @@ impl Drop for Admitted {
 }
 
 impl Load {
+    /// Starts learning anew when the settings are not those of before a
+    /// reload: a latency or limit learned under others says nothing now.
+    fn adapt(&self, a: Option<Adaptive>) {
+        let mut g = self.gradient.lock().unwrap_or_else(|e| e.into_inner());
+        if g.settings != a {
+            *g = Gradient {
+                settings: a,
+                ..Gradient::default()
+            };
+            self.adaptive_limit.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Records a request's latency and, once an interval is over, moves
     /// the adaptive limit.
     fn learn(&self, a: &Adaptive, took: Duration) {
         let now = Instant::now();
         let us = took.as_micros().min(u128::from(u32::MAX)) as u32;
         let mut g = self.gradient.lock().unwrap_or_else(|e| e.into_inner());
+        if g.settings.as_ref() != Some(a) {
+            return; // Admitted before a reload changed them.
+        }
         if g.window_start.is_none_or(|w| now - w >= a.min_rtt_window) {
             g.window_start = Some(now);
             g.min_rtt = us;
@@ -339,7 +357,9 @@ impl Load {
             return;
         }
         let limit = self.limit_now(a);
-        let min_rtt = g.min_rtt;
+        let min_rtt = a.fixed_min_rtt.map_or(g.min_rtt, |d| {
+            d.as_micros().min(u128::from(u32::MAX)) as u32
+        });
         let mut samples = std::mem::take(&mut g.samples);
         let next = next_limit(a, limit, min_rtt, &mut samples);
         samples.clear();
@@ -668,6 +688,7 @@ impl State {
         // nginx does not track the health of a single server.
         let single = targets.len() == 1;
         let load = reuse.loads.get(&up.id).cloned().unwrap_or_default();
+        load.adapt(up.circuit.as_ref().and_then(|c| c.adaptive));
         Ok(Self {
             id: up.id.clone(),
             sessions,
@@ -730,21 +751,27 @@ impl State {
         &self.load
     }
 
-    /// Admits a request under max_requests; `None`: the circuit is open and
-    /// the request gets 503.
-    pub fn admit(&self) -> Option<Admitted> {
+    /// Admits a request under max_requests and the adaptive limit, or says
+    /// what status it gets instead.
+    pub fn admit(&self) -> Result<Admitted, u16> {
         let Some(c) = self.circuit else {
-            return Some(Admitted(None));
+            return Ok(Admitted(None));
         };
         // A retry budget counts the requests even without max_requests.
         let n = self.load.requests.fetch_add(1, Ordering::Relaxed);
-        let adaptive = c.adaptive.map(|a| self.load.limit_now(&a));
-        if (c.max_requests != 0 && n >= c.max_requests) || adaptive.is_some_and(|l| n >= l) {
+        let refused = if c.max_requests != 0 && n >= c.max_requests {
+            Some(503)
+        } else {
+            c.adaptive
+                .filter(|a| n >= self.load.limit_now(a))
+                .map(|a| a.status)
+        };
+        if let Some(status) = refused {
             self.load.requests.fetch_sub(1, Ordering::Relaxed);
             self.load.open.fetch_add(1, Ordering::Relaxed);
-            return None;
+            return Err(status);
         }
-        Some(Admitted(Some((
+        Ok(Admitted(Some((
             self.load.clone(),
             c.adaptive.map(|a| (a, Instant::now())),
         ))))
@@ -2501,6 +2528,8 @@ mod tests {
             min_limit: 3,
             max_limit: 1000,
             tolerance_percent: 10,
+            fixed_min_rtt: None,
+            status: 503,
         }
     }
 
@@ -2542,7 +2571,7 @@ mod tests {
         let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
         // Until the first interval ends: 100 within the bounds.
         let held: Vec<_> = (0..5).map(|_| s.admit().unwrap()).collect();
-        assert!(s.admit().is_none());
+        assert!(s.admit().is_err());
         assert_eq!(s.load().open.load(Ordering::Relaxed), 1);
         drop(held);
         // Fast requests over an interval keep it at max_limit.
@@ -2551,6 +2580,71 @@ mod tests {
             drop(s.admit().unwrap());
         }
         assert_eq!(s.load().adaptive_limit.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn adaptive_limit_with_a_fixed_latency() {
+        let mut up = upstream(&[1], Balancing::RoundRobin);
+        up.circuit = Some(Circuit {
+            max_requests: 0,
+            max_retries: 0,
+            retry_budget: None,
+            adaptive: Some(Adaptive {
+                interval: Duration::from_millis(5),
+                min_limit: 1,
+                fixed_min_rtt: Some(Duration::from_millis(1)),
+                status: 429,
+                ..adaptive()
+            }),
+        });
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        // Always as slow, but far from the fixed latency: down to the limit
+        // that half of it plus its root stays at, 2.
+        for _ in 0..12 {
+            let a = s.admit().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            drop(a);
+        }
+        let n = s.load().adaptive_limit.load(Ordering::Relaxed);
+        assert!((1..=4).contains(&n), "{n}");
+        let _held: Vec<_> = (0..n).map(|_| s.admit().unwrap()).collect();
+        assert_eq!(s.admit().err(), Some(429));
+    }
+
+    #[test]
+    fn adaptive_limit_starts_anew_with_other_settings() {
+        let mut up = upstream(&[1], Balancing::RoundRobin);
+        let mut circuit = |a: Adaptive, reuse: &Reuse| {
+            up.circuit = Some(Circuit {
+                max_requests: 0,
+                max_retries: 0,
+                retry_budget: None,
+                adaptive: Some(a),
+            });
+            State::new(&up, 1, reuse, &[]).unwrap()
+        };
+        let a = adaptive();
+        let s = circuit(a, &Reuse::default());
+        let limit = |s: &State| s.load().adaptive_limit.load(Ordering::Relaxed);
+        s.load().adaptive_limit.store(7, Ordering::Relaxed);
+        let mut reuse = Reuse::default();
+        reuse.loads.insert(s.id.clone(), s.load().clone());
+        // The same settings keep it over a reload.
+        let same = circuit(a, &reuse);
+        assert_eq!(limit(&same), 7);
+        let before = same.admit().unwrap();
+        let other = circuit(
+            Adaptive {
+                interval: Duration::from_nanos(1),
+                ..a
+            },
+            &reuse,
+        );
+        assert_eq!(limit(&other), 0);
+        // Of the old settings, so nothing to learn from.
+        drop(before);
+        assert!(other.load().gradient.lock().unwrap().samples.is_empty());
+        assert_eq!(other.load().requests.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -2592,10 +2686,10 @@ mod tests {
         let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
         let a = s.admit().unwrap();
         let b = s.admit().unwrap();
-        assert!(s.admit().is_none());
+        assert!(s.admit().is_err());
         assert_eq!(s.load().open.load(Ordering::Relaxed), 1);
         drop(a);
-        assert!(s.admit().is_some());
+        assert!(s.admit().is_ok());
         drop(b);
         let r = s.admit_retry().unwrap();
         assert!(s.admit_retry().is_none());
