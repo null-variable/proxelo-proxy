@@ -2,24 +2,36 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    open-pull-requests-limit: 2
     schedule:
       interval: weekly
+      day: thursday
+      time: "01:15"
     groups:
       actions:
         update-types: [minor, patch]
 
   - package-ecosystem: cargo
     directories: ['/', '/fuzz']
+    open-pull-requests-limit: 2
     schedule:
       interval: weekly
+      day: thursday
+      time: "03:15"
     groups:
+      # The transport must implement the same h3 traits as the server.
+      http3:
+        patterns: [h3, h3-quinn]
       rust:
         update-types: [minor, patch]
 
   - package-ecosystem: docker
     directory: /
+    open-pull-requests-limit: 2
     schedule:
       interval: weekly
+      day: thursday
+      time: "05:15"
     groups:
       images:
         update-types: [minor, patch]

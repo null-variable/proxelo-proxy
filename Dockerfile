@@ -30,7 +30,8 @@ COPY --from=openssl /out/usr/local/ /usr/local/
 ENV OPENSSL_DIR=/usr/local
 ARG FEATURES="jemalloc"
 WORKDIR /src
-COPY . .
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
 # Link OpenSSL, libgd and libxslt dynamically, as on glibc.
 ENV RUSTFLAGS="-C target-feature=-crt-static"
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
