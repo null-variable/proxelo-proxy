@@ -134,8 +134,10 @@ fn http_service(answer: fn(&[u8]) -> Vec<u8>) -> (SocketAddr, Seen) {
         for s in l.incoming() {
             let mut s = s.unwrap();
             let req = read_request(&mut s);
-            let _ = s.write_all(&answer(&req));
+            let response = answer(&req);
+            // The client may inspect the log as soon as it sees the response.
             log.lock().unwrap().push(req);
+            let _ = s.write_all(&response);
         }
     });
     (addr, seen)
