@@ -262,6 +262,8 @@ pub(crate) struct Exchange {
     pub conn_started: Instant,
     /// Adjacent slashes in the path stay (merge_slashes off).
     pub keep_slashes: bool,
+    /// How the request target is rewritten before anything reads it.
+    pub target_rules: proxelo_http1::TargetRules,
     /// The snapshot answering the request, for its subrequests. `None`
     /// between requests and in the simulator.
     pub active: Option<std::sync::Arc<crate::Active>>,
@@ -457,6 +459,7 @@ impl Exchange {
             server_name: Vec::new(),
             conn_started: now,
             keep_slashes: false,
+            target_rules: proxelo_http1::TargetRules::default(),
             active: None,
             paged: false,
             ssi: None,
@@ -596,6 +599,7 @@ impl Exchange {
             Some(h) => host_key(h.get(&self.head), &mut self.host),
             None => self.host.clear(),
         }
+        self.rewrite_target()?;
         if normalize_path_with(
             self.req.path.get(&self.head),
             &mut self.path,
@@ -610,6 +614,29 @@ impl Exchange {
         if let Some(q) = target.iter().position(|&c| c == b'?') {
             self.args.extend_from_slice(&target[q + 1..]);
         }
+        Ok(())
+    }
+
+    /// Applies the target rules, for the upstream to get the path that was
+    /// matched. The rewritten target is added to `head`.
+    fn rewrite_target(&mut self) -> Result<(), u16> {
+        let raw = self.req.path.get(&self.head);
+        if self.target_rules == proxelo_http1::TargetRules::default() || !raw.starts_with(b"/") {
+            return Ok(());
+        }
+        let mut path = Vec::with_capacity(raw.len());
+        proxelo_http1::normalize_target(raw, &mut path, self.target_rules).map_err(|_| 400u16)?;
+        if path == raw {
+            return Ok(());
+        }
+        let (start, end) = (self.head.len(), path.len());
+        let target = self.req.target.get(&self.head);
+        if let Some(q) = target.iter().position(|&c| c == b'?') {
+            path.extend_from_slice(&target[q..]);
+        }
+        self.head.extend_from_slice(&path);
+        self.req.target = proxelo_http1::Span::new(start, self.head.len());
+        self.req.path = proxelo_http1::Span::new(start, start + end);
         Ok(())
     }
 

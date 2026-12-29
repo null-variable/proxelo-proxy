@@ -30,6 +30,12 @@ pub struct RequestHead {
     pub strict_names: bool,
     /// merge_slashes off.
     pub keep_slashes: bool,
+    /// The request target itself has dot segments resolved, as in Envoy.
+    pub normalize_path: bool,
+    /// Runs of slashes in the request target become one.
+    pub merge_target_slashes: bool,
+    /// %2F and %5C in the request target are decoded first.
+    pub unescape_slashes: bool,
 }
 
 impl Default for RequestHead {
@@ -44,6 +50,9 @@ impl Default for RequestHead {
             token_names: false,
             strict_names: false,
             keep_slashes: false,
+            normalize_path: false,
+            merge_target_slashes: false,
+            unescape_slashes: false,
         }
     }
 }
@@ -65,6 +74,9 @@ impl RequestHead {
             token_names: h.token_names,
             strict_names: h.strict_names,
             keep_slashes: h.keep_slashes,
+            normalize_path: h.normalize_path,
+            merge_target_slashes: h.merge_target_slashes,
+            unescape_slashes: h.unescape_slashes,
         }
     }
 }

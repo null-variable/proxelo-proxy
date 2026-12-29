@@ -14,7 +14,7 @@ mod path;
 
 pub use chunked::ChunkedDecoder;
 pub use date::{DATE_LEN, http_date};
-pub use path::{normalize_path, normalize_path_with};
+pub use path::{TargetRules, normalize_path, normalize_path_with, normalize_target};
 
 use memchr::memchr;
 

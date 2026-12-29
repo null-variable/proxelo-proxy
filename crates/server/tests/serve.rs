@@ -3604,6 +3604,54 @@ fn connection_rates_and_authorizations_by_destination() {
 
 /// The site of a connection's destination may read heads its own way.
 #[test]
+fn rewritten_targets() {
+    let mut snap = snapshot(vec![], vec![]);
+    snap.listeners[0].head = Some(ir::RequestHead {
+        normalize_path: true,
+        keep_slashes: true,
+        ..Default::default()
+    });
+    snap.sites = vec![Site {
+        listeners: vec![0],
+        r#return: Some(ir::ReturnAction {
+            status: 200,
+            text: "[$request_uri $uri $args]".into(),
+        }),
+        ..Default::default()
+    }];
+    let ask = |addr, target: &str| {
+        let mut s = client(addr);
+        let req = format!("GET {target} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut got = String::new();
+        s.read_to_string(&mut got).unwrap();
+        got
+    };
+    let (_, addr) = start(&snap);
+    for (target, want) in [
+        ("/a/../b%20c?x=/../y", "[/b%20c?x=/../y /b c x=/../y]"),
+        ("/a//b", "[/a//b /a//b ]"),
+        ("/../a", "[/a /a ]"),
+        ("http://a/x/./y?z", "[/x/y?z /x/y z]"),
+    ] {
+        let got = ask(addr, target);
+        assert!(got.ends_with(want), "{target}: {got}");
+    }
+    assert!(ask(addr, "/a%00").starts_with("HTTP/1.1 400"));
+
+    snap.listeners[0].head = Some(ir::RequestHead {
+        normalize_path: true,
+        merge_target_slashes: true,
+        unescape_slashes: true,
+        ..Default::default()
+    });
+    snap.listeners[0].address = common::free_addr().to_string();
+    let (_, addr) = start(&snap);
+    let got = ask(addr, "/a%2F/b?c//d");
+    assert!(got.ends_with("[/a/b?c//d /a/b c//d]"), "{got}");
+}
+
+#[test]
 fn heads_by_destination() {
     let up = TcpListener::bind("127.0.0.1:0").unwrap();
     let up_addr = up.local_addr().unwrap();

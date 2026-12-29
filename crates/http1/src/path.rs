@@ -83,6 +83,113 @@ fn resolve_dots(out: &mut Vec<u8>) -> Result<bool, Error> {
     Ok(false)
 }
 
+/// What [`normalize_target`] does to a request target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TargetRules {
+    /// Resolve dot segments, turn `\` into `/` and escape what a path must
+    /// not have. Other escapes stay as sent.
+    pub normalize: bool,
+    /// Make runs of slashes one.
+    pub merge_slashes: bool,
+    /// Decode `%2F` and `%5C` first.
+    pub unescape_slashes: bool,
+}
+
+/// Rewrites the path `raw`, without its query, into `out` as Envoy does
+/// before it routes: escapes stay, so the upstream can be sent the result.
+/// Unlike nginx, `..` above the root is dropped. `%00` is an error.
+pub fn normalize_target(raw: &[u8], out: &mut Vec<u8>, rules: TargetRules) -> Result<(), Error> {
+    out.clear();
+    if rules.unescape_slashes {
+        let mut i = 0;
+        while i < raw.len() {
+            let c = match raw.get(i..i + 3) {
+                Some([b'%', b'2', b'F' | b'f']) => b'/',
+                Some([b'%', b'5', b'C' | b'c']) => b'\\',
+                _ => {
+                    out.push(raw[i]);
+                    i += 1;
+                    continue;
+                }
+            };
+            out.push(c);
+            i += 3;
+        }
+    } else {
+        out.extend_from_slice(raw);
+    }
+    if rules.normalize {
+        let path = std::mem::take(out);
+        canonical(&path, out)?;
+    }
+    if rules.merge_slashes {
+        out.dedup_by(|a, b| *a == b'/' && *b == b'/');
+    }
+    Ok(())
+}
+
+fn canonical(path: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+    // The length of a dot at `i`, plain or escaped; 0 for none.
+    let dot = |i: usize| match path.get(i..) {
+        Some([b'.', ..]) => 1,
+        Some([b'%', b'2', b'E' | b'e', ..]) => 3,
+        _ => 0,
+    };
+    let slash = |i: usize| matches!(path.get(i), Some(b'/' | b'\\'));
+    // Where a dot segment that ends at `i` leads on, if one does: past its
+    // parameters, which only `/` ends, and its slash.
+    let after = |i: usize| match path.get(i) {
+        None => Some(i),
+        Some(b';') => Some(
+            path[i..]
+                .iter()
+                .position(|&c| c == b'/')
+                .map_or(path.len(), |n| i + n + 1),
+        ),
+        Some(_) => slash(i).then_some(i + 1),
+    };
+    let mut i = 0;
+    while i < path.len() {
+        let one = dot(i);
+        if one > 0 && out.last() == Some(&b'/') {
+            if let Some(next) = after(i + one) {
+                i = next;
+                continue;
+            }
+            let two = dot(i + one);
+            if two > 0
+                && let Some(next) = after(i + one + two)
+            {
+                if out.len() > 1 {
+                    out.pop();
+                    let up = out.iter().rposition(|&c| c == b'/').map_or(0, |n| n + 1);
+                    out.truncate(up);
+                }
+                i = next;
+                continue;
+            }
+        }
+        if one > 0 {
+            out.push(b'.');
+            i += one;
+            continue;
+        }
+        let c = path[i];
+        i += 1;
+        match c {
+            0 => return Err(Error::BadRequest),
+            b'\\' => out.push(b'/'),
+            b'%' if path[i..].starts_with(b"00") => return Err(Error::BadRequest),
+            0x01..=b' ' | b'"' | b'#' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{'..=b'}' | 0x7f.. => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.extend([b'%', HEX[usize::from(c >> 4)], HEX[usize::from(c & 15)]]);
+            }
+            _ => out.push(c),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +217,55 @@ mod tests {
         ] {
             assert_eq!(norm(raw).as_deref(), Ok(want), "{raw}");
         }
+    }
+
+    // Mostly from Envoy's path_utility_test.cc.
+    #[test]
+    fn normalizes_targets() {
+        let run = |raw: &str, normalize, merge_slashes, unescape_slashes| {
+            let rules = TargetRules {
+                normalize,
+                merge_slashes,
+                unescape_slashes,
+            };
+            let mut out = Vec::new();
+            normalize_target(raw.as_bytes(), &mut out, rules)
+                .map(|()| String::from_utf8(out).unwrap())
+        };
+        for (raw, want) in [
+            ("/xyz", "/xyz"),
+            ("/a/b/../c", "/a/c"),
+            ("/a/b/./c", "/a/b/c"),
+            ("/a/b/../../../../c", "/c"),
+            ("/a/..\\c", "/c"),
+            ("/a\\b", "/a/b"),
+            ("/%c0%af", "/%c0%af"),
+            ("/%5c%25", "/%5c%25"),
+            ("/a/b/%2E%2e/c", "/a/c"),
+            ("/a/%2F%2f/c", "/a/%2F%2f/c"),
+            ("/a//b", "/a//b"),
+            ("/a//../b", "/a/b"),
+            ("/a/.b/..c/d.", "/a/.b/..c/d."),
+            ("/a/..", "/"),
+            ("/a/.", "/a/"),
+            ("/%61%zz|", "/%61%zz%7C"),
+            ("/xyz/..;foo=bar/abc", "/abc"),
+            ("/xyz/..;foo=bar", "/"),
+            ("/xyz/.;foo=bar/abc", "/xyz/abc"),
+            ("/xyz/..;foo=bar/.;v1=2,v2=3/abc", "/abc"),
+            ("/..;foo=bar/abc/.;mmm", "/abc/"),
+            ("/xyz/..;foo=bar/.;fff=zzz/remain;blah", "/remain;blah"),
+        ] {
+            assert_eq!(run(raw, true, false, false).as_deref(), Ok(want), "{raw}");
+        }
+        for raw in ["/xyz/.%00../abc", "/xyz/AAAAA%%0000/abc"] {
+            assert!(run(raw, true, false, false).is_err(), "{raw}");
+        }
+        let all = |raw| run(raw, true, true, true).unwrap();
+        assert_eq!(all("/a%2f/b"), "/a/b");
+        assert_eq!(all("/a%5C..%2Fb///c//"), "/b/c/");
+        assert_eq!(run("//a///b/", false, true, false).unwrap(), "/a/b/");
+        assert_eq!(run("/a/../b%5c", false, false, true).unwrap(), "/a/../b\\");
     }
 
     #[test]
