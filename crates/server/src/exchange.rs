@@ -273,6 +273,13 @@ pub(crate) struct Exchange {
     /// The response is a generated error page (nginx without
     /// `r->request_output`).
     pub paged: bool,
+    /// Changes to the responses the proxy makes itself, once the site is
+    /// known; not for subrequests.
+    pub local_replies: Option<std::sync::Arc<proxelo_snapshot::LocalReplies>>,
+    /// The status before they changed it, 0 for none.
+    pub local_from: u16,
+    /// `$local_reply_body`.
+    pub local_body: Vec<u8>,
     /// ssi variables and blocks of the main request, shared with its
     /// subrequests.
     pub ssi: Option<crate::ssi::SharedRef>,
@@ -486,6 +493,9 @@ impl Exchange {
             host_rules: proxelo_snapshot::HostRules::default(),
             active: None,
             paged: false,
+            local_replies: None,
+            local_from: 0,
+            local_body: Vec::new(),
             ssi: None,
             pipelined: false,
             complete: false,
@@ -616,6 +626,8 @@ impl Exchange {
         self.filter_failed = false;
         self.filter_close = false;
         self.paged = false;
+        self.local_replies = None;
+        self.local_from = 0;
         if !self.is_sub() {
             self.ssi = None;
         }

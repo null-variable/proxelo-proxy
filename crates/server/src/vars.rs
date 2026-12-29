@@ -73,7 +73,10 @@ pub(crate) fn expand_into(x: &mut Exchange, t: &Template, out: &mut Vec<u8>, log
         part(x, p, out);
         if let Some(mode) = log {
             if out.len() == start {
-                out.push(b'-');
+                // An empty body is a value too.
+                if !matches!(p, Part::Var(Var::LocalReplyBody)) {
+                    out.push(b'-');
+                }
             } else {
                 escape(out, start, mode);
             }
@@ -394,6 +397,7 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         Var::BodyBytesSent => push_u64(out, x.sent.body_bytes),
         Var::Connection => push_u64(out, x.conn_id),
         Var::ConnectionRequests => push_u64(out, x.requests),
+        Var::LocalReplyBody => out.extend_from_slice(&x.local_body),
         Var::InvalidReferer => {
             if let Some(r) = x.http.referers.clone()
                 && r.invalid(x.request_header(b"referer")).unwrap_or(true)
