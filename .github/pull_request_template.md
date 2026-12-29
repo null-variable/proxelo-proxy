@@ -1,3 +1,5 @@
+Use a `feat/<name>`, `fix/<name>`, or `chore/<name>` branch. Group related commits into one PR. Do not open a separate PR for each small change.
+
 ## Change
 
 <!-- Describe the affected traffic or snapshot behavior, including the before and after results. -->
