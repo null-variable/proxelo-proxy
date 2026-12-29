@@ -3,6 +3,8 @@ name: release-please
 # Prepare a PR only. Coordinate the same version with proxelo and publish
 # the proxy tag first so the control plane image can build from it.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -18,6 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check the last release and clear its pending label
+        id: baseline
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -28,6 +31,11 @@ jobs:
           latest=$(gh api --paginate "$repo/tags?per_page=100" --jq '.[].name' |
             grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
           if [[ "v$version" != "$latest" ]]; then
+            # A merged release PR advances the manifest before its tag is pushed.
+            if [[ "$GITHUB_EVENT_NAME" == push ]] && printf '%s\n' "$latest" "v$version" | sort -VC; then
+              echo "::notice::Waiting for tag v$version before preparing the next release."
+              exit 0
+            fi
             echo "::error::Manifest v$version differs from latest tag $latest. Reconcile them before preparing another release."
             exit 1
           fi
@@ -39,8 +47,10 @@ jobs:
           if [[ -n "$pr" ]]; then
             gh api --method DELETE "$repo/issues/$pr/labels/autorelease%3A%20pending"
           fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        if: steps.baseline.outputs.ready == 'true'
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           skip-github-release: true
