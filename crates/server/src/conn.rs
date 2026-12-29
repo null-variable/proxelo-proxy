@@ -412,6 +412,7 @@ impl Conn {
                 let to = self.x.proxy.as_ref();
                 self.head = now.rt.head(l, to.map(|h| (h.dst, h.source_namespace())));
                 self.x.keep_slashes = self.head.keep_slashes;
+                self.x.generate_request_id = self.head.generate_request_id;
                 self.x.target_rules = proxelo_http1::TargetRules {
                     normalize: self.head.normalize_path,
                     merge_slashes: self.head.merge_target_slashes,

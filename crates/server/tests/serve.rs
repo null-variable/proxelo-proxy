@@ -3652,6 +3652,36 @@ fn rewritten_targets() {
 }
 
 #[test]
+fn generated_request_ids() {
+    let mut snap = snapshot(vec![], vec![]);
+    snap.listeners[0].head = Some(ir::RequestHead {
+        generate_request_id: true,
+        ..Default::default()
+    });
+    snap.sites = vec![Site {
+        listeners: vec![0],
+        r#return: Some(ir::ReturnAction {
+            status: 200,
+            text: "$http_x_request_id".into(),
+        }),
+        ..Default::default()
+    }];
+    let (_, addr) = start(&snap);
+    let mut s = client(addr);
+    let mut ask = |more: &str| {
+        write!(s, "GET / HTTP/1.1\r\nHost: a\r\n{more}\r\n").unwrap();
+        String::from_utf8(read_response(&mut s).1).unwrap()
+    };
+    let (one, two) = (ask(""), ask(""));
+    assert_ne!(one, two);
+    let parts: Vec<_> = one.split('-').map(str::len).collect();
+    assert_eq!(parts, [8, 4, 4, 4, 12], "{one}");
+    assert_eq!(one.as_bytes()[14], b'4', "{one}");
+    assert!(b"89ab".contains(&one.as_bytes()[19]), "{one}");
+    assert_eq!(ask("X-Request-ID: mine\r\n"), "mine");
+}
+
+#[test]
 fn heads_by_destination() {
     let up = TcpListener::bind("127.0.0.1:0").unwrap();
     let up_addr = up.local_addr().unwrap();

@@ -264,6 +264,8 @@ pub(crate) struct Exchange {
     pub keep_slashes: bool,
     /// How the request target is rewritten before anything reads it.
     pub target_rules: proxelo_http1::TargetRules,
+    /// A request without an X-Request-Id gets one.
+    pub generate_request_id: bool,
     /// The snapshot answering the request, for its subrequests. `None`
     /// between requests and in the simulator.
     pub active: Option<std::sync::Arc<crate::Active>>,
@@ -460,6 +462,7 @@ impl Exchange {
             conn_started: now,
             keep_slashes: false,
             target_rules: proxelo_http1::TargetRules::default(),
+            generate_request_id: false,
             active: None,
             paged: false,
             ssi: None,
@@ -600,6 +603,7 @@ impl Exchange {
             None => self.host.clear(),
         }
         self.rewrite_target()?;
+        self.add_request_id();
         if normalize_path_with(
             self.req.path.get(&self.head),
             &mut self.path,
@@ -615,6 +619,24 @@ impl Exchange {
             self.args.extend_from_slice(&target[q + 1..]);
         }
         Ok(())
+    }
+
+    /// Adds an X-Request-Id to a request without one: `$request_id` as a
+    /// random UUID.
+    fn add_request_id(&mut self) {
+        if !self.generate_request_id
+            || self.is_sub()
+            || self.head.is_empty()
+            || self.request_header(b"x-request-id").is_some()
+        {
+            return;
+        }
+        let mut id = *self.request_id();
+        // Version 4, variant 1.
+        id[12] = b'4';
+        id[16] = b"89ab"[usize::from(id[16] & 3)];
+        let id = [&id[..8], &id[8..12], &id[12..16], &id[16..20], &id[20..]].join(&b'-');
+        self.req.headers.push(&mut self.head, b"x-request-id", &id);
     }
 
     /// Applies the target rules, for the upstream to get the path that was

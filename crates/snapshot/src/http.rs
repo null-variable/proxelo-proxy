@@ -36,6 +36,8 @@ pub struct RequestHead {
     pub merge_target_slashes: bool,
     /// %2F and %5C in the request target are decoded first.
     pub unescape_slashes: bool,
+    /// A request without an X-Request-Id gets one.
+    pub generate_request_id: bool,
 }
 
 impl Default for RequestHead {
@@ -53,6 +55,7 @@ impl Default for RequestHead {
             normalize_path: false,
             merge_target_slashes: false,
             unescape_slashes: false,
+            generate_request_id: false,
         }
     }
 }
@@ -77,6 +80,7 @@ impl RequestHead {
             normalize_path: h.normalize_path,
             merge_target_slashes: h.merge_target_slashes,
             unescape_slashes: h.unescape_slashes,
+            generate_request_id: h.generate_request_id,
         }
     }
 }
