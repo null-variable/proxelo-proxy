@@ -6,7 +6,8 @@
 //! section carries the gRPC trailers, so the HTTP/2 front end can send them
 //! as trailers again. gRPC-Web requests are translated on the way
 //! ([`crate::grpcweb`]), and so are HTTP requests with JSON
-//! ([`crate::transcode`]).
+//! ([`crate::transcode`]). A call over HTTP/1.x may get its trailers as
+//! headers ([`Bridge`]).
 
 use std::io;
 use std::pin::Pin;
@@ -42,6 +43,33 @@ struct Chunked<'a> {
     lines: Option<Lines<'a>>,
     /// grpc-status of the trailers.
     status: Option<u32>,
+}
+
+/// A gRPC call made over HTTP/1.x, answered in one piece.
+#[derive(Clone, Copy)]
+struct Bridge {
+    /// The bodies are messages without their gRPC frame.
+    bare: bool,
+    ignore_query: bool,
+}
+
+impl Bridge {
+    fn of(p: &Proxy, x: &crate::exchange::Exchange) -> Option<Self> {
+        let conf = p.http1_bridge.as_ref()?;
+        if x.h2 || x.h3 {
+            return None;
+        }
+        let t = x.request_header(b"content-type")?;
+        let bare = conf.upgrade_protobuf
+            && [&b"application/protobuf"[..], b"application/x-protobuf"]
+                .iter()
+                .any(|p| t.trim_ascii().eq_ignore_ascii_case(p));
+        let call = crate::grpcweb::is_grpc(t) && Web::of(x).is_none();
+        (bare || call).then_some(Self {
+            bare,
+            ignore_query: conf.ignore_query,
+        })
+    }
 }
 
 fn grpc_status(map: &HeaderMap) -> Option<u32> {
@@ -293,8 +321,14 @@ impl Conn {
         if web.is_some_and(|w| w.text_body) {
             self.gw_body = crate::grpcweb::decode(&self.gw_body).ok_or(400u16)?;
         }
+        let bridge = Bridge::of(p, &self.x);
+        let bare = bridge.is_some_and(|b| b.bare);
+        if bare {
+            self.gw_body = transcode::framed(&self.gw_body).ok_or(413u16)?;
+        }
         let mut rule = None;
         if let Some(t) = &p.transcoder
+            && !bare
             && !self
                 .x
                 .request_header(b"content-type")
@@ -368,7 +402,7 @@ impl Conn {
             };
             self.x.sent.upstream_connect = Some(started.elapsed().as_secs_f64());
             let req = self
-                .grpc_request(&ups.host, pool, route, web.is_some(), rule)
+                .grpc_request(&ups.host, pool, route, web.is_some(), rule, bridge)
                 .map_err(|()| 500u16)?;
             // The body was read in full, so the request can go again; once it
             // went out only when the method allows (grpc_next_upstream
@@ -437,7 +471,32 @@ impl Conn {
             }
             // A stream that failed at once has an HTTP status too.
             let stream = rule.filter(|r| r.server_streaming && !end);
+            // The answer when it is read in full first.
             let mut json = None;
+            if bridge.is_some() && self.x.grpc_status.is_some() && !end {
+                let read = transcode::bridged(&mut body, bare, p.read_timeout);
+                match crate::upstream::until(deadline, read)
+                    .await
+                    .unwrap_or(Err(504))
+                {
+                    Ok(mut answer) => {
+                        if answer.status == 200 {
+                            answer.status = st;
+                        }
+                        if let Some((_, v)) =
+                            answer.fields.iter().find(|(n, _)| *n == "grpc-status")
+                        {
+                            let code = v.to_str().ok().and_then(|v| v.parse().ok());
+                            self.x.grpc_status = Some(code);
+                        }
+                        json = Some(answer);
+                    }
+                    Err(e) => {
+                        active.metrics.upstream_failure(p.upstream, i);
+                        return Err(e);
+                    }
+                }
+            }
             if let Some(r) = rule
                 && stream.is_none()
             {
@@ -465,6 +524,9 @@ impl Conn {
             for (name, value) in &parts.headers {
                 if name == http::header::CONTENT_LENGTH && !end
                     || rule.is_some() && transcode::drops_response(name)
+                    || json
+                        .as_ref()
+                        .is_some_and(|a| a.fields.iter().any(|(n, _)| name == n))
                 {
                     continue;
                 }
@@ -555,7 +617,7 @@ impl Conn {
     /// connection-specific ones, the route's request headers, and TE:
     /// trailers, as nginx's grpc module sends. With `web` the client's
     /// Content-Type is gRPC-Web's and becomes gRPC's; with `rule` the request
-    /// is a call of its method.
+    /// is a call of its method. With `bridge` it came over HTTP/1.x.
     fn grpc_request(
         &mut self,
         host: &str,
@@ -563,6 +625,7 @@ impl Conn {
         route: &Route,
         web: bool,
         rule: Option<&TranscodeRule>,
+        bridge: Option<Bridge>,
     ) -> Result<Request<()>, ()> {
         let mut path = std::mem::take(&mut self.x.scratch);
         path.clear();
@@ -576,6 +639,11 @@ impl Conn {
             }
         } else {
             path.extend_from_slice(self.x.req.target.get(&self.x.head));
+        }
+        if bridge.is_some_and(|b| b.ignore_query)
+            && let Some(q) = path.iter().position(|&c| c == b'?')
+        {
+            path.truncate(q);
         }
         let authority = if host.is_empty() {
             match &pool.addr {
@@ -634,7 +702,7 @@ impl Conn {
             };
             map.append(n, v);
         }
-        if rule.is_some() {
+        if rule.is_some() || bridge.is_some_and(|b| b.bare) {
             map.insert(
                 http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/grpc"),

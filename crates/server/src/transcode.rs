@@ -172,14 +172,12 @@ pub(crate) fn content_type(rule: &TranscodeRule) -> &'static [u8] {
     }
 }
 
-/// Reads a unary answer, or that of a stream without messages. `Err` carries the status
-/// to answer when it is not a whole gRPC answer.
-pub(crate) async fn unary(
-    rule: &TranscodeRule,
-    head: &HeaderMap,
+/// Reads a response body and its trailers. `Err` carries the status to
+/// answer.
+async fn whole(
     body: &mut RecvStream,
     read_timeout: Duration,
-) -> Result<Answer, u16> {
+) -> Result<(Vec<u8>, Option<HeaderMap>), u16> {
     let mut buf = Vec::new();
     while let Some(data) = timeout(read_timeout, body.data())
         .await
@@ -196,6 +194,42 @@ pub(crate) async fn unary(
         .await
         .map_err(|_| 504u16)?
         .map_err(|_| 502u16)?;
+    Ok((buf, trailers))
+}
+
+/// Reads the answer to a call made over HTTP/1.x, with the status of its
+/// trailers as fields. With `unframe` the body is the message without its
+/// frame header. `Err` carries the status to answer.
+pub(crate) async fn bridged(
+    body: &mut RecvStream,
+    unframe: bool,
+    read_timeout: Duration,
+) -> Result<Answer, u16> {
+    let (mut buf, trailers) = whole(body, read_timeout).await?;
+    if unframe {
+        buf.drain(..buf.len().min(5));
+    }
+    let trailers = trailers.unwrap_or_default();
+    let failed = trailers.get("grpc-status").is_some_and(|s| s != "0");
+    Ok(Answer {
+        status: if failed { 503 } else { 200 },
+        body: buf,
+        fields: ["grpc-status", "grpc-message"]
+            .into_iter()
+            .filter_map(|n| Some((n, trailers.get(n)?.clone())))
+            .collect(),
+    })
+}
+
+/// Reads a unary answer, or that of a stream without messages. `Err` carries the status
+/// to answer when it is not a whole gRPC answer.
+pub(crate) async fn unary(
+    rule: &TranscodeRule,
+    head: &HeaderMap,
+    body: &mut RecvStream,
+    read_timeout: Duration,
+) -> Result<Answer, u16> {
+    let (mut buf, trailers) = whole(body, read_timeout).await?;
     let from = trailers
         .as_ref()
         .filter(|t| Status::of(t).is_some())

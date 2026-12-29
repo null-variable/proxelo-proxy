@@ -147,6 +147,7 @@ fn snapshot(
                         }),
                         web: true,
                         transcoder: None,
+                        http1_bridge: None,
                     })),
                 }),
                 ..Default::default()
@@ -446,6 +447,7 @@ fn start_access(rt: &tokio::runtime::Handle, ups: &[SocketAddr], access: ir::Acc
                         proxy: Some(ProxyAction::default()),
                         web: false,
                         transcoder: None,
+                        http1_bridge: None,
                     })),
                 }),
                 access: Some(access),
@@ -490,6 +492,7 @@ fn echo(rt: &tokio::runtime::Handle) -> SocketAddr {
                 while let Some(Ok((req, mut respond))) = c.accept().await {
                     tokio::spawn(async move {
                         let path = req.uri().path().to_owned();
+                        let query = req.uri().query().unwrap_or("-").to_owned();
                         let ct = req.headers()["content-type"].clone();
                         let mut body = req.into_body();
                         let mut got = Vec::new();
@@ -513,12 +516,18 @@ fn echo(rt: &tokio::runtime::Handle) -> SocketAddr {
                             _ => {
                                 let r = resp
                                     .header("content-type", "application/grpc+proto")
-                                    .header("x-got", ct);
+                                    .header("x-got", ct)
+                                    .header("x-query", query);
                                 let mut send =
                                     respond.send_response(r.body(()).unwrap(), false).unwrap();
                                 send.send_data(Bytes::from(got), false).unwrap();
                                 let mut t = http::HeaderMap::new();
-                                t.insert("grpc-status", "0".parse().unwrap());
+                                if path == "/fail" {
+                                    t.insert("grpc-status", "5".parse().unwrap());
+                                    t.insert("grpc-message", "gone".parse().unwrap());
+                                } else {
+                                    t.insert("grpc-status", "0".parse().unwrap());
+                                }
                                 send.send_trailers(t).unwrap();
                             }
                         }
@@ -684,4 +693,90 @@ fn admission_by_grpc_status() {
     assert!(n > 10, "{n}");
     let n = turned(start(0, true), "/only");
     assert!(n > 10, "{n}");
+}
+
+/// Calls over HTTP/1.1 get their trailers as headers, and with
+/// `upgrade_protobuf` protobuf requests are calls.
+#[test]
+fn http1_bridge() {
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt = workers.handle().clone();
+    let up = echo(&rt);
+    let start = |upgrade_protobuf, ignore_query| {
+        let addr = common::free_addr();
+        let mut snap = snapshot(addr, &[up], &[], None, "");
+        let action = snap.sites[0].routes[0].action.as_mut().unwrap();
+        let Some(action::Kind::Grpc(g)) = &mut action.kind else {
+            unreachable!()
+        };
+        g.http1_bridge = Some(ir::GrpcHttp1Bridge {
+            upgrade_protobuf,
+            ignore_query,
+        });
+        proxelo_snapshot::validate(&snap).unwrap();
+        let server = Server::new(Runtime::empty(), 2);
+        let mut listeners = Listeners::new(vec![rt.clone()], false);
+        listeners
+            .apply(&server, Runtime::build(&snap).unwrap())
+            .unwrap();
+        std::mem::forget(listeners);
+        addr
+    };
+    let (plain, full) = (start(false, false), start(true, true));
+    let message = b"\0\0\0\0\x02hi";
+    workers.block_on(async {
+        let grpc = "Content-Type: application/grpc\r\n";
+        let (head, body) = post(plain, "/s/m?a=1", grpc, message).await;
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(head.contains("content-length: 7\r\n"), "{head}");
+        assert!(head.contains("grpc-status: 0\r\n"), "{head}");
+        assert!(head.contains("x-query: a=1\r\n"), "{head}");
+        assert_eq!(body, message);
+
+        let (head, body) = post(plain, "/fail", grpc, message).await;
+        assert!(head.starts_with("http/1.1 503"), "{head}");
+        assert!(head.contains("grpc-status: 5\r\n"), "{head}");
+        assert!(head.contains("grpc-message: gone\r\n"), "{head}");
+        assert_eq!(body, message);
+
+        // One without a body has its status in the head already.
+        let (head, _) = post(plain, "/only", grpc, message).await;
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert_eq!(head.matches("grpc-status:").count(), 1, "{head}");
+
+        // The message alone, both ways.
+        let proto = "Content-Type: application/x-protobuf\r\n";
+        let (head, body) = post(full, "/s/m?a=1", proto, b"hi").await;
+        assert!(head.contains("x-got: application/grpc\r\n"), "{head}");
+        assert!(head.contains("x-query: -\r\n"), "{head}");
+        assert!(head.contains("content-length: 2\r\n"), "{head}");
+        assert_eq!(body, b"hi");
+        // Off, such a request is none: its trailers stay trailers.
+        let mut s = tokio::net::TcpStream::connect(plain).await.unwrap();
+        let req = format!(
+            "POST /s/m HTTP/1.1\r\nHost: example.com\r\n{proto}Content-Length: 2\r\nConnection: close\r\n\r\nhi"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        let out = out.to_lowercase();
+        assert!(out.contains("x-got: application/x-protobuf\r\n"), "{out}");
+        assert!(
+            out.ends_with("2\r\nhi\r\n0\r\ngrpc-status: 0\r\n\r\n"),
+            "{out}"
+        );
+
+        // Not gRPC's answer, and gRPC-Web.
+        let (head, body) = post(full, "/html", grpc, message).await;
+        assert!(head.contains("content-type: text/html\r\n"), "{head}");
+        assert_eq!(body, b"<p>");
+        let web = "Content-Type: application/grpc-web\r\n";
+        let (head, body) = post(full, "/fail", web, message).await;
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(body.starts_with(message) && body.len() > message.len());
+    });
 }

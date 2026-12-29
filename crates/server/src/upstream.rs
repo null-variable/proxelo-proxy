@@ -2807,6 +2807,7 @@ mod tests {
             pass_trailers: false,
             grpc_web: false,
             transcoder: None,
+            http1_bridge: None,
             target: None,
         }
     }

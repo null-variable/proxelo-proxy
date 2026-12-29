@@ -345,6 +345,7 @@ fn targets_need_a_dynamic_upstream() {
             proxy: Some(p),
             web: false,
             transcoder: None,
+            http1_bridge: None,
         })),
     });
     assert!(err(&grpc).contains("is only for proxy actions"));

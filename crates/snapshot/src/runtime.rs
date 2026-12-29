@@ -992,6 +992,8 @@ pub struct Proxy {
     /// HTTP requests with JSON are answered from gRPC methods (grpc
     /// actions).
     pub transcoder: Option<Arc<crate::Transcoder>>,
+    /// gRPC calls over HTTP/1.x are answered in one piece (grpc actions).
+    pub http1_bridge: Option<proxelo_api::snapshot::v1::GrpcHttp1Bridge>,
     /// proxy_pass with variables: the expanded host[:port][/uri]; the
     /// upstream is dynamic.
     pub target: Option<Arc<Template>>,
@@ -1814,6 +1816,7 @@ fn proxy(p: &ir::ProxyAction, target: Option<Arc<Template>>) -> Proxy {
         pass_trailers: p.pass_trailers,
         grpc_web: false,
         transcoder: None,
+        http1_bridge: None,
         target,
     }
 }
@@ -3057,6 +3060,7 @@ impl SiteBuilder<'_> {
                 let p = g.proxy.as_ref().expect("validated");
                 Proxy {
                     grpc_web: g.web,
+                    http1_bridge: g.http1_bridge,
                     transcoder: g
                         .transcoder
                         .as_ref()

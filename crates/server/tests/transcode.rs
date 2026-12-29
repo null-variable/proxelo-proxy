@@ -113,6 +113,7 @@ fn start(rt: &tokio::runtime::Handle, options: GrpcTranscoder) -> SocketAddr {
                     kind: Some(action::Kind::Grpc(GrpcAction {
                         proxy: Some(ProxyAction::default()),
                         web: false,
+                        http1_bridge: None,
                         transcoder: Some(GrpcTranscoder {
                             descriptors: c.encode_file_descriptor_set(),
                             services: vec!["library.v1.Library".into()],
