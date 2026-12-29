@@ -3652,6 +3652,66 @@ fn rewritten_targets() {
 }
 
 #[test]
+fn escaped_slashes() {
+    let mut snap = snapshot(vec![], vec![]);
+    snap.sites = vec![Site {
+        listeners: vec![0],
+        r#return: Some(ir::ReturnAction {
+            status: 200,
+            text: "[$request_uri]".into(),
+        }),
+        ..Default::default()
+    }];
+    let ask = |addr, target: &str, more: &str| {
+        let mut s = client(addr);
+        let req = format!(
+            "POST {target} HTTP/1.1\r\nHost: a\r\n{more}Content-Length: 3\r\n\r\nabcGET /next HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut got = String::new();
+        s.read_to_string(&mut got).unwrap();
+        got
+    };
+    snap.listeners[0].head = Some(ir::RequestHead {
+        normalize_path: true,
+        unescape_slashes: true,
+        redirect_unescaped_slashes: true,
+        ..Default::default()
+    });
+    let (_, addr) = start(&snap);
+    for (target, location) in [
+        ("/a%2Fb?c=%2F", "/a/b?c=%2F"),
+        ("/a/x%5C..%2F../b", "/b"),
+        // Never to another host.
+        ("/%2Fb.example/", "/.//b.example/"),
+        ("/%5Cb.example/", "/.//b.example/"),
+    ] {
+        let got = ask(addr, target, "");
+        assert!(got.starts_with("HTTP/1.1 307 "), "{target}: {got}");
+        assert!(
+            got.contains(&format!("\r\nLocation: {location}\r\n")),
+            "{target}: {got}"
+        );
+        // The connection goes on after the body.
+        assert!(got.ends_with("[/next]"), "{target}: {got}");
+    }
+    assert!(ask(addr, "/a/./b?%2F", "").contains("[/a/b?%2F]"));
+    let got = ask(addr, "/a%2Fb", "Content-Type: application/grpc+proto\r\n");
+    assert!(got.starts_with("HTTP/1.1 400 "), "{got}");
+    let got = ask(addr, "/a%2Fb", "Content-Type: application/grpc-web\r\n");
+    assert!(got.starts_with("HTTP/1.1 307 "), "{got}");
+
+    snap.listeners[0].head = Some(ir::RequestHead {
+        reject_escaped_slashes: true,
+        ..Default::default()
+    });
+    snap.listeners[0].address = common::free_addr().to_string();
+    let (_, addr) = start(&snap);
+    assert!(ask(addr, "/a%5cb", "").starts_with("HTTP/1.1 400 "));
+    assert!(ask(addr, "/a%20b?%2F", "").contains("[/a%20b?%2F]"));
+}
+
+#[test]
 fn generated_request_ids() {
     let mut snap = snapshot(vec![], vec![]);
     snap.listeners[0].head = Some(ir::RequestHead {

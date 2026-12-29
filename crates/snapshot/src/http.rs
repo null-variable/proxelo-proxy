@@ -36,6 +36,10 @@ pub struct RequestHead {
     pub merge_target_slashes: bool,
     /// %2F and %5C in the request target are decoded first.
     pub unescape_slashes: bool,
+    /// A request that had any is redirected to the result.
+    pub redirect_unescaped_slashes: bool,
+    /// A request target with any gets 400.
+    pub reject_escaped_slashes: bool,
     /// A request without an X-Request-Id gets one.
     pub generate_request_id: bool,
     pub host: HostRules,
@@ -69,6 +73,8 @@ impl Default for RequestHead {
             normalize_path: false,
             merge_target_slashes: false,
             unescape_slashes: false,
+            redirect_unescaped_slashes: false,
+            reject_escaped_slashes: false,
             generate_request_id: false,
             host: HostRules::default(),
             request_timeout: None,
@@ -96,6 +102,8 @@ impl RequestHead {
             normalize_path: h.normalize_path,
             merge_target_slashes: h.merge_target_slashes,
             unescape_slashes: h.unescape_slashes,
+            redirect_unescaped_slashes: h.redirect_unescaped_slashes,
+            reject_escaped_slashes: h.reject_escaped_slashes,
             generate_request_id: h.generate_request_id,
             host: HostRules {
                 strip_dot: h.strip_host_dot,

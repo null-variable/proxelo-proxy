@@ -432,6 +432,8 @@ impl Conn {
                     normalize: self.head.normalize_path,
                     merge_slashes: self.head.merge_target_slashes,
                     unescape_slashes: self.head.unescape_slashes,
+                    redirect_unescaped: self.head.redirect_unescaped_slashes,
+                    reject_escaped: self.head.reject_escaped_slashes,
                 };
             }
             drop(now);
@@ -1485,8 +1487,8 @@ impl Conn {
         };
         reply::start(&mut self.out, self.x.server_tokens(), wire, b"");
         // The access phase's challenge, or the cookies and Location of a
-        // sign-in redirect.
-        if matches!(status, 401 | 302) {
+        // sign-in redirect, or the Location of a rewritten target.
+        if matches!(status, 401 | 302 | 307) {
             self.out.extend_from_slice(&self.x.auth_header);
         }
         // An over-limit answer of the global rate limit service.

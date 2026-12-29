@@ -93,14 +93,20 @@ pub struct TargetRules {
     pub merge_slashes: bool,
     /// Decode `%2F` and `%5C` first.
     pub unescape_slashes: bool,
+    /// Tell of a path that had any of them.
+    pub redirect_unescaped: bool,
+    /// Make `%2F` and `%5C` an error.
+    pub reject_escaped: bool,
 }
 
 /// Rewrites the path `raw`, without its query, into `out` as Envoy does
 /// before it routes: escapes stay, so the upstream can be sent the result.
-/// Unlike nginx, `..` above the root is dropped. `%00` is an error.
-pub fn normalize_target(raw: &[u8], out: &mut Vec<u8>, rules: TargetRules) -> Result<(), Error> {
+/// Unlike nginx, `..` above the root is dropped. `%00` is an error. True:
+/// the client is to be redirected to the result.
+pub fn normalize_target(raw: &[u8], out: &mut Vec<u8>, rules: TargetRules) -> Result<bool, Error> {
     out.clear();
-    if rules.unescape_slashes {
+    let mut unescaped = false;
+    if rules.unescape_slashes || rules.reject_escaped {
         let mut i = 0;
         while i < raw.len() {
             let c = match raw.get(i..i + 3) {
@@ -112,6 +118,10 @@ pub fn normalize_target(raw: &[u8], out: &mut Vec<u8>, rules: TargetRules) -> Re
                     continue;
                 }
             };
+            if rules.reject_escaped {
+                return Err(Error::BadRequest);
+            }
+            unescaped = true;
             out.push(c);
             i += 3;
         }
@@ -125,7 +135,7 @@ pub fn normalize_target(raw: &[u8], out: &mut Vec<u8>, rules: TargetRules) -> Re
     if rules.merge_slashes {
         out.dedup_by(|a, b| *a == b'/' && *b == b'/');
     }
-    Ok(())
+    Ok(unescaped && rules.redirect_unescaped)
 }
 
 fn canonical(path: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
@@ -219,6 +229,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn escaped_slashes() {
+        let run = |raw: &[u8], rules| normalize_target(raw, &mut Vec::new(), rules);
+        let redirect = TargetRules {
+            unescape_slashes: true,
+            redirect_unescaped: true,
+            ..Default::default()
+        };
+        let reject = TargetRules {
+            reject_escaped: true,
+            ..Default::default()
+        };
+        for raw in [&b"/a%2Fb"[..], b"/a%2fb", b"/a%5C", b"/%5cb"] {
+            assert_eq!(run(raw, redirect), Ok(true));
+            assert_eq!(run(raw, reject), Err(Error::BadRequest));
+        }
+        for raw in [&b"/a/b"[..], b"/a%2", b"/%252F", b"/a\\b"] {
+            assert_eq!(run(raw, redirect), Ok(false));
+            assert_eq!(run(raw, reject), Ok(false));
+        }
+    }
+
     // Mostly from Envoy's path_utility_test.cc.
     #[test]
     fn normalizes_targets() {
@@ -227,10 +259,11 @@ mod tests {
                 normalize,
                 merge_slashes,
                 unescape_slashes,
+                ..Default::default()
             };
             let mut out = Vec::new();
             normalize_target(raw.as_bytes(), &mut out, rules)
-                .map(|()| String::from_utf8(out).unwrap())
+                .map(|_| String::from_utf8(out).unwrap())
         };
         for (raw, want) in [
             ("/xyz", "/xyz"),

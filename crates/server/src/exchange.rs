@@ -685,14 +685,16 @@ impl Exchange {
     }
 
     /// Applies the target rules, for the upstream to get the path that was
-    /// matched. The rewritten target is added to `head`.
+    /// matched. The rewritten target is added to `head`. `Err(307)` carries
+    /// its Location in `auth_header`.
     fn rewrite_target(&mut self) -> Result<(), u16> {
         let raw = self.req.path.get(&self.head);
         if self.target_rules == proxelo_http1::TargetRules::default() || !raw.starts_with(b"/") {
             return Ok(());
         }
         let mut path = Vec::with_capacity(raw.len());
-        proxelo_http1::normalize_target(raw, &mut path, self.target_rules).map_err(|_| 400u16)?;
+        let redirect = proxelo_http1::normalize_target(raw, &mut path, self.target_rules)
+            .map_err(|_| 400u16)?;
         if path == raw {
             return Ok(());
         }
@@ -700,6 +702,23 @@ impl Exchange {
         let target = self.req.target.get(&self.head);
         if let Some(q) = target.iter().position(|&c| c == b'?') {
             path.extend_from_slice(&target[q..]);
+        }
+        if redirect {
+            let grpc = self.request_header(b"content-type").is_some_and(|t| {
+                t.strip_prefix(b"application/grpc")
+                    .is_some_and(|rest| matches!(rest.first(), None | Some(b'+' | b';')))
+            });
+            if grpc {
+                return Err(400);
+            }
+            self.auth_header.extend_from_slice(b"Location: ");
+            // Two slashes in front would name another host.
+            if matches!(path.get(1), Some(b'/' | b'\\')) {
+                self.auth_header.extend_from_slice(b"/.");
+            }
+            crate::reply::push_header_value(&mut self.auth_header, &path);
+            self.auth_header.extend_from_slice(b"\r\n");
+            return Err(307);
         }
         self.head.extend_from_slice(&path);
         self.req.target = proxelo_http1::Span::new(start, self.head.len());
