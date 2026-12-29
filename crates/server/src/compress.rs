@@ -263,6 +263,8 @@ pub(crate) enum Coder {
     Brotli(Box<brotli::CompressorWriter<Vec<u8>>>),
     Zstd(zstd::stream::write::Encoder<'static, Vec<u8>>),
     Gunzip(flate2::write::MultiGzDecoder<Vec<u8>>),
+    Unbrotli(Box<brotli::DecompressorWriter<Vec<u8>>>),
+    Unzstd(zstd::stream::write::Decoder<'static, Vec<u8>>),
 }
 
 /// nginx's gzip_comp_level `level` for zlib-rs. Its level 1 is zlib-ng's
@@ -292,8 +294,19 @@ impl Coder {
         })
     }
 
-    pub fn gunzip() -> Self {
-        Self::Gunzip(flate2::write::MultiGzDecoder::new(Vec::new()))
+    pub fn decode(e: Encoding) -> io::Result<Self> {
+        Ok(match e {
+            Encoding::Gzip => Self::Gunzip(flate2::write::MultiGzDecoder::new(Vec::new())),
+            Encoding::Brotli => {
+                Self::Unbrotli(Box::new(brotli::DecompressorWriter::new(Vec::new(), 4096)))
+            }
+            Encoding::Zstd => Self::Unzstd(zstd::stream::write::Decoder::new(Vec::new())?),
+        })
+    }
+
+    /// Whether this undoes an encoding.
+    pub fn decodes(&self) -> bool {
+        matches!(self, Self::Gunzip(_) | Self::Unbrotli(_) | Self::Unzstd(_))
     }
 
     fn out(&mut self) -> &mut Vec<u8> {
@@ -302,6 +315,8 @@ impl Coder {
             Self::Brotli(w) => w.get_mut(),
             Self::Zstd(w) => w.get_mut(),
             Self::Gunzip(w) => w.get_mut(),
+            Self::Unbrotli(w) => w.get_mut(),
+            Self::Unzstd(w) => w.get_mut(),
         }
     }
 
@@ -312,6 +327,8 @@ impl Coder {
             Self::Brotli(w) => w.write_all(data)?,
             Self::Zstd(w) => w.write_all(data)?,
             Self::Gunzip(w) => w.write_all(data)?,
+            Self::Unbrotli(w) => w.write_all(data)?,
+            Self::Unzstd(w) => w.write_all(data)?,
         }
         out.append(self.out());
         Ok(())
@@ -324,6 +341,15 @@ impl Coder {
             Self::Brotli(w) => w.into_inner(),
             Self::Zstd(w) => w.finish()?,
             Self::Gunzip(w) => w.finish()?,
+            // Fails when the stream is cut short.
+            Self::Unbrotli(mut w) => {
+                w.close()?;
+                std::mem::take(w.get_mut())
+            }
+            Self::Unzstd(mut w) => {
+                w.flush()?;
+                w.into_inner()
+            }
         };
         out.append(&mut rest);
         Ok(())
@@ -552,7 +578,7 @@ mod tests {
             assert_eq!(back, data, "{e:?}");
             // gunzip undoes gzip.
             if e == Encoding::Gzip {
-                let mut g = Coder::gunzip();
+                let mut g = Coder::decode(Encoding::Gzip).unwrap();
                 let mut plain = Vec::new();
                 g.write(&out, &mut plain).unwrap();
                 g.finish(&mut plain).unwrap();

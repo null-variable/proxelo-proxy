@@ -165,3 +165,44 @@ pub(crate) fn build(c: &ir::Compression) -> Result<Compression, Invalid> {
         disable_msie6: c.disable_msie6,
     })
 }
+
+/// Encoded bodies a route decodes, as Envoy's decompressor filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decompressor {
+    pub encoding: Encoding,
+    pub request: bool,
+    pub response: bool,
+    /// Decode in spite of Cache-Control: no-transform.
+    pub request_no_transform: bool,
+    pub response_no_transform: bool,
+    /// Add the encoding to the request's Accept-Encoding.
+    pub advertise: bool,
+}
+
+pub(crate) fn decompressors(list: &[ir::Decompressor]) -> Result<Box<[Decompressor]>, Invalid> {
+    let mut out: Vec<Decompressor> = Vec::with_capacity(list.len());
+    for (i, d) in list.iter().enumerate() {
+        let bad = |f: &str, e: &str| Err((format!("[{i}].{f}"), e.to_string()));
+        let encoding = match d.encoding() {
+            compression::Encoding::Gzip => Encoding::Gzip,
+            compression::Encoding::Brotli => Encoding::Brotli,
+            compression::Encoding::Zstd => Encoding::Zstd,
+            compression::Encoding::Unspecified => return bad("encoding", "unknown encoding"),
+        };
+        if out.iter().any(|o| o.encoding == encoding) {
+            return bad("encoding", "is there already");
+        }
+        if d.advertise && !d.response {
+            return bad("advertise", "needs response");
+        }
+        out.push(Decompressor {
+            encoding,
+            request: d.request,
+            response: d.response,
+            request_no_transform: d.request_no_transform,
+            response_no_transform: d.response_no_transform,
+            advertise: d.advertise,
+        });
+    }
+    Ok(out.into())
+}

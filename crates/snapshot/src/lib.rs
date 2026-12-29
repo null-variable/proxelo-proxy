@@ -31,7 +31,7 @@ pub use access::{
 };
 pub use auth::{Jwt, JwtRule, Key, KeyKind, Oidc, SessionKey, Url, parse_jwks};
 pub use cache::{Cache, CacheZone, Ignore as CacheIgnore, Stale, Valid};
-pub use compression::{Compression, Encoding, Proxied, StaticGz};
+pub use compression::{Compression, Decompressor, Encoding, Proxied, StaticGz};
 pub use cond::{Auth, Authorization, Cond, Expr, Facts};
 pub use cors::{Cors, CorsList};
 pub use edits::{CookieFlags, CookieName, HeaderRewrite, ProxyEdits, RewriteMatch, Store};

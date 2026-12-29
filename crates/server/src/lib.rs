@@ -16,6 +16,7 @@ mod compress;
 mod conn;
 mod cors;
 mod dav;
+mod decompress;
 pub mod drain;
 mod dynamic;
 mod edits;

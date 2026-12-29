@@ -97,21 +97,21 @@ struct Retry;
 enum PendingCoder {
     /// The encoding and the index of its settings in `x.compressions`.
     Encode(proxelo_snapshot::Encoding, u32),
-    Gunzip,
+    Decode(proxelo_snapshot::Encoding),
 }
 
 impl PendingCoder {
     fn token(&self) -> &'static [u8] {
         match self {
             Self::Encode(e, _) => e.token(),
-            Self::Gunzip => b"",
+            Self::Decode(_) => b"",
         }
     }
 
     fn into_coder(self, all: &[proxelo_snapshot::Compression]) -> std::io::Result<compress::Coder> {
         match self {
             Self::Encode(e, i) => compress::Coder::new(e, &all[i as usize]),
-            Self::Gunzip => Ok(compress::Coder::gunzip()),
+            Self::Decode(e) => compress::Coder::decode(e),
         }
     }
 }
@@ -1035,6 +1035,10 @@ impl Conn {
             t.traceparent(&mut out);
             out.extend_from_slice(b"\r\n");
         }
+        // What the client accepts stays as it is for the response's encoder.
+        if !ops.drops(b"accept-encoding") {
+            crate::decompress::advertise(&route.decompressors, &mut out);
+        }
         out.extend_from_slice(&self.x.cache_cond);
         if self.fill.is_some() && !self.x.slice_range.is_empty() {
             out.extend_from_slice(b"Range: ");
@@ -1330,7 +1334,7 @@ impl Conn {
             Ok(h) => h,
             Err(st) => return (self.page(st).await, false),
         };
-        let wasm = match self.wasm_response(status, held).await {
+        let mut wasm = match self.wasm_response(status, held).await {
             Ok(w) => w,
             Err(st) => return (self.page(st).await, false),
         };
@@ -1365,14 +1369,34 @@ impl Conn {
                 .iter()
                 .any(|h| h.name.get(data).eq_ignore_ascii_case(n)),
         });
-        let mut plan = self.filter_plan(status, mode);
+        // A part of an encoded body cannot be decoded.
+        let undo = if matches!(mode, Mode::None | Mode::Length(0)) || self.resp.status == 206 {
+            None
+        } else if let Some((_, now)) = &wasm {
+            let now = now.iter().map(|(n, v)| (&n[..], &v[..]));
+            crate::decompress::undo(&route.decompressors, false, now)
+        } else {
+            let data = &self.ubuf.data;
+            let headers = self.resp.headers.iter();
+            let headers = headers.map(|h| (h.name.get(data), h.value.get(data)));
+            crate::decompress::undo(&route.decompressors, false, headers)
+        };
+        if undo.is_some()
+            && let Some((_, now)) = &mut wasm
+        {
+            now.retain(|(n, _)| !n.eq_ignore_ascii_case(b"content-encoding"));
+        }
+        let plain = undo.as_ref().is_some_and(|u| u.rest.is_empty());
+        let mut plan = self.filter_plan(status, mode, plain);
         // Compression, gunzip or a filter that changes the body changes its
         // framing: it goes out chunked to HTTP/1.1 clients and ends with the
         // connection for HTTP/1.0 ones.
-        let (mut coder, vary) = self.response_coder(status, mode, plan.reframe);
+        let (mut coder, vary) =
+            self.response_coder(status, mode, plan.reframe || undo.is_some(), plain);
         let coded = coder.as_ref().map(|(_, gunzip)| *gunzip);
         // add_trailer's trailers need a chunked body.
         let reframe = coded.is_some()
+            || undo.is_some()
             || plan.reframe
             || (self.x.trailer_status != 0 && matches!(mode, Mode::Length(_)));
         if reframe && mode != Mode::None && !compress::chunked_for(&self.x) {
@@ -1430,7 +1454,7 @@ impl Conn {
             return (self.unsatisfiable_kept(len, &kept, false).await, false);
         }
         let window = window.flatten();
-        let etag = plan.etag(coded.is_some());
+        let etag = plan.etag(coded.is_some() || undo.is_some());
         let ctype = plan.ctype.take();
         let out = &mut self.out;
         out.clear();
@@ -1495,7 +1519,9 @@ impl Conn {
             {
                 continue;
             }
-            if coded == Some(true) && name.eq_ignore_ascii_case(b"content-encoding") {
+            if (coded == Some(true) || undo.is_some())
+                && name.eq_ignore_ascii_case(b"content-encoding")
+            {
                 continue;
             }
             if plan.drop_validators && name.eq_ignore_ascii_case(b"last-modified") {
@@ -1532,6 +1558,11 @@ impl Conn {
         }
         if vary {
             out.extend_from_slice(b"Vary: Accept-Encoding\r\n");
+        }
+        if let Some(u) = undo.as_ref().filter(|u| !u.rest.is_empty()) {
+            out.extend_from_slice(b"Content-Encoding: ");
+            out.extend_from_slice(&u.rest);
+            out.extend_from_slice(b"\r\n");
         }
         if let Some((k, false)) = &coder {
             out.extend_from_slice(b"Content-Encoding: ");
@@ -1596,7 +1627,13 @@ impl Conn {
                         .map(Some),
                     None => Ok(None),
                 };
-                let chain = k.map(|k| plan.chain(k));
+                let chain = k.and_then(|k| {
+                    let chain = plan.chain(k);
+                    Ok(match &undo {
+                        Some(u) => chain.decoding(compress::Coder::decode(u.encoding)?),
+                        None => chain,
+                    })
+                });
                 Box::pin(self.body_coded(up, mode, read_timeout, chain, client_chunked, edits))
                     .await
             }
@@ -1715,7 +1752,7 @@ impl Conn {
         }
     }
 
-    fn filter_plan(&mut self, status: u16, mode: Mode) -> crate::filter::Plan {
+    fn filter_plan(&mut self, status: u16, mode: Mode, decoded: bool) -> crate::filter::Plan {
         if self.x.filters.is_none() {
             return crate::filter::Plan::default();
         }
@@ -1728,7 +1765,7 @@ impl Conn {
                 .map(|h| h.value.get(data))
         };
         let ctype = get(b"content-type").unwrap_or_default().to_vec();
-        let encoded = get(b"content-encoding").is_some_and(|v| !v.is_empty());
+        let encoded = !decoded && get(b"content-encoding").is_some_and(|v| !v.is_empty());
         let length = match mode {
             Mode::Length(n) => Some(n),
             _ => None,
@@ -1744,6 +1781,7 @@ impl Conn {
         status: u16,
         mode: Mode,
         filtered: bool,
+        decoded: bool,
     ) -> (Option<(PendingCoder, bool)>, bool) {
         let Some(c) = self
             .x
@@ -1760,11 +1798,16 @@ impl Conn {
                 .find(|h| h.name.get(data).eq_ignore_ascii_case(want))
                 .map(|h| h.value.get(data))
         };
-        let encoding = get(b"content-encoding").unwrap_or_default();
+        let encoding = get(b"content-encoding")
+            .filter(|_| !decoded)
+            .unwrap_or_default();
         let mut vary = false;
         if !encoding.is_empty() {
             if compress::must_gunzip(&self.x, c, encoding) && mode != Mode::None {
-                return (Some((PendingCoder::Gunzip, true)), c.vary);
+                return (
+                    Some((PendingCoder::Decode(proxelo_snapshot::Encoding::Gzip), true)),
+                    c.vary,
+                );
             }
             // gunzip sets gzip_vary for any gzip response it looks at.
             return (

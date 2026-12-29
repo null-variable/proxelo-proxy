@@ -866,6 +866,7 @@ pub struct Route {
     pub shared_bandwidths: Box<[SharedBandwidth]>,
     /// Index into `Runtime::admission_zones`.
     pub admission: Option<u32>,
+    pub decompressors: Box<[crate::Decompressor]>,
     /// Index into `Runtime::compressions`.
     pub compression: Option<u32>,
     pub cache: Option<Box<Cache>>,
@@ -3121,6 +3122,8 @@ impl SiteBuilder<'_> {
                 }
                 z => z,
             },
+            decompressors: crate::compression::decompressors(&route.decompressors)
+                .map_err(|(f, e)| self.err(format!("{at}.decompressors{f}"), e))?,
             shared_bandwidths: route
                 .shared_bandwidths
                 .iter()

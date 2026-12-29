@@ -2267,7 +2267,7 @@ impl Conn {
             }
             self.x.req.expect_continue = false;
         }
-        let chunked = matches!(self.body, BodyLeft::Chunked(..));
+        let chunked = matches!(self.body, BodyLeft::Chunked(..)) || self.decode.is_some();
         let mut body = Vec::new();
         match self.pump_body(Sink::Collect(&mut body, limit)).await {
             Ok(()) => {}

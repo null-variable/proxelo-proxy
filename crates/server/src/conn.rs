@@ -224,6 +224,8 @@ pub(crate) struct Conn {
     pub wasm_req: Option<(crate::wasm::Pairs, crate::wasm::Pairs)>,
     /// A response a filter sends instead.
     pub wasm_local: Option<crate::wasm::Local>,
+    /// Decodes what is left of the request body.
+    pub decode: Option<Box<crate::decompress::Decode>>,
 }
 
 /// Bytes after the head in a response built in one buffer.
@@ -296,6 +298,7 @@ impl Conn {
             wasm: Vec::new(),
             wasm_req: None,
             wasm_local: None,
+            decode: None,
         }
     }
 
@@ -783,6 +786,7 @@ impl Conn {
         self.x.head.clear();
         self.x.head.extend_from_slice(&self.buf.data[..head_len]);
         self.buf.consume(head_len);
+        self.decode = None;
         self.body = match self.x.req.body {
             Body::Length(n) => BodyLeft::Length(n),
             Body::Chunked => BodyLeft::Chunked(ChunkedDecoder::new(), 0),
@@ -968,6 +972,12 @@ impl Conn {
                     && n > self.x.http.max_body
                 {
                     phases.fail(413);
+                    continue;
+                }
+                let r = phases.route.expect("checked") as usize;
+                let list = &site.routes[r].decompressors;
+                if !list.is_empty() && !self.x.is_sub() && self.decode_request(list).is_err() {
+                    phases.fail(500);
                     continue;
                 }
             }
@@ -1294,6 +1304,12 @@ impl Conn {
                     _ => return Err(Fail::Client),
                 }
             }
+            if !matches!(sink, Sink::Drop)
+                && let Some(d) = self.decode.take()
+            {
+                Box::pin(self.pump_decoded(d, &mut sink, spool)).await?;
+                continue;
+            }
             let (take, bytes, done) = match &mut self.body {
                 BodyLeft::None => unreachable!(),
                 BodyLeft::Length(n) => {
@@ -1351,22 +1367,7 @@ impl Conn {
                     if matches!(self.body, BodyLeft::Length(_)) {
                         self.gw_buf.extend_from_slice(&self.buf.data[..take]);
                     }
-                    let data = std::mem::take(&mut self.gw_buf);
-                    let r = if data.is_empty() {
-                        Ok(())
-                    } else if *fcgi {
-                        let mut framed = std::mem::take(&mut self.gw_body);
-                        framed.clear();
-                        crate::gateway::fcgi_stdin(&mut framed, &data);
-                        let r = write_timeout(*s, &framed, *t).await;
-                        self.gw_body = framed;
-                        r
-                    } else {
-                        write_timeout(*s, &data, *t).await
-                    };
-                    self.gw_buf = data;
-                    self.gw_buf.clear();
-                    r.map_err(upstream_fail)?;
+                    self.gateway_send(s, *t, *fcgi).await?;
                 }
             }
             self.buf.consume(take);
@@ -1374,6 +1375,31 @@ impl Conn {
                 self.body = BodyLeft::None;
             }
         }
+    }
+
+    /// Sends the request body bytes in `gw_buf` to a gateway.
+    pub(crate) async fn gateway_send(
+        &mut self,
+        s: &mut crate::upstream::UpStream,
+        t: Duration,
+        fcgi: bool,
+    ) -> Result<(), Fail> {
+        let data = std::mem::take(&mut self.gw_buf);
+        let r = if data.is_empty() {
+            Ok(())
+        } else if fcgi {
+            let mut framed = std::mem::take(&mut self.gw_body);
+            framed.clear();
+            crate::gateway::fcgi_stdin(&mut framed, &data);
+            let r = write_timeout(s, &framed, t).await;
+            self.gw_body = framed;
+            r
+        } else {
+            write_timeout(s, &data, t).await
+        };
+        self.gw_buf = data;
+        self.gw_buf.clear();
+        r.map_err(upstream_fail)
     }
 
     /// Writes `out` after draining the request body, so the connection is at

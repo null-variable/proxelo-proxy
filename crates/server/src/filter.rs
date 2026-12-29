@@ -186,11 +186,12 @@ impl Plan {
     /// encoder after them, as in nginx.
     pub fn chain(&mut self, coder: Option<Coder>) -> Chain {
         let (gunzip, coder) = match coder {
-            Some(k @ Coder::Gunzip(_)) => (Some(k), None),
+            Some(k) if k.decodes() => (Some(k), None),
             k => (None, k),
         };
         Chain {
             gunzip,
+            fed: false,
             g: Vec::new(),
             sub: self.sub.take(),
             // A body compressed after the filters goes through the chain,
@@ -533,6 +534,8 @@ impl Recoder {
 /// The body filters and the encoder after them.
 pub(crate) struct Chain {
     gunzip: Option<Coder>,
+    /// The decoder got something; an empty body has nothing to end.
+    fed: bool,
     g: Vec<u8>,
     sub: Option<Sub>,
     recode: Option<Recoder>,
@@ -633,6 +636,12 @@ impl Chain {
         Ok(())
     }
 
+    /// Has `k` decode the body before the filters.
+    pub fn decoding(mut self, k: Coder) -> Self {
+        self.gunzip = Some(k);
+        self
+    }
+
     /// The synchronous filters, then the encoder.
     fn filters(&mut self, data: &[u8], last: bool, out: &mut Vec<u8>) -> io::Result<()> {
         let mut a = std::mem::take(&mut self.a);
@@ -643,8 +652,10 @@ impl Chain {
         let mut cur: &[u8] = data;
         let had = self.gunzip.is_some();
         let pre = match self.gunzip.take() {
+            Some(_) if last && !self.fed => Ok(()),
             Some(k) if last => k.finish(&mut g),
             Some(mut k) => {
+                self.fed |= !cur.is_empty();
                 let r = k.write(cur, &mut g);
                 self.gunzip = Some(k);
                 r
