@@ -15,6 +15,7 @@ sdlc:
           - 'deny.toml'
 
 dependencies:
+  - head-branch: ['^dependabot/']
   - changed-files:
       - any-glob-to-any-file: ['**/Cargo.toml', '**/Cargo.lock', 'deny.toml']
 
