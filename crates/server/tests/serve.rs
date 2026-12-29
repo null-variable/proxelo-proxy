@@ -1568,6 +1568,26 @@ fn browser_variables() {
     assert_eq!(ask("/plain", "User-Agent: MSIE 6.0\r\n"), "[] [1] [1]");
 }
 
+/// nginx $http_<name>: headers of one name are joined, cookies with "; ".
+#[test]
+fn repeated_request_headers_in_variables() {
+    let mut snap = snapshot(vec![], vec![]);
+    snap.sites[0].r#return = Some(ir::ReturnAction {
+        status: 200,
+        text: "[$http_x_a|$http_cookie|$cookie_b|$http_x_e|$http_x_none]".into(),
+    });
+    let (_, addr) = start(&snap);
+    let mut s = client(addr);
+    s.write_all(
+        b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX-A: 1\r\nX-B: 0\r\nx-a: 2\r\n\
+          Cookie: a=1\r\nCookie: b=2\r\nX-E:\r\nX-E: z\r\n\r\n",
+    )
+    .unwrap();
+    let mut got = String::new();
+    s.read_to_string(&mut got).unwrap();
+    assert!(got.ends_with("[1, 2|a=1; b=2|2|, z|]"), "{got}");
+}
+
 /// nginx $proxy_add_x_forwarded_for: the request's X-Forwarded-For
 /// headers, joined with ", ", then the client address.
 #[test]

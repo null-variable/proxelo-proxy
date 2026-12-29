@@ -870,14 +870,25 @@ impl Exchange {
         })
     }
 
-    /// The request header a variable names ($http_<name>): as in nginx, `_`
-    /// in the header's name is what `-` is.
-    pub fn header_variable(&self, name: &[u8]) -> Option<&[u8]> {
-        self.req
-            .headers
-            .iter()
-            .find(|h| same_name(h.name.get(&self.head), name))
-            .map(|h| h.value.get(&self.head))
+    /// `$http_<name>`: the request's `name` headers, joined with ", ", or
+    /// "; " for cookies. As in nginx, `_` in a header's name is what `-` is.
+    pub fn header_variable(&self, name: &[u8], out: &mut Vec<u8>) -> bool {
+        // The bridge to HTTP/1.1 adds "Connection: close"; HTTP/2 and HTTP/3
+        // clients send no such header.
+        let bridged = (self.h2 || self.h3 && !self.hq) && name == b"connection";
+        let mut found = false;
+        for h in self.req.headers.iter() {
+            let v = h.value.get(&self.head);
+            if !same_name(h.name.get(&self.head), name) || bridged && v == b"close" {
+                continue;
+            }
+            if found {
+                out.extend_from_slice(if name == b"cookie" { b"; " } else { b", " });
+            }
+            out.extend_from_slice(v);
+            found = true;
+        }
+        found
     }
 
     pub fn request_header(&self, name: &[u8]) -> Option<&[u8]> {
