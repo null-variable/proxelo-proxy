@@ -268,6 +268,8 @@ pub(crate) struct Exchange {
     pub generate_request_id: bool,
     /// X-Forwarded-Client-Cert headers are dropped.
     pub drop_forwarded_client_cert: bool,
+    /// Changes to the request's headers before anything reads them.
+    pub early_headers: std::sync::Arc<[proxelo_snapshot::HeaderOps]>,
     /// They become one of this proxy, by this name, and the client's identity.
     pub forwarded_client_cert_by: Option<std::sync::Arc<str>>,
     /// Whether the request is taken to be https, whatever the connection is.
@@ -501,6 +503,7 @@ impl Exchange {
             target_rules: proxelo_http1::TargetRules::default(),
             generate_request_id: false,
             drop_forwarded_client_cert: false,
+            early_headers: std::sync::Arc::default(),
             forwarded_client_cert_by: None,
             set_https: None,
             host_rules: proxelo_snapshot::HostRules::default(),
@@ -661,24 +664,60 @@ impl Exchange {
             None => self.host.clear(),
         }
         self.rewrite_target()?;
-        self.add_request_id();
-        self.set_client_cert();
-        self.set_forwarded_proto();
-        if normalize_path_with(
+        let bad_path = normalize_path_with(
             self.req.path.get(&self.head),
             &mut self.path,
             !self.keep_slashes,
         )
-        .is_err()
-        {
-            return Err(400);
-        }
+        .is_err();
         self.args.clear();
         let target = self.req.target.get(&self.head);
         if let Some(q) = target.iter().position(|&c| c == b'?') {
             self.args.extend_from_slice(&target[q + 1..]);
         }
-        Ok(())
+        self.change_headers();
+        self.add_request_id();
+        self.set_client_cert();
+        self.set_forwarded_proto();
+        if bad_path { Err(400) } else { Ok(()) }
+    }
+
+    /// Applies the listener's early header changes. A new Host is also the
+    /// host the request is for.
+    fn change_headers(&mut self) {
+        if self.early_headers.is_empty() || self.head.is_empty() {
+            return;
+        }
+        let all = std::sync::Arc::clone(&self.early_headers);
+        let mut lines = Vec::new();
+        for ops in all.iter() {
+            lines.clear();
+            crate::headers::request(self, ops, None, &mut lines);
+            let head = &self.head;
+            self.req.headers.retain(|h| !ops.drops(h.name.get(head)));
+            for line in lines.split(|&c| c == b'\n') {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                let Some(colon) = line.iter().position(|&c| c == b':') else {
+                    continue;
+                };
+                self.req
+                    .headers
+                    .push(&mut self.head, &line[..colon], &line[colon + 2..]);
+            }
+            // A lookup may have read what changed.
+            self.lookup_vals.fill(None);
+        }
+        let host = self
+            .req
+            .headers
+            .iter()
+            .find(|h| h.kind == proxelo_http1::HeaderKind::Host)
+            .map(|h| h.value);
+        self.req.host = host;
+        match host {
+            Some(h) => host_key(h.get(&self.head), &mut self.host),
+            None => self.host.clear(),
+        }
     }
 
     /// Applies the host rules to the host and the Host header.

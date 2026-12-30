@@ -6892,3 +6892,73 @@ fn local_replies() {
     let (head, body) = get(addr, "GET / HTTP/1.1\r\nBad Header\r\n\r\n");
     assert_eq!((status(&head), &body[..]), (400, &b"400:Bad Request"[..]));
 }
+
+/// Early header changes apply in order, before routing and before the proxy
+/// reads or sets headers of its own.
+#[test]
+fn early_header_changes() {
+    use path_match::Kind::Prefix;
+    let value = |name: &str, value: &str, when: i32| ir::HeaderValue {
+        name: name.into(),
+        value: value.into(),
+        when,
+        ..Default::default()
+    };
+    let ret = |text: &str| {
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: text.into(),
+        })
+    };
+    let mut snap = snapshot(
+        vec![route(
+            Prefix,
+            "/",
+            ret(
+                "[$http_x_old][$http_x_new][$http_x_copy][$http_x_there][$http_x_none][$host][$http_x_forwarded_proto]",
+            ),
+        )],
+        vec![],
+    );
+    let present = ir::header_value::When::Present as i32;
+    let absent = ir::header_value::When::Absent as i32;
+    snap.listeners[0].head = Some(ir::RequestHead {
+        scheme: "https".into(),
+        early_headers: vec![
+            ir::HeaderOps {
+                set: vec![
+                    value("X-New", "$http_x_old$uri", 0),
+                    value("Host", "b.test", 0),
+                    value("X-Forwarded-Proto", "ftp", 0),
+                ],
+                add: vec![value("X-There", "added", absent)],
+                remove: vec!["X-Old".into()],
+            },
+            ir::HeaderOps {
+                set: vec![value("X-Copy", "$http_x_new", 0)],
+                add: vec![value("X-None", "no", present)],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let (_, addr) = start(&snap);
+    let mut s = client(addr);
+    for _ in 0..2 {
+        write!(
+            s,
+            "GET /p HTTP/1.1\r\nHost: a\r\nX-Old: 1\r\nX-New: no\r\nX-There: 2\r\n\r\n"
+        )
+        .unwrap();
+        let got = String::from_utf8(read_response(&mut s).1).unwrap();
+        assert_eq!(got, "[][1/p][1/p][2][][b.test][https]");
+    }
+    snap.listeners[0].head.as_mut().unwrap().early_headers[1].set[0].name = "a b".into();
+    let e = proxelo_snapshot::Runtime::build(&snap)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("listeners[0].head.early_headers[1].set[0].name"),
+        "{e}"
+    );
+}
