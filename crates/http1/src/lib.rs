@@ -47,6 +47,9 @@ pub struct HeadRules {
     pub token_names: bool,
     /// An invalid header name is a 400 instead of the line being dropped.
     pub strict_names: bool,
+    /// A chunked request may also have a Content-Length, which is dropped,
+    /// instead of being a 400.
+    pub chunked_length: bool,
 }
 
 impl HeadRules {
@@ -58,6 +61,7 @@ impl HeadRules {
         underscores: false,
         token_names: false,
         strict_names: false,
+        chunked_length: false,
     };
 
     /// Any token is a valid name and only the buffer limits the head, as
@@ -69,6 +73,7 @@ impl HeadRules {
         underscores: true,
         token_names: true,
         strict_names: true,
+        chunked_length: false,
     };
 
     /// Whether nginx accepts `name`; `None` when it is not even a token.
@@ -678,11 +683,15 @@ pub fn parse_request_with(buf: &[u8], req: &mut Request, rules: &HeadRules) -> R
     }
 
     req.body = if framing.transfer_encoding {
-        if framing.content_length.is_some() || version == Version::Http10 {
+        let both = framing.content_length.is_some();
+        if both && !(rules.chunked_length && framing.chunked) || version == Version::Http10 {
             return Err(Error::BadRequest);
         }
         if !framing.chunked {
             return Err(Error::NotImplemented);
+        }
+        if both {
+            req.headers.retain(|h| h.kind != HeaderKind::ContentLength);
         }
         Body::Chunked
     } else {

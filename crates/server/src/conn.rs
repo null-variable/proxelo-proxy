@@ -587,6 +587,7 @@ impl Conn {
             underscores: self.head.underscores,
             token_names: self.head.token_names,
             strict_names: self.head.strict_names,
+            chunked_length: self.head.chunked_length,
         };
         loop {
             if self.buf.end > 0 && parse_request_with(self.buf.filled(), &mut self.x.req, &rules)? {

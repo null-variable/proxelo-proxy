@@ -696,3 +696,30 @@ fn chunked_split_matches_whole() {
         }
     }
 }
+
+#[test]
+fn chunked_with_a_length() {
+    let head = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\nX: y\r\n\r\n";
+    let gzip =
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: gzip\r\n\r\n";
+    let old = b"POST / HTTP/1.0\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let rules = HeadRules {
+        chunked_length: true,
+        ..HeadRules::DEFAULT
+    };
+    let mut r = Request::default();
+    assert_eq!(
+        parse_request_with(head, &mut r, &HeadRules::DEFAULT),
+        Err(Error::BadRequest)
+    );
+    assert_eq!(parse_request_with(head, &mut r, &rules), Ok(true));
+    assert_eq!(r.body, Body::Chunked);
+    let names: Vec<_> = r.headers.iter().map(|h| h.name.get(head)).collect();
+    assert_eq!(names, [&b"Host"[..], b"Transfer-Encoding", b"X"]);
+    for bad in [&gzip[..], old] {
+        assert_eq!(
+            parse_request_with(bad, &mut r, &rules),
+            Err(Error::BadRequest)
+        );
+    }
+}

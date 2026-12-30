@@ -6962,3 +6962,39 @@ fn early_header_changes() {
         "{e}"
     );
 }
+
+/// A chunked request with a Content-Length too: 400, or taken as chunked,
+/// without the length reaching the upstream.
+#[test]
+fn chunked_requests_with_a_length() {
+    use path_match::Kind::Prefix;
+    for allow in [false, true] {
+        let (up, seen) = scripted(|_, s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        });
+        let mut snap = snapshot(vec![route(Prefix, "/", proxy(0))], vec![upstream(&[up], 0)]);
+        snap.listeners[0].head = Some(ir::RequestHead {
+            allow_chunked_length: allow,
+            ..Default::default()
+        });
+        let (_, addr) = start(&snap);
+        let mut s = client(addr);
+        s.write_all(
+            b"POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        )
+        .unwrap();
+        let (head, _) = read_response(&mut s);
+        if !allow {
+            assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+            continue;
+        }
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        // The connection is at the next request.
+        s.write_all(b"GET /b HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        assert!(read_response(&mut s).0.starts_with("HTTP/1.1 200"));
+        let first = seen.recv().unwrap();
+        let first = first.to_ascii_lowercase();
+        assert!(first.starts_with("post /a "), "{first}");
+        assert!(!first.contains("content-length: 3"), "{first}");
+    }
+}
