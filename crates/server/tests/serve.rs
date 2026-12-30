@@ -7224,13 +7224,16 @@ fn access_log_events() {
     let (_, addr) = start(&snap);
 
     let mut s = client(addr);
+    let began = std::time::Instant::now();
     s.write_all(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
     assert_eq!(lines("events.log", 1), ["/a -"], "before the answer");
     assert!(read_response(&mut s).0.starts_with("HTTP/1.1 200"));
+    // One line each 200 ms and one at the end.
+    let most = began.elapsed().as_millis() as usize / 200 + 1;
     assert_eq!(lines("events.log", 2), ["/a -", "/a 200"]);
     assert_eq!(lines("plain.log", 1), ["/a 200"]);
     let every = lines("interval.log", 3);
-    assert!((3..=4).contains(&every.len()), "{every:?}");
+    assert!((3..=most).contains(&every.len()), "{most}: {every:?}");
     assert_eq!(every[0], "/a -");
     assert_eq!(every.last().unwrap(), "/a 200");
 
