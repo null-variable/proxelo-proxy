@@ -112,21 +112,17 @@ impl Conn {
             }
             self.buf.consume(early);
         }
-        let (_, down) = crate::stream::relay(
-            &mut self.client,
-            up,
-            crate::stream::Idle {
-                client_read: None,
-                upstream_read: p.read_timeout,
-                client_send: self.x.http.send_timeout,
-                upstream_send: p.send_timeout,
-            },
-            false,
-            &crate::stream::Rates::default(),
-            &mut picked,
-            None,
-        )
-        .await;
+        crate::log::upgraded(&mut self.x);
+        let idle = crate::stream::Idle {
+            client_read: None,
+            upstream_read: p.read_timeout,
+            client_send: self.x.http.send_timeout,
+            upstream_send: p.send_timeout,
+        };
+        let rates = crate::stream::Rates::default();
+        let work =
+            crate::stream::relay(&mut self.client, up, idle, false, &rates, &mut picked, None);
+        let (_, down) = crate::log::during(&mut self.x, work).await;
         self.x.sent.bytes += down;
         Ok(false)
     }

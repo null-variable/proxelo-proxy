@@ -743,7 +743,7 @@ impl Conn {
             self.out = lines;
         }
         map.insert(http::header::TE, HeaderValue::from_static("trailers"));
-        if let Some(t) = &self.x.trace {
+        if let Some(t) = self.x.trace.filter(|t| !t.detached) {
             let mut v = Vec::with_capacity(55);
             t.traceparent(&mut v);
             if let Ok(v) = HeaderValue::from_bytes(&v) {

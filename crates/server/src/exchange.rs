@@ -268,12 +268,23 @@ pub(crate) struct Exchange {
     pub generate_request_id: bool,
     /// X-Forwarded-Client-Cert headers are dropped.
     pub drop_forwarded_client_cert: bool,
+    /// Decides in its place whether they stay.
+    pub keep_client_cert: Option<std::sync::Arc<proxelo_snapshot::Expr>>,
     /// Changes to the request's headers before anything reads them.
     pub early_headers: std::sync::Arc<[proxelo_snapshot::HeaderOps]>,
     /// They become one of this proxy, by this name, and the client's identity.
     pub forwarded_client_cert_by: Option<std::sync::Arc<str>>,
     /// Whether the request is taken to be https, whatever the connection is.
     pub set_https: Option<bool>,
+    /// Protocols the request may not switch to.
+    pub refused_upgrades: std::sync::Arc<[Box<str>]>,
+    /// `Expect: 100-continue` goes on to the upstream.
+    pub forward_expect: bool,
+    /// A 400 for a request read whole keeps the connection.
+    pub keep_invalid: bool,
+    /// Access logs that also get lines while the request runs, and when the
+    /// next periodic one is due.
+    pub event_logs: Vec<(u32, Option<tokio::time::Instant>)>,
     pub host_rules: proxelo_snapshot::HostRules,
     /// The snapshot answering the request, for its subrequests. `None`
     /// between requests and in the simulator.
@@ -503,9 +514,14 @@ impl Exchange {
             target_rules: proxelo_http1::TargetRules::default(),
             generate_request_id: false,
             drop_forwarded_client_cert: false,
+            keep_client_cert: None,
             early_headers: std::sync::Arc::default(),
             forwarded_client_cert_by: None,
             set_https: None,
+            refused_upgrades: std::sync::Arc::default(),
+            forward_expect: false,
+            keep_invalid: false,
+            event_logs: Vec::new(),
             host_rules: proxelo_snapshot::HostRules::default(),
             active: None,
             paged: false,
@@ -747,7 +763,7 @@ impl Exchange {
     /// connection's identity in their place.
     fn set_client_cert(&mut self) {
         const NAME: &[u8] = b"x-forwarded-client-cert";
-        if !self.drop_forwarded_client_cert && self.forwarded_client_cert_by.is_none() {
+        if self.forwarded_client_cert_by.is_none() && self.keeps_client_cert() {
             return;
         }
         // Also spelled with underscores: $http_* and CGI-style upstreams
@@ -765,6 +781,21 @@ impl Exchange {
                 .headers
                 .push(&mut self.head, NAME, value.as_bytes());
         }
+    }
+
+    fn keeps_client_cert(&self) -> bool {
+        let Some(e) = &self.keep_client_cert else {
+            return !self.drop_forwarded_client_cert;
+        };
+        let request_path = self.received_path();
+        let auth = proxelo_snapshot::Auth {
+            request_path: &request_path,
+            ..crate::access::connection_auth(
+                self,
+                self.tls.as_ref().map_or(b"", |t| &t.server_name),
+            )
+        };
+        e.eval_auth(self, &auth)
     }
 
     /// Has X-Forwarded-Proto tell the scheme the request is given.
@@ -1073,6 +1104,18 @@ impl Exchange {
             Browser::Safari
         } else {
             Browser::Other
+        }
+    }
+
+    /// The answer so far, for expressions; `event` is why they run.
+    pub(crate) fn answer(&self, code: u16, event: &'static str) -> proxelo_snapshot::Response {
+        proxelo_snapshot::Response {
+            code,
+            size: self.sent.body_bytes,
+            duration_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            grpc_status: self.grpc_status.flatten(),
+            event,
+            flag: self.failure.map_or("", |f| f.flag()),
         }
     }
 

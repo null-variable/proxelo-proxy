@@ -3794,8 +3794,36 @@ fn forwarded_client_certs() {
         }
     }
 
-    // One of the connection's identity takes its place, on each request.
+    // An expression decides for each request, whatever the flag says.
     snap.listeners[0].proxy_protocol = true;
+    for drop in [false, true] {
+        snap.listeners[0].head = Some(ir::RequestHead {
+            drop_forwarded_client_cert: drop,
+            keep_client_cert_expr: r#""x-other" in request.headers && request.headers["x-other"] == "b" && auth.destination_port == 80"#.into(),
+            ..Default::default()
+        });
+        snap.listeners[0].address = common::free_addr().to_string();
+        let (_, addr) = start(&snap);
+        for (port, other, want) in [
+            (80, "X-Other: b\r\n", "[URI=a][b]"),
+            (80, "X-Other: c\r\n", "[][c]"),
+            (80, "", "[][]"),
+            (81, "X-Other: b\r\n", "[][b]"),
+        ] {
+            let mut s = client(addr);
+            s.write_all(&mesh_header(([10, 96, 0, 9], port), ""))
+                .unwrap();
+            write!(
+                s,
+                "GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-Client-Cert: URI=a\r\n{other}\r\n"
+            )
+            .unwrap();
+            let got = String::from_utf8(read_response(&mut s).1).unwrap();
+            assert_eq!(got, want, "{port} {other} drop {drop}");
+        }
+    }
+
+    // One of the connection's identity takes its place, on each request.
     snap.listeners[0].head = Some(ir::RequestHead {
         forwarded_client_cert_by: "spiffe://td/wp".into(),
         ..Default::default()
@@ -6997,4 +7025,222 @@ fn chunked_requests_with_a_length() {
         assert!(first.starts_with("post /a "), "{first}");
         assert!(!first.contains("content-length: 3"), "{first}");
     }
+}
+
+fn head_rules(h: ir::RequestHead, routes: Vec<ir::Route>, up: Vec<Upstream>) -> ir::Snapshot {
+    let mut snap = snapshot(routes, up);
+    snap.listeners[0].head = Some(h);
+    snap
+}
+
+/// Requests may not switch to the protocols refused; others go on.
+#[test]
+fn refused_upgrades() {
+    use path_match::Kind::Prefix;
+    let up = echo("a").addr;
+    let snap = head_rules(
+        ir::RequestHead {
+            refused_upgrades: vec!["foo".into()],
+            ..Default::default()
+        },
+        vec![route(Prefix, "/", proxy(0))],
+        vec![upstream(&[up], 0)],
+    );
+    let (_, addr) = start(&snap);
+    for (to, want) in [("FOO", "HTTP/1.1 403"), ("bar", "HTTP/1.1 200")] {
+        let mut s = client(addr);
+        write!(
+            s,
+            "GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: {to}\r\n\r\n"
+        )
+        .unwrap();
+        let (head, _) = read_response(&mut s);
+        assert!(head.starts_with(want), "{to}: {head}");
+    }
+}
+
+/// A request with a bad path was read whole: with keep_invalid the
+/// connection goes on after its 400.
+#[test]
+fn invalid_requests_keep_the_connection() {
+    use path_match::Kind::Prefix;
+    for keep in [false, true] {
+        let snap = head_rules(
+            ir::RequestHead {
+                keep_invalid: keep,
+                ..Default::default()
+            },
+            vec![route(Prefix, "/", proxy(0))],
+            vec![upstream(&[echo("a").addr], 0)],
+        );
+        let (_, addr) = start(&snap);
+        let mut s = client(addr);
+        s.write_all(b"GET /../x HTTP/1.1\r\nHost: a\r\n\r\n")
+            .unwrap();
+        let (head, _) = read_response(&mut s);
+        assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+        assert_eq!(!head.contains("Connection: close"), keep, "{head}");
+        if keep {
+            s.write_all(b"GET /b HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+            assert!(read_response(&mut s).0.starts_with("HTTP/1.1 200"));
+        }
+    }
+}
+
+/// With forward_expect the upstream answers Expect: with a 100, which the
+/// client gets before it sends the body, or with a final answer.
+#[test]
+fn forwarded_expect() {
+    use path_match::Kind::Prefix;
+    for refuse in [false, true] {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut got = Vec::new();
+            let mut b = [0u8; 1024];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut b).unwrap();
+                assert!(n > 0);
+                got.extend_from_slice(&b[..n]);
+            }
+            let head = String::from_utf8(got).unwrap().to_ascii_lowercase();
+            assert!(head.contains("expect: 100-continue"), "{head}");
+            assert!(head.ends_with("\r\n\r\n"), "body before the 100: {head}");
+            if refuse {
+                s.write_all(b"HTTP/1.1 417 No\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                return;
+            }
+            s.write_all(
+                b"HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n",
+            )
+            .unwrap();
+            let mut body = [0u8; 5];
+            s.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"hello");
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+        });
+        let snap = head_rules(
+            ir::RequestHead {
+                forward_expect: true,
+                ..Default::default()
+            },
+            vec![route(Prefix, "/", proxy(0))],
+            vec![upstream(&[up], 0)],
+        );
+        let (_, addr) = start(&snap);
+        let mut s = client(addr);
+        s.write_all(
+            b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+        )
+        .unwrap();
+        if refuse {
+            assert!(read_response(&mut s).0.starts_with("HTTP/1.1 417"));
+        } else {
+            let mut interim = [0u8; 25];
+            s.read_exact(&mut interim).unwrap();
+            assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+            s.write_all(b"hello").unwrap();
+            assert!(read_response(&mut s).0.starts_with("HTTP/1.1 200"));
+        }
+        t.join().unwrap();
+    }
+}
+
+/// Lines when a request arrives, when its connection switches protocols and
+/// while it runs, in the site's further logs too.
+#[test]
+fn access_log_events() {
+    use path_match::Kind::Prefix;
+    let dir = std::env::temp_dir().join(format!("pxlogev-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    let lines = |n: &str, want: usize| {
+        let mut all = Vec::new();
+        for _ in 0..150 {
+            let text = std::fs::read_to_string(dir.join(n)).unwrap_or_default();
+            all = text.lines().map(str::to_owned).collect();
+            if all.len() >= want {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        all
+    };
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let up = l.local_addr().unwrap();
+    let t = thread::spawn(move || {
+        for upgrade in [false, true] {
+            let (mut s, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            let mut b = [0u8; 1024];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut b).unwrap();
+                assert!(n > 0);
+                got.extend_from_slice(&b[..n]);
+            }
+            if upgrade {
+                s.write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: foo\r\n\r\n",
+                )
+                .unwrap();
+            }
+            thread::sleep(Duration::from_millis(700));
+            if !upgrade {
+                s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+                    .unwrap();
+            }
+        }
+    });
+    let mut snap = snapshot(
+        vec![Route {
+            access_log: Some(0),
+            ..route(Prefix, "/", proxy(0))
+        }],
+        vec![upstream(&[up], 0)],
+    );
+    let log = |n: &str| ir::AccessLog {
+        path: path(n),
+        format: "$uri $status".into(),
+        ..Default::default()
+    };
+    snap.access_logs = vec![
+        log("plain.log"),
+        ir::AccessLog {
+            on_request: true,
+            on_upgrade: true,
+            ..log("events.log")
+        },
+        ir::AccessLog {
+            interval_ms: 200,
+            ..log("interval.log")
+        },
+    ];
+    snap.sites[0].more_access_logs = vec![1, 2];
+    let (_, addr) = start(&snap);
+
+    let mut s = client(addr);
+    s.write_all(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert_eq!(lines("events.log", 1), ["/a -"], "before the answer");
+    assert!(read_response(&mut s).0.starts_with("HTTP/1.1 200"));
+    assert_eq!(lines("events.log", 2), ["/a -", "/a 200"]);
+    assert_eq!(lines("plain.log", 1), ["/a 200"]);
+    let every = lines("interval.log", 3);
+    assert!((3..=4).contains(&every.len()), "{every:?}");
+    assert_eq!(every[0], "/a -");
+    assert_eq!(every.last().unwrap(), "/a 200");
+
+    let mut s = client(addr);
+    s.write_all(b"GET /b HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: foo\r\n\r\n")
+        .unwrap();
+    let mut rest = Vec::new();
+    s.read_to_end(&mut rest).unwrap();
+    assert!(rest.starts_with(b"HTTP/1.1 101"));
+    assert_eq!(lines("events.log", 5)[2..], ["/b -", "/b 101", "/b 101"]);
+    t.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

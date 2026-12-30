@@ -44,6 +44,8 @@ pub struct RequestHead {
     pub generate_request_id: bool,
     /// X-Forwarded-Client-Cert headers of the client are dropped.
     pub drop_forwarded_client_cert: bool,
+    /// Decides in its place whether they stay.
+    pub keep_client_cert: Option<Arc<crate::cond::Expr>>,
     /// They become one of this proxy, by this name, and the client's identity.
     pub forwarded_client_cert_by: Option<Arc<str>>,
     /// Whether requests are taken to be https, whatever the connection is.
@@ -52,6 +54,16 @@ pub struct RequestHead {
     pub early_headers: Arc<[HeaderOps]>,
     /// A chunked request may have a Content-Length too, which is dropped.
     pub chunked_length: bool,
+    /// Protocols requests may not switch to.
+    pub refused_upgrades: Arc<[Box<str>]>,
+    /// `Expect: 100-continue` goes on to the upstream.
+    pub forward_expect: bool,
+    /// Ports of the PROXY protocol destination that tell the scheme.
+    pub https_ports: Arc<[u32]>,
+    pub http_ports: Arc<[u32]>,
+    /// A 400 for a request read whole keeps the connection.
+    pub keep_invalid: bool,
+    pub http2: Http2Settings,
     pub host: HostRules,
     /// From the end of the head to the end of the body at most.
     pub request_timeout: Option<Duration>,
@@ -66,6 +78,36 @@ pub struct HostRules {
     pub strip_port: bool,
     /// Without the port the client connected to.
     pub strip_matching_port: bool,
+}
+
+/// How the HTTP/2 connections of clients run; `None` keeps the default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Http2Settings {
+    pub max_streams: Option<u32>,
+    pub stream_window: Option<u32>,
+    pub connection_window: Option<u32>,
+    /// How often a PING goes out, and how long its answer may take.
+    pub ping: Option<(Duration, Duration)>,
+}
+
+impl Http2Settings {
+    fn build(h: Option<&ir::Http2Settings>) -> Self {
+        let Some(h) = h else { return Self::default() };
+        let some = |v: u32| (v != 0).then_some(v);
+        // What HTTP/2 allows.
+        let window = |v: u32| some(v).map(|v| v.clamp(65_535, i32::MAX as u32));
+        Self {
+            max_streams: some(h.max_concurrent_streams),
+            stream_window: window(h.stream_window),
+            connection_window: window(h.connection_window),
+            ping: some(h.ping_interval_ms).map(|i| {
+                (
+                    Duration::from_millis(i.into()),
+                    millis(h.ping_timeout_ms, Duration::from_secs(20)),
+                )
+            }),
+        }
+    }
 }
 
 impl Default for RequestHead {
@@ -87,10 +129,17 @@ impl Default for RequestHead {
             reject_escaped_slashes: false,
             generate_request_id: false,
             drop_forwarded_client_cert: false,
+            keep_client_cert: None,
             forwarded_client_cert_by: None,
             https: None,
             early_headers: Arc::default(),
             chunked_length: false,
+            refused_upgrades: Arc::default(),
+            forward_expect: false,
+            https_ports: Arc::default(),
+            http_ports: Arc::default(),
+            keep_invalid: false,
+            http2: Http2Settings::default(),
             host: HostRules::default(),
             request_timeout: None,
         }
@@ -129,8 +178,19 @@ impl RequestHead {
                 _ => None,
             },
             chunked_length: h.allow_chunked_length,
-            // Their templates need the snapshot's names: see `Runtime::build`.
+            refused_upgrades: h
+                .refused_upgrades
+                .iter()
+                .map(|u| u.as_str().into())
+                .collect(),
+            forward_expect: h.forward_expect,
+            https_ports: h.https_ports.as_slice().into(),
+            http_ports: h.http_ports.as_slice().into(),
+            keep_invalid: h.keep_invalid,
+            http2: Http2Settings::build(h.http2.as_ref()),
+            // These can fail to build: see `runtime::request_head`.
             early_headers: Arc::default(),
+            keep_client_cert: None,
             host: HostRules {
                 strip_dot: h.strip_host_dot,
                 strip_port: h.strip_host_port,
@@ -173,6 +233,8 @@ pub struct Http {
     pub max_body: u64,
     pub body_timeout: Duration,
     pub send_timeout: Duration,
+    /// `send_timeout` once the whole response of the upstream is there.
+    pub flush_timeout: Duration,
     /// Idle time before the next request; `None` closes after the response
     /// (keepalive_timeout 0).
     pub keepalive_timeout: Option<Duration>,
@@ -702,6 +764,7 @@ impl Default for Http {
             max_body: 1024 * 1024,
             body_timeout: Duration::from_secs(60),
             send_timeout: Duration::from_secs(60),
+            flush_timeout: Duration::from_secs(60),
             keepalive_timeout: Some(Duration::from_secs(75)),
             keepalive_header: None,
             keepalive_requests: 1000,
@@ -775,6 +838,10 @@ impl Http {
             },
             body_timeout: millis(h.body_timeout_ms, d.body_timeout),
             send_timeout: millis(h.send_timeout_ms, d.send_timeout),
+            flush_timeout: millis(
+                h.flush_timeout_ms,
+                millis(h.send_timeout_ms, d.send_timeout),
+            ),
             keepalive_timeout: if h.no_keepalive {
                 None
             } else {

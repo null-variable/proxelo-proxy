@@ -409,7 +409,7 @@ fn admit(x: &mut Exchange, active: &Active, s: &Stream, holds: &mut Vec<Hold>) -
 fn finish(active: &Active, s: &Stream, x: &mut Exchange, status: u16) {
     x.sent.status = status;
     if let Some(i) = s.access_log {
-        log::write(&active.logs, &active.rt.access_logs, i, x);
+        log::write(&active.logs, &active.rt.access_logs, i, x, "end");
     }
 }
 

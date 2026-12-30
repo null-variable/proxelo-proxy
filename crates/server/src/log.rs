@@ -290,13 +290,65 @@ pub fn flush(limit: Duration) {
     }
 }
 
-/// Writes the access log line for a finished request.
-pub(crate) fn write(logs: &Logs, cfg: &[AccessLog], index: u32, x: &mut Exchange) {
+/// Writes the lines of a request whose connection switched protocols.
+pub(crate) fn upgraded(x: &mut Exchange) {
+    let Some(active) = x.active.clone() else {
+        return;
+    };
+    for n in 0..x.event_logs.len() {
+        let i = x.event_logs[n].0;
+        if active.rt.access_logs[i as usize].on_upgrade {
+            write(&active.logs, &active.rt.access_logs, i, x, "upgrade");
+        }
+    }
+}
+
+/// Runs `work`, a part of the request, and writes the periodic lines due
+/// meanwhile.
+pub(crate) async fn during<F: Future>(x: &mut Exchange, work: F) -> F::Output {
+    if x.event_logs.iter().all(|l| l.1.is_none()) {
+        return work.await;
+    }
+    tokio::pin!(work);
+    loop {
+        let due = x.event_logs.iter().filter_map(|l| l.1).min();
+        let Some(due) = due else {
+            return work.await;
+        };
+        tokio::select! {
+            biased;
+            out = &mut work => return out,
+            () = tokio::time::sleep_until(due) => {}
+        }
+        let Some(active) = x.active.clone() else {
+            return work.await;
+        };
+        let now = tokio::time::Instant::now();
+        for n in 0..x.event_logs.len() {
+            let (i, at) = x.event_logs[n];
+            if at.is_some_and(|t| t <= now) {
+                let every = active.rt.access_logs[i as usize].interval;
+                x.event_logs[n].1 = every.map(|t| now + t);
+                write(&active.logs, &active.rt.access_logs, i, x, "periodic");
+            }
+        }
+    }
+}
+
+/// Writes the access log line of a request; `event` is why, as in
+/// proxelo.expr.v1.Response.
+pub(crate) fn write(
+    logs: &Logs,
+    cfg: &[AccessLog],
+    index: u32,
+    x: &mut Exchange,
+    event: &'static str,
+) {
     let Some(log) = cfg.get(index as usize) else {
         return;
     };
     if let Some(e) = &log.expr
-        && !e.eval_response(x, x.sent.status, x.sent.body_bytes)
+        && !e.eval_response(x, &x.answer(x.sent.status, event))
     {
         return;
     }

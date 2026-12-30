@@ -79,23 +79,53 @@ impl Expr {
         matches!(self.program.execute(&ctx), Ok(Value::Bool(true)))
     }
 
-    /// `eval` for a finished request, with `response`: the status and the
-    /// body bytes sent, the fields of proxelo.expr.v1.Response.
-    pub fn eval_response(&self, f: &dyn Facts, code: u16, size: u64) -> bool {
+    /// `eval` with `auth`, what is known of the client.
+    pub fn eval_auth(&self, f: &dyn Facts, auth: &Auth<'_>) -> bool {
+        let mut ctx = Context::with_env(Arc::clone(&ENV));
+        ctx.add_variable_from_value("request", request(f));
+        ctx.add_variable_from_value("auth", auth.value());
+        matches!(self.program.execute(&ctx), Ok(Value::Bool(true)))
+    }
+
+    /// `eval` with `response`, the answer so far.
+    pub fn eval_response(&self, f: &dyn Facts, r: &Response) -> bool {
+        let int = |n: u64| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
         let mut ctx = Context::with_env(Arc::clone(&ENV));
         ctx.add_variable_from_value("request", request(f));
         ctx.add_variable_from_value(
             "response",
             HashMap::from([
-                ("code".to_string(), Value::Int(code.into())),
+                ("code".to_string(), Value::Int(r.code.into())),
+                ("size".to_string(), int(r.size)),
+                ("duration_ms".to_string(), int(r.duration_ms)),
                 (
-                    "size".to_string(),
-                    Value::Int(i64::try_from(size).unwrap_or(i64::MAX)),
+                    "grpc_status".to_string(),
+                    Value::Int(r.grpc_status.map_or(-1, i64::from)),
+                ),
+                (
+                    "event".to_string(),
+                    Value::String(Arc::new(r.event.to_string())),
+                ),
+                (
+                    "flag".to_string(),
+                    Value::String(Arc::new(r.flag.to_string())),
                 ),
             ]),
         );
         matches!(self.program.execute(&ctx), Ok(Value::Bool(true)))
     }
+}
+
+/// The answer to a request: the `response` variable, with the fields of
+/// proxelo.expr.v1.Response.
+pub struct Response {
+    pub code: u16,
+    pub size: u64,
+    pub duration_ms: u64,
+    pub grpc_status: Option<u32>,
+    pub event: &'static str,
+    /// Envoy's response flag; empty: none.
+    pub flag: &'static str,
 }
 
 /// Who the earlier access checks found the client to be: the `auth`
@@ -207,6 +237,14 @@ fn json(v: &serde_json::Value) -> Value {
             .into(),
     }
 }
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
+}
+
+impl Eq for Expr {}
 
 impl std::fmt::Debug for Expr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

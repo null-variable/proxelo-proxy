@@ -20,9 +20,25 @@ pub(crate) struct Context {
     /// Zero: none, a new trace.
     pub parent: [u8; 8],
     pub sampled: bool,
+    /// The upstream is not told of this span.
+    pub detached: bool,
+}
+
+/// Whether one of `share` in 10000 requests is this one.
+fn chosen(share: u32) -> bool {
+    share >= 10_000 || crate::upstream::rand() % 10_000 < u64::from(share)
 }
 
 impl Context {
+    /// The context `t` gives a request with traceparent header `header`;
+    /// `client`: it has an X-Client-Trace-Id.
+    pub fn start(t: &Tracer, header: Option<&[u8]>, client: bool) -> Self {
+        let mut c = Self::new(header, t.sample);
+        c.sampled = (c.sampled || client && chosen(t.client)) && chosen(t.overall);
+        c.detached = t.no_propagation;
+        c
+    }
+
     /// The context for a request with traceparent header `header`, or a new
     /// trace sampled at `sample` basis points.
     pub fn new(header: Option<&[u8]>, sample: u32) -> Self {
@@ -36,7 +52,7 @@ impl Context {
             c.sampled = flags & 1 == 1;
         } else {
             random(&mut c.trace);
-            c.sampled = sample >= 10_000 || crate::upstream::rand() % 10_000 < u64::from(sample);
+            c.sampled = chosen(sample);
         }
         c
     }
@@ -157,6 +173,7 @@ pub(crate) fn span(
     context: Context,
     site: &str,
     route: Option<&proxelo_snapshot::Route>,
+    max_path: usize,
 ) -> Span {
     let (start, end) = unix_nanos_ago(x.started.elapsed());
     let method = String::from_utf8_lossy(x.req.method_span.get(&x.head)).into_owned();
@@ -165,7 +182,7 @@ pub(crate) fn span(
         ("http.request.method", Value::Str(method.clone())),
         (
             "url.path",
-            Value::Str(String::from_utf8_lossy(&x.path).into_owned()),
+            Value::Str(String::from_utf8_lossy(&x.path[..x.path.len().min(max_path)]).into_owned()),
         ),
         (
             "server.address",
@@ -424,6 +441,31 @@ mod tests {
     }
 
     #[test]
+    fn shares_of_client_and_overall_sampling() {
+        let mut t = Tracer {
+            endpoint: proxelo_snapshot::Url::parse("http://c:4318/v1/traces").unwrap(),
+            service_name: "edge".into(),
+            sample: 0,
+            headers: Box::default(),
+            queue_size: 10,
+            flush: std::time::Duration::from_secs(1),
+            attributes: Box::default(),
+            no_propagation: true,
+            overall: 10_000,
+            client: 10_000,
+            max_path: usize::MAX,
+        };
+        let parent = Some(&b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"[..]);
+        assert!(!Context::start(&t, None, false).sampled);
+        let c = Context::start(&t, None, true);
+        assert!(c.sampled && c.detached);
+        // The overall share bounds the others, a sampled parent too.
+        t.overall = 0;
+        assert!(!Context::start(&t, None, true).sampled);
+        assert!(!Context::start(&t, parent, false).sampled);
+    }
+
+    #[test]
     fn otlp_json_shape() {
         let t = Tracer {
             endpoint: proxelo_snapshot::Url::parse("http://c:4318/v1/traces").unwrap(),
@@ -433,6 +475,10 @@ mod tests {
             queue_size: 10,
             flush: std::time::Duration::from_secs(1),
             attributes: Box::default(),
+            no_propagation: false,
+            overall: 10_000,
+            client: 0,
+            max_path: usize::MAX,
         };
         let c = Context::new(
             Some(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),

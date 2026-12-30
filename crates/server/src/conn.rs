@@ -284,6 +284,15 @@ fn tracer(site: &proxelo_snapshot::Site, route: Option<u32>) -> Option<u32> {
     }
 }
 
+/// The access logs of a request to `site` that `route` answers.
+fn site_logs(site: &proxelo_snapshot::Site, route: Option<u32>) -> impl Iterator<Item = u32> + '_ {
+    let own = match route {
+        Some(r) => site.routes[r as usize].access_log,
+        None => site.access_log,
+    };
+    own.into_iter().chain(site.more_access_logs.iter().copied())
+}
+
 impl Conn {
     pub fn new(client: Stream, listener: SocketAddr, local: SocketAddr, peer: SocketAddr) -> Self {
         let mut x = Exchange::new(local, peer);
@@ -430,9 +439,24 @@ impl Conn {
                 self.x.generate_request_id = self.head.generate_request_id;
                 self.x.drop_forwarded_client_cert = self.head.drop_forwarded_client_cert;
                 self.x
+                    .keep_client_cert
+                    .clone_from(&self.head.keep_client_cert);
+                self.x
                     .forwarded_client_cert_by
                     .clone_from(&self.head.forwarded_client_cert_by);
-                self.x.set_https = self.head.https;
+                self.x.set_https = self.head.https.or_else(|| {
+                    let port = u32::from(self.x.proxy.as_ref()?.dst.port());
+                    if self.head.https_ports.contains(&port) {
+                        Some(true)
+                    } else {
+                        self.head.http_ports.contains(&port).then_some(false)
+                    }
+                });
+                self.x
+                    .refused_upgrades
+                    .clone_from(&self.head.refused_upgrades);
+                self.x.forward_expect = self.head.forward_expect;
+                self.x.keep_invalid = self.head.keep_invalid;
                 self.x.early_headers.clone_from(&self.head.early_headers);
                 self.x.host_rules = self.head.host;
                 self.x.target_rules = proxelo_http1::TargetRules {
@@ -787,12 +811,8 @@ impl Conn {
         };
         let rt = &active.rt;
         let s = &rt.sites[site as usize];
-        let log_index = match done.route {
-            Some(r) => s.routes[r as usize].access_log,
-            None => s.access_log,
-        };
-        if let Some(i) = log_index {
-            log::write(&active.logs, &rt.access_logs, i, &mut self.x);
+        for i in site_logs(s, done.route) {
+            log::write(&active.logs, &rt.access_logs, i, &mut self.x, "end");
         }
         if let Some(z) = self.x.admission.take() {
             active
@@ -813,10 +833,11 @@ impl Conn {
         if let Some(t) = tracer(s, done.route)
             && let Some(c) = self.x.trace.filter(|c| c.sampled)
         {
-            let mut span =
-                crate::trace::span(&self.x, c, &s.id, done.route.map(|r| &s.routes[r as usize]));
-            span.add(&mut self.x, &rt.tracers[t as usize].attributes);
-            active.tracers[t as usize].push(span, rt.tracers[t as usize].queue_size);
+            let conf = &rt.tracers[t as usize];
+            let route = done.route.map(|r| &s.routes[r as usize]);
+            let mut span = crate::trace::span(&self.x, c, &s.id, route, conf.max_path);
+            span.add(&mut self.x, &conf.attributes);
+            active.tracers[t as usize].push(span, conf.queue_size);
         }
     }
 
@@ -895,6 +916,15 @@ impl Conn {
                 return self.page(400).await;
             }
         }
+        if !self.x.refused_upgrades.is_empty()
+            && let Some(to) = self.upgrade_request()
+        {
+            let to = to.get(&self.x.head);
+            let all = &self.x.refused_upgrades;
+            if all.iter().any(|u| to.eq_ignore_ascii_case(u.as_bytes())) {
+                return self.page(403).await;
+            }
+        }
         // ssl_verify_client: a missing or bad certificate answers 400,
         // which error pages see as 496 or 495, with the server's settings.
         if let Some(code) = self.x.tls.as_ref().and_then(|t| t.client_error()) {
@@ -948,6 +978,7 @@ impl Conn {
         // check it again.
         let mut body_checked = false;
         let mut admission_checked = false;
+        let mut arrival_logged = false;
         let mut image = None;
         let mut xslt = None;
         loop {
@@ -960,6 +991,27 @@ impl Conn {
             }
             let outcome = phases.run(&mut self.x);
             done.route = phases.route;
+            if !self.x.is_sub() {
+                self.x.event_logs.clear();
+                for i in site_logs(site, done.route) {
+                    let l = &active.rt.access_logs[i as usize];
+                    if l.on_request && !arrival_logged {
+                        log::write(
+                            &active.logs,
+                            &active.rt.access_logs,
+                            i,
+                            &mut self.x,
+                            "start",
+                        );
+                    }
+                    if l.on_upgrade || l.interval.is_some() {
+                        let due = l.interval.map(|t| tokio::time::Instant::now() + t);
+                        self.x.event_logs.push((i, due));
+                    }
+                }
+                // An internal redirect is still the same request.
+                arrival_logged = true;
+            }
             if !admission_checked
                 && !self.x.is_sub()
                 && matches!(outcome, Outcome::Proxy(_) | Outcome::Pass(_))
@@ -992,10 +1044,9 @@ impl Conn {
                 && let Some(t) = tracer(site, phases.route)
             {
                 let header = self.x.request_header(b"traceparent");
-                self.x.trace = Some(crate::trace::Context::new(
-                    header,
-                    active.rt.tracers[t as usize].sample,
-                ));
+                let client = self.x.request_header(b"x-client-trace-id").is_some();
+                let t = &active.rt.tracers[t as usize];
+                self.x.trace = Some(crate::trace::Context::start(t, header, client));
             }
             if let Some(d) = phases.delay.take() {
                 tokio::time::sleep(d).await;
@@ -1468,7 +1519,7 @@ impl Conn {
             return false;
         }
         self.client
-            .send(&self.out, self.x.http.send_timeout)
+            .send(&self.out, self.x.http.flush_timeout)
             .await
             .is_ok()
             && keep
@@ -1498,7 +1549,8 @@ impl Conn {
 
     pub async fn page(&mut self, status: u16) -> KeepAlive {
         self.x.paged = true;
-        let keep = self.x.keeps_alive() && keeps_alive(status);
+        let keep =
+            self.x.keeps_alive() && (keeps_alive(status) || status == 400 && self.x.keep_invalid);
         self.out.clear();
         // 495 and 496 are nginx's internal codes; the client sees 400.
         let wire = if matches!(status, 495 | 496) {
