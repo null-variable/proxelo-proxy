@@ -324,6 +324,50 @@ fn grpc_denials_and_failures() {
     assert!(r.starts_with("HTTP/1.1 403"), "{r}");
 }
 
+/// Envoy status_on_error: for a failed check, not for a denial.
+#[test]
+fn failed_checks_get_the_status_on_error() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, _) = grpc_service(rt.handle());
+    let addr = start(
+        rt.handle(),
+        svc,
+        grpc(ForwardAuth {
+            status_on_error: 503,
+            ..Default::default()
+        }),
+    );
+    let r = send(addr, "GET /broken", "\r\n");
+    assert!(r.starts_with("HTTP/1.1 503"), "{r}");
+    let r = send(addr, "GET /plain", "\r\n");
+    assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+
+    let (svc, _) = http_service(|req| {
+        if has(req, "GET /deny") {
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        } else if has(req, "GET /gone") {
+            Vec::new()
+        } else {
+            b"HTTP/1.1 502 Bad Gateway\r\nX-Secret: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        }
+    });
+    let addr = start(
+        rt.handle(),
+        svc,
+        ForwardAuth {
+            uri: "$request_uri".into(),
+            pass_denial: true,
+            status_on_error: 403,
+            ..Default::default()
+        },
+    );
+    for (path, status) in [("/deny", 401), ("/gone", 403), ("/error", 403)] {
+        let r = send(addr, &format!("GET {path}"), "\r\n");
+        assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{path}: {r}");
+        assert!(!r.contains("X-Secret"), "{path}: {r}");
+    }
+}
+
 #[test]
 fn grpc_sends_only_the_listed_headers() {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -646,6 +690,13 @@ fn simulated_site_services() {
         ..auth.clone()
     });
     assert_eq!(run(&pass, vec![answer(302, "X-Tier")]).0, 302);
+    let status = build(ForwardAuth {
+        pass_denial: true,
+        status_on_error: 403,
+        ..auth.clone()
+    });
+    assert_eq!(run(&status, vec![answer(302, "X-Tier")]).0, 302);
+    assert_eq!(run(&status, vec![answer(503, "X-Tier")]).0, 403);
     let open = build(ForwardAuth {
         failure_mode_allow: true,
         ..auth

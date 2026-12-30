@@ -501,6 +501,13 @@ pub(crate) fn assume(
     headers: &[(&str, &str)],
 ) -> Result<(), u16> {
     drop_copied(x, f);
+    if let Some(s) = f.status_on_error
+        && !f.grpc
+        && !f.failure_mode_allow
+        && status >= 500
+    {
+        return Err(s);
+    }
     if (200..300).contains(&status) {
         for (n, v) in headers {
             let n = n.as_bytes();
@@ -579,7 +586,7 @@ impl Conn {
         match r {
             Some(r) => r,
             None if f.failure_mode_allow => Ok(()),
-            None => Err(500),
+            None => Err(f.status_on_error.unwrap_or(500)),
         }
     }
 
@@ -623,7 +630,11 @@ impl Conn {
         if r.error.is_some() && f.failure_mode_allow {
             return None;
         }
-        let fallback = if r.error.is_some() { 500 } else { 403 };
+        let fallback = if r.error.is_some() {
+            f.status_on_error.unwrap_or(500)
+        } else {
+            403
+        };
         let d = r.error.or(r.denied).unwrap_or_default();
         let status = d
             .status
@@ -706,7 +717,7 @@ impl Conn {
             self.x.up_head = before;
         }
         let allowed = (200..300).contains(&status);
-        let failed = status >= 500 && f.failure_mode_allow;
+        let failed = status >= 500 && (f.failure_mode_allow || f.status_on_error.is_some());
         let pass = f.pass_denial && !allowed && !failed;
         self.x.auth_resp.clear();
         self.x.auth_header.clear();
