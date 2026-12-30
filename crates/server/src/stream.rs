@@ -411,6 +411,53 @@ fn finish(active: &Active, s: &Stream, x: &mut Exchange, status: u16) {
     if let Some(i) = s.access_log {
         log::write(&active.logs, &active.rt.access_logs, i, x, "end");
     }
+    if s.routes.iter().all(|r| r.access_logs.is_empty()) {
+        return;
+    }
+    let to = x.proxy.as_ref().map(|h| h.dst);
+    if let Ok(Some(r)) = s.route_index(server_name(x), to) {
+        for &i in &s.routes[r].access_logs {
+            log::write(&active.logs, &active.rt.access_logs, i, x, "end");
+        }
+    }
+}
+
+/// Writes the lines of a connection to an HTTP site when it is dropped.
+pub(crate) struct ConnLog {
+    active: Arc<Active>,
+    site: usize,
+    x: Exchange,
+}
+
+impl ConnLog {
+    /// None when the site logs no connections. Boxed: few connections have
+    /// one, and all of them would carry its size.
+    pub fn new(
+        active: &Arc<Active>,
+        site: usize,
+        local: SocketAddr,
+        proxy: &crate::pp::Header,
+    ) -> Option<Box<Self>> {
+        if active.rt.sites[site].conn_access_logs.is_empty() {
+            return None;
+        }
+        let mut x = exchange(active, local, proxy.src, false);
+        x.proxy = Some(proxy.clone());
+        Some(Box::new(Self {
+            active: Arc::clone(active),
+            site,
+            x,
+        }))
+    }
+}
+
+impl Drop for ConnLog {
+    fn drop(&mut self) {
+        let a = &self.active;
+        for &i in &a.rt.sites[self.site].conn_access_logs {
+            log::write(&a.logs, &a.rt.access_logs, i, &mut self.x, "end");
+        }
+    }
 }
 
 /// The name the client sent in SNI, read by the handshake or ssl_preread.

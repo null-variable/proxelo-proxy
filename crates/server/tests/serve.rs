@@ -3622,6 +3622,93 @@ fn connection_rates_and_authorizations_by_destination() {
     assert!(proxelo_snapshot::validate(&snap).is_err());
 }
 
+/// A line for each connection to a destination, HTTP or not, once it ends,
+/// also for one that was refused.
+#[test]
+fn connection_access_logs_by_destination() {
+    use path_match::Kind::Prefix;
+    let file = std::env::temp_dir().join(format!("pxconnlog-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let lines = |want: usize| {
+        let mut all: Vec<String> = Vec::new();
+        for _ in 0..150 {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            all = text.lines().map(str::to_owned).collect();
+            if all.len() >= want {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        all
+    };
+    let web = action::Kind::Return(ir::ReturnAction {
+        status: 200,
+        text: "web".into(),
+    });
+    let up = canned(b"hello");
+    let mut snap = snapshot(vec![route(Prefix, "/", web)], vec![upstream(&[up], 0)]);
+    let log = |name: &str| ir::AccessLog {
+        path: file.to_string_lossy().into_owned(),
+        format: format!("{name} $proxy_protocol_addr $proxy_protocol_server_port"),
+        ..Default::default()
+    };
+    snap.access_logs = vec![log("web"), log("db")];
+    snap.listeners[0].proxy_protocol = true;
+    snap.listeners[0].destination_stream = Some(0);
+    snap.sites[0].destinations = vec!["10.96.0.9:80".into()];
+    snap.sites[0].conn_access_logs = vec![0];
+    snap.sites[0].conn_authorizations = vec![ir::Authorization {
+        deny: vec![r#"auth.principal.startsWith("spiffe:")"#.into()],
+        ..Default::default()
+    }];
+    snap.streams = vec![ir::Stream {
+        routes: vec![ir::StreamRoute {
+            upstream: 0,
+            destinations: vec!["10.96.0.9:3306".into()],
+            access_logs: vec![1],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    let (_, addr) = start(&snap);
+    let open = |port: u16, id: &str| {
+        let mut s = client(addr);
+        s.write_all(&mesh_header(([10, 96, 0, 9], port), id))
+            .unwrap();
+        s
+    };
+    let mut s = open(80, "");
+    for _ in 0..2 {
+        s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert!(read_response(&mut s).0.starts_with("HTTP/1.1 200"));
+    }
+    // Two requests, and no line while the connection is open.
+    thread::sleep(Duration::from_millis(200));
+    assert!(lines(0).is_empty());
+    drop(s);
+    assert_eq!(lines(1), ["web 10.0.0.1 80"]);
+    let mut b = [0; 5];
+    let mut s = open(80, "spiffe://cluster.local/ns/a/sa/b");
+    assert_eq!(s.read(&mut b).unwrap_or(0), 0);
+    assert_eq!(lines(2)[1..], ["web 10.0.0.1 80"]);
+    let mut s = open(3306, "");
+    s.write_all(b"hi").unwrap();
+    s.read_exact(&mut b).unwrap();
+    drop(s);
+    assert_eq!(lines(3)[2..], ["db 10.0.0.1 3306"]);
+    let _ = std::fs::remove_file(&file);
+
+    let mut bad = snap.clone();
+    bad.sites[0].conn_access_logs = vec![2];
+    assert!(proxelo_snapshot::validate(&bad).is_err());
+    let mut bad = snap.clone();
+    bad.streams[0].routes[0].access_logs = vec![2];
+    assert!(proxelo_snapshot::validate(&bad).is_err());
+    snap.sites[0].conn_authorizations.clear();
+    snap.sites[0].destinations.clear();
+    assert!(proxelo_snapshot::validate(&snap).is_err());
+}
+
 /// The site of a connection's destination may read heads its own way.
 #[test]
 fn rewritten_targets() {

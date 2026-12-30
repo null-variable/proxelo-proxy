@@ -383,6 +383,11 @@ impl Server {
                 return;
             }
         }
+        let _log = proxy.as_ref().and_then(|h| {
+            let l = &active.rt.listeners[index?];
+            let site = l.destination_site(h.dst, h.source_namespace())?;
+            stream::ConnLog::new(&active, site as usize, local, h)
+        });
         // Held until the connection ends.
         let mut holds = Vec::new();
         if let Some(h) = &proxy

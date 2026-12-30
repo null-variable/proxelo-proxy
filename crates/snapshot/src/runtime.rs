@@ -879,6 +879,8 @@ pub struct Site {
     pub conn_rate_limits: Box<[u32]>,
     /// Every one must let such a connection pass.
     pub conn_authorizations: Box<[crate::cond::Authorization]>,
+    /// Indexes into [`Runtime::access_logs`]; such a connection is a line.
+    pub conn_access_logs: Box<[u32]>,
     /// In place of the listener's.
     pub head: Option<RequestHead>,
     pub local_replies: Option<Arc<LocalReplies>>,
@@ -2112,6 +2114,8 @@ pub struct StreamRoute {
     pub shared_bandwidths: Box<[SharedBandwidth]>,
     /// Sent instead of proxying.
     pub direct_response: Option<Box<[u8]>>,
+    /// Indexes into [`Runtime::access_logs`], next to the stream's.
+    pub access_logs: Box<[u32]>,
     pub upstream: u32,
     /// proxy_pass with variables: the expanded host:port; the upstream is
     /// dynamic.
@@ -2258,6 +2262,7 @@ fn stream(
                     })
                     .collect(),
                 direct_response: route.direct_response.as_ref().map(|d| d[..].into()),
+                access_logs: route.access_logs.as_slice().into(),
                 wasm: route
                     .wasm
                     .iter()
@@ -2513,6 +2518,7 @@ impl Runtime {
                 local_replies: b.local_replies(site.local_replies.as_ref())?,
                 proxy_status: b.proxy_status(site.proxy_status.as_ref())?,
                 conn_rate_limits: site.conn_rate_limits.clone().into(),
+                conn_access_logs: site.conn_access_logs.as_slice().into(),
                 conn_authorizations: site
                     .conn_authorizations
                     .iter()

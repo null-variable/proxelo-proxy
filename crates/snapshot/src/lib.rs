@@ -645,6 +645,15 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
                     return field(at, "no such rate zone");
                 }
             }
+            if !route.access_logs.is_empty() {
+                let at = format!("{at}.routes[{r}].access_logs");
+                if st.udp {
+                    return field(at, "is only for TCP");
+                }
+                if route.access_logs.iter().any(|&l| l as usize >= logs) {
+                    return field(at, "no such access log");
+                }
+            }
             if route.upstream as usize >= upstreams {
                 return field(format!("{at}.routes[{r}].upstream"), "no such upstream");
             }
@@ -793,6 +802,7 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
             && !(site.conn_limits.is_empty()
                 && site.conn_rate_limits.is_empty()
                 && site.conn_authorizations.is_empty()
+                && site.conn_access_logs.is_empty()
                 && site.head.is_none())
         {
             return field(
@@ -821,6 +831,9 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
         }
         if site.access_log.is_some_and(|l| l as usize >= logs) {
             return field(format!("sites[{s}].access_log"), "no such access log");
+        }
+        if site.conn_access_logs.iter().any(|&l| l as usize >= logs) {
+            return field(format!("sites[{s}].conn_access_logs"), "no such access log");
         }
         if site.more_access_logs.iter().any(|&l| l as usize >= logs) {
             return field(format!("sites[{s}].more_access_logs"), "no such access log");
