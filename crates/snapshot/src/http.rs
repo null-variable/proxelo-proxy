@@ -50,6 +50,8 @@ pub struct RequestHead {
     pub https: Option<bool>,
     /// Changes to the headers, in order, before anything reads them.
     pub early_headers: Arc<[HeaderOps]>,
+    /// A chunked request may have a Content-Length too, which is dropped.
+    pub chunked_length: bool,
     pub host: HostRules,
     /// From the end of the head to the end of the body at most.
     pub request_timeout: Option<Duration>,
@@ -88,6 +90,7 @@ impl Default for RequestHead {
             forwarded_client_cert_by: None,
             https: None,
             early_headers: Arc::default(),
+            chunked_length: false,
             host: HostRules::default(),
             request_timeout: None,
         }
@@ -125,6 +128,7 @@ impl RequestHead {
                 "https" => Some(true),
                 _ => None,
             },
+            chunked_length: h.allow_chunked_length,
             // Their templates need the snapshot's names: see `Runtime::build`.
             early_headers: Arc::default(),
             host: HostRules {
