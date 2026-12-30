@@ -282,6 +282,10 @@ pub(crate) struct Exchange {
     /// Changes to the responses the proxy makes itself, once the site is
     /// known; not for subrequests.
     pub local_replies: Option<std::sync::Arc<proxelo_snapshot::LocalReplies>>,
+    /// The Proxy-Status header of failed requests, likewise.
+    pub proxy_status: Option<std::sync::Arc<proxelo_snapshot::ProxyStatus>>,
+    /// Why the request failed, for that header.
+    pub failure: Option<crate::proxy_status::Failure>,
     /// The status before they changed it, 0 for none.
     pub local_from: u16,
     /// `$local_reply_body`.
@@ -503,6 +507,8 @@ impl Exchange {
             active: None,
             paged: false,
             local_replies: None,
+            proxy_status: None,
+            failure: None,
             local_from: 0,
             local_body: Vec::new(),
             ssi: None,
@@ -643,6 +649,8 @@ impl Exchange {
         self.filter_close = false;
         self.paged = false;
         self.local_replies = None;
+        self.proxy_status = None;
+        self.failure = None;
         self.local_from = 0;
         if !self.is_sub() {
             self.ssi = None;

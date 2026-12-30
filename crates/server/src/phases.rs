@@ -19,6 +19,7 @@ use proxelo_snapshot::{
 };
 
 use crate::exchange::{Exchange, to_get};
+use crate::proxy_status::Failure;
 pub(crate) use crate::vars::expand;
 
 /// URI changes per request (rewrites that re-search the route and internal
@@ -197,6 +198,7 @@ impl<'s> Phases<'s> {
                         Ok(Some(r)) => Err(Next::Route(r, false)),
                         Ok(None) => {
                             self.note(|| "no route".into());
+                            x.failure = Some(Failure::NoRoute);
                             Err(Next::Error(404))
                         }
                         Err(MatchError) => Err(Next::Error(500)),
@@ -350,6 +352,7 @@ impl<'s> Phases<'s> {
                 });
             } else {
                 if f.abort_bp != 0 && crate::upstream::rand() % 10_000 < u64::from(f.abort_bp) {
+                    x.failure = Some(Failure::Fault);
                     return Err(Next::Error(f.abort_status));
                 }
                 if f.delay_bp != 0 && crate::upstream::rand() % 10_000 < u64::from(f.delay_bp) {

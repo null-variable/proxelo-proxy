@@ -16,6 +16,7 @@ use proxelo_snapshot::{
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
+use crate::proxy_status::Failure;
 use crate::worker;
 
 /// Health and load of one target, shared by every worker and carried over
@@ -752,24 +753,25 @@ impl State {
     }
 
     /// Admits a request under max_requests and the adaptive limit, or says
-    /// what status it gets instead.
-    pub fn admit(&self) -> Result<Admitted, u16> {
+    /// what status it gets instead, and why when Envoy has a response flag
+    /// for it: it has none for the adaptive limit.
+    pub fn admit(&self) -> Result<Admitted, (u16, Option<Failure>)> {
         let Some(c) = self.circuit else {
             return Ok(Admitted(None));
         };
         // A retry budget counts the requests even without max_requests.
         let n = self.load.requests.fetch_add(1, Ordering::Relaxed);
         let refused = if c.max_requests != 0 && n >= c.max_requests {
-            Some(503)
+            Some((503, Some(Failure::Overflow)))
         } else {
             c.adaptive
                 .filter(|a| n >= self.load.limit_now(a))
-                .map(|a| a.status)
+                .map(|a| (a.status, None))
         };
-        if let Some(status) = refused {
+        if let Some(refused) = refused {
             self.load.requests.fetch_sub(1, Ordering::Relaxed);
             self.load.open.fetch_add(1, Ordering::Relaxed);
-            return Err(status);
+            return Err(refused);
         }
         Ok(Admitted(Some((
             self.load.clone(),
@@ -2608,7 +2610,7 @@ mod tests {
         let n = s.load().adaptive_limit.load(Ordering::Relaxed);
         assert!((1..=4).contains(&n), "{n}");
         let _held: Vec<_> = (0..n).map(|_| s.admit().unwrap()).collect();
-        assert_eq!(s.admit().err(), Some(429));
+        assert_eq!(s.admit().err(), Some((429, None)));
     }
 
     #[test]

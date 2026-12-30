@@ -802,6 +802,17 @@ struct Level {
     regex: Box<[(Pattern, u32)]>,
 }
 
+/// The Proxy-Status header (RFC 9209) of responses to failed requests.
+#[derive(Debug)]
+pub struct ProxyStatus {
+    pub name: Box<[u8]>,
+    pub details: bool,
+    /// Envoy's response flags at the end of the details.
+    pub flags: bool,
+    /// Answer with the status the RFC recommends for the error.
+    pub recommended_status: bool,
+}
+
 /// Changes to the responses the proxy makes itself (Envoy
 /// local_reply_config).
 #[derive(Debug)]
@@ -841,6 +852,7 @@ pub struct Site {
     /// In place of the listener's.
     pub head: Option<RequestHead>,
     pub local_replies: Option<Arc<LocalReplies>>,
+    pub proxy_status: Option<Arc<ProxyStatus>>,
     /// The top-level routes, one level per tier, lowest tier first.
     tiers: Box<[Level]>,
     /// Every route: the tree in pre-order, then the named routes. Route
@@ -2458,6 +2470,7 @@ impl Runtime {
                 conn_limits: site.conn_limits.clone().into(),
                 head: site.head.as_ref().map(|h| RequestHead::build(Some(h))),
                 local_replies: b.local_replies(site.local_replies.as_ref())?,
+                proxy_status: b.proxy_status(site.proxy_status.as_ref())?,
                 conn_rate_limits: site.conn_rate_limits.clone().into(),
                 conn_authorizations: site
                     .conn_authorizations
@@ -3328,6 +3341,22 @@ impl SiteBuilder<'_> {
         Ok(Some(Arc::new(LocalReplies {
             mappers,
             format: self.local_reply_format(l.format.as_ref(), "local_replies")?,
+        })))
+    }
+
+    fn proxy_status(
+        &self,
+        p: Option<&ir::ProxyStatus>,
+    ) -> Result<Option<Arc<ProxyStatus>>, BuildError> {
+        let Some(p) = p else { return Ok(None) };
+        if p.name.is_empty() || p.name.bytes().any(|c| c < b' ' || c == 0x7f) {
+            return Err(self.err("proxy_status.name", "not a header value"));
+        }
+        Ok(Some(Arc::new(ProxyStatus {
+            name: p.name.as_bytes().into(),
+            details: !p.no_details,
+            flags: !p.no_flags,
+            recommended_status: p.recommended_status,
         })))
     }
 

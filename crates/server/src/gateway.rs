@@ -20,6 +20,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use crate::conn::{BodyLeft, Conn, Fail, KeepAlive, Sink, upstream_fail};
 use crate::io::write_timeout;
 use crate::proxy::{HEAD_BUF, idempotent, read};
+use crate::proxy_status::Failure;
 use crate::upstream::{Choice, ConnectError, Picked, UpStream};
 use crate::vars::expand;
 use crate::{Active, reply};
@@ -381,7 +382,7 @@ impl Conn {
             if *tries > 0 {
                 crate::upstream::retry(p, ups, choice, *tries, self.x.started)
                     .await
-                    .map_err(|e| e.unwrap_or(status))?;
+                    .map_err(|e| self.x.no_retry(e, status))?;
             }
             let Some(picked) = ups.pick(choice, &self.x.tmpl) else {
                 if ups.full(choice.tried) {
@@ -389,7 +390,9 @@ impl Conn {
                     if ups.wait(Some(deadline)).await {
                         continue;
                     }
+                    self.x.failure = Some(Failure::Overflow);
                 }
+                self.x.failure.get_or_insert(Failure::NoTarget);
                 return Err(status);
             };
             *tries += 1;
@@ -407,6 +410,7 @@ impl Conn {
                     return Ok((picked, s, started));
                 }
                 Err(ConnectError::Failed) => {
+                    self.x.failure = Some(Failure::Connect);
                     ups.errored(i);
                     active.metrics.upstream_failure(p.upstream, i);
                     status = 502;
@@ -415,6 +419,7 @@ impl Conn {
                     }
                 }
                 Err(ConnectError::TimedOut) => {
+                    self.x.failure = Some(Failure::ConnectTimeout);
                     ups.errored(i);
                     active.metrics.upstream_failure(p.upstream, i);
                     status = 504;
@@ -665,7 +670,11 @@ impl Conn {
         // Not while proxy_store saves the response.
         self.x.force_ranges = p.force_ranges && !crate::proxy::stores(route);
         let ups = &active.upstreams[p.upstream as usize];
-        let _admitted = ups.admit()?;
+        self.x.failure = None;
+        let _admitted = ups.admit().map_err(|(status, why)| {
+            self.x.failure = why;
+            status
+        })?;
         let replayable =
             streamed.is_none() && (p.next.non_idempotent || idempotent(self.x.req.method));
         let mut choice = Choice {
@@ -723,6 +732,7 @@ impl Conn {
             }
             match head {
                 Ok(()) => {
+                    self.x.failure = None;
                     let st = self.resp.status;
                     self.x.sent.upstream_status = st;
                     self.x.sent.upstream_header = Some(started.elapsed().as_secs_f64());
@@ -789,6 +799,7 @@ impl Conn {
                 Err(f) => {
                     let timed_out = matches!(f, Fail::UpstreamTimeout);
                     status = if timed_out { 504 } else { 502 };
+                    self.x.failure = Some(Failure::exchanging(status));
                     ups.errored(i);
                     active.metrics.upstream_failure(p.upstream, i);
                     let allowed = if timed_out {
@@ -832,7 +843,11 @@ impl Conn {
 
         let p = &m.proxy;
         let ups = &active.upstreams[p.upstream as usize];
-        let _admitted = ups.admit()?;
+        self.x.failure = None;
+        let _admitted = ups.admit().map_err(|(status, why)| {
+            self.x.failure = why;
+            status
+        })?;
         let mut choice = Choice {
             prefer: self.sticky(active, p.upstream),
             ..Default::default()
@@ -866,6 +881,7 @@ impl Conn {
                     ups.outcome(i, crate::upstream::Outcome::Connected);
                     picked.reached(TimeMetric::Header);
                     self.x.sent.upstream_header = Some(started.elapsed().as_secs_f64());
+                    self.x.failure = None;
                     let st = if found { 200 } else { 404 };
                     self.x.sent.upstream_status = st;
                     active
@@ -886,6 +902,7 @@ impl Conn {
                 Err(f) => {
                     let timed_out = matches!(f, Fail::UpstreamTimeout);
                     status = if timed_out { 504 } else { 502 };
+                    self.x.failure = Some(Failure::exchanging(status));
                     ups.errored(i);
                     active.metrics.upstream_failure(p.upstream, i);
                     let allowed = if timed_out {

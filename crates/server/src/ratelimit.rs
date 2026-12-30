@@ -10,6 +10,7 @@ use proxelo_snapshot::GlobalRateLimit;
 use crate::Active;
 use crate::conn::Conn;
 use crate::exchange::Exchange;
+use crate::proxy_status::Failure;
 use crate::upstream::Choice;
 use crate::vars::expand;
 
@@ -128,6 +129,7 @@ impl Conn {
         let Some(r) = answer else {
             RESULTS[2].fetch_add(1, Ordering::Relaxed);
             return if g.failure_mode_deny {
+                self.x.failure = Some(Failure::RateLimitService);
                 Err(500)
             } else {
                 Ok(())
@@ -150,6 +152,7 @@ impl Conn {
             self.x.rate_headers.extend_from_slice(h.value.as_bytes());
             self.x.rate_headers.extend_from_slice(b"\r\n");
         }
+        self.x.failure = Some(Failure::GlobalRateLimited);
         Err(g.status)
     }
 }

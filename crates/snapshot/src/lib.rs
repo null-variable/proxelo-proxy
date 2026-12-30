@@ -51,11 +51,12 @@ pub use runtime::{
     Dav, ErrorPage, ErrorTarget, FailurePercentage, Fallback, Fault, FileTest, Gateway,
     GatewayParam, GatewayProtocol, HeaderOps, HeaderValue, HealthCheck, LeastTime, Listener,
     ListenerTls, LocalReplies, LocalReplyFormat, LocalReplyMapper, MatchError, Memcached, Mp4,
-    NextOn, OcspResponder, Outlier, Pattern, PostAction, Proxy, Quic, Resolved, Return, Rewrite,
-    RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime, Site, Slashes, SocketOpts,
-    SpanAttribute, Stapling, StaticHandlers, Sticky, StickyCookie, StickyLearn, Stream,
-    StreamContent, StreamRoute, SuccessRate, Target, TargetAddr, TimeMetric, Tracer, TryFiles,
-    Upstream, UpstreamTls, Zones, alias_rest, climbs, discovered_key, parse_size, resolve_key,
+    NextOn, OcspResponder, Outlier, Pattern, PostAction, Proxy, ProxyStatus, Quic, Resolved,
+    Return, Rewrite, RewriteCond, RewriteFlag, RewriteIf, RewriteRule, Route, Runtime, Site,
+    Slashes, SocketOpts, SpanAttribute, Stapling, StaticHandlers, Sticky, StickyCookie,
+    StickyLearn, Stream, StreamContent, StreamRoute, SuccessRate, Target, TargetAddr, TimeMetric,
+    Tracer, TryFiles, Upstream, UpstreamTls, Zones, alias_rest, climbs, discovered_key, parse_size,
+    resolve_key,
 };
 pub use template::{
     Part, Template, Var, uses_sent_headers, uses_tcpinfo, uses_tls_details, variable,

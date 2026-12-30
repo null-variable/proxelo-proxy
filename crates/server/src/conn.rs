@@ -665,6 +665,7 @@ impl Conn {
             let site = &active.rt.sites[i as usize];
             self.x.http = std::sync::Arc::clone(&site.http);
             self.x.local_replies = site.local_replies.clone();
+            self.x.proxy_status = site.proxy_status.clone();
             headers::response(&mut self.x, &site.response_headers, wire, None, |_| false);
         }
         self.out.clear();
@@ -873,6 +874,7 @@ impl Conn {
         self.x.http = std::sync::Arc::clone(&site.http);
         if !self.x.is_sub() {
             self.x.local_replies = site.local_replies.clone();
+            self.x.proxy_status = site.proxy_status.clone();
         }
         // For answers made before a route's rules apply.
         self.x.no_server = headers::clears_server(&site.response_headers, false);
