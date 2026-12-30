@@ -2,6 +2,7 @@
 //! in the place of a plugin: one gRPC stream for each request, with a message
 //! and its answer for each step.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,12 +11,16 @@ use h2::client::ResponseFuture;
 use h2::{RecvStream, SendStream};
 use prost::Message;
 use proxelo_http1::is_token;
-use proxelo_snapshot::ExternalProcessor;
+use proxelo_snapshot::{Attribute, ExternalProcessor, MutationRules, NamePattern, ProcessingMode};
+use tokio::time::Instant;
 
 use super::{Local, Pairs, Plugin, Step, Stream};
 use crate::upstream::{Choice, State};
 
 const PATH: &str = "/envoy.service.ext_proc.v3.ExternalProcessor/Process";
+
+/// The name attributes go under.
+const FILTER: &str = "envoy.filters.http.ext_proc";
 
 /// What an answer may take beside a body.
 const MESSAGE_MAX: u64 = 1 << 20;
@@ -33,10 +38,30 @@ struct ProcessingRequest {
     request_body: Option<HttpBody>,
     #[prost(message, optional, tag = "5")]
     response_body: Option<HttpBody>,
+    #[prost(message, optional, tag = "6")]
+    request_trailers: Option<HttpTrailers>,
     #[prost(message, optional, tag = "7")]
     response_trailers: Option<HttpTrailers>,
+    #[prost(map = "string, message", tag = "9")]
+    attributes: HashMap<String, Struct>,
     #[prost(message, optional, tag = "11")]
     protocol: Option<Protocol>,
+}
+
+/// google.protobuf.Struct.
+#[derive(Clone, PartialEq, Message)]
+struct Struct {
+    #[prost(map = "string, message", tag = "1")]
+    fields: HashMap<String, Value>,
+}
+
+/// google.protobuf.Value, one of these.
+#[derive(Clone, PartialEq, Message)]
+struct Value {
+    #[prost(double, optional, tag = "2")]
+    number: Option<f64>,
+    #[prost(string, optional, tag = "3")]
+    string: Option<String>,
 }
 
 /// ProtocolConfiguration: the body modes, in the first message.
@@ -50,6 +75,69 @@ struct Protocol {
 
 /// ProcessingMode.BodySendMode.
 const BUFFERED: i32 = 2;
+
+/// ProcessingMode. Headers and trailers: 0 leaves the setting, 1 sends, 2
+/// does not. Bodies: a BodySendMode.
+#[derive(Clone, PartialEq, Message)]
+struct ModeOverride {
+    #[prost(int32, tag = "1")]
+    request_headers: i32,
+    #[prost(int32, tag = "2")]
+    response_headers: i32,
+    #[prost(int32, tag = "3")]
+    request_body: i32,
+    #[prost(int32, tag = "4")]
+    response_body: i32,
+    #[prost(int32, tag = "5")]
+    request_trailers: i32,
+    #[prost(int32, tag = "6")]
+    response_trailers: i32,
+}
+
+impl ModeOverride {
+    /// `conf` with the changes. `None` for a body mode other than BUFFERED.
+    fn over(&self, conf: ProcessingMode) -> Option<ProcessingMode> {
+        let send = |v: i32, conf: bool| match v {
+            0 => conf,
+            v => v == 1,
+        };
+        let body = |v: i32| match v {
+            0 => Some(false),
+            BUFFERED => Some(true),
+            _ => None,
+        };
+        Some(ProcessingMode {
+            request_headers: send(self.request_headers, conf.request_headers),
+            response_headers: send(self.response_headers, conf.response_headers),
+            request_body: body(self.request_body)?,
+            response_body: body(self.response_body)?,
+            request_trailers: send(self.request_trailers, conf.request_trailers),
+            response_trailers: send(self.response_trailers, conf.response_trailers),
+        })
+    }
+}
+
+/// google.protobuf.Duration.
+#[derive(Clone, Copy, PartialEq, Message)]
+struct Span {
+    #[prost(int64, tag = "1")]
+    seconds: i64,
+    #[prost(int32, tag = "2")]
+    nanos: i32,
+}
+
+impl Span {
+    /// Whole milliseconds, when they are 1 to `max`.
+    fn within(self, max: u32) -> Option<Duration> {
+        let ms = self
+            .seconds
+            .checked_mul(1000)?
+            .checked_add(i64::from(self.nanos) / 1_000_000)?;
+        (1..=i64::from(max))
+            .contains(&ms)
+            .then(|| Duration::from_millis(ms as u64))
+    }
+}
 
 #[derive(Clone, PartialEq, Message)]
 struct HeaderMap {
@@ -99,14 +187,17 @@ struct ProcessingResponse {
     request_body: Option<Answer>,
     #[prost(message, optional, tag = "4")]
     response_body: Option<Answer>,
+    #[prost(message, optional, tag = "5")]
+    request_trailers: Option<TrailersAnswer>,
     #[prost(message, optional, tag = "6")]
     response_trailers: Option<TrailersAnswer>,
     #[prost(message, optional, tag = "7")]
     immediate: Option<Immediate>,
-    /// override_message_timeout, which comes alone. Envoy ignores it without
-    /// max_message_timeout.
+    #[prost(message, optional, tag = "9")]
+    mode: Option<ModeOverride>,
+    /// override_message_timeout: only this counts in a message that has it.
     #[prost(message, optional, tag = "10")]
-    timeout: Option<()>,
+    timeout: Option<Span>,
 }
 
 /// HeadersResponse and BodyResponse.
@@ -207,19 +298,22 @@ pub(crate) struct External {
     pub given: bool,
     /// There is no body at all.
     pub end: bool,
-    conf: ExternalProcessor,
+    pub conf: Arc<ExternalProcessor>,
+    /// What it is sent of this request.
+    pub mode: ProcessingMode,
+    /// Values for the next message about the request and the response.
+    request_attributes: Option<Struct>,
+    response_attributes: Option<Struct>,
     plugin: Arc<Plugin>,
     ups: Arc<State>,
     call: Option<Call>,
     /// Nothing more is sent on this request.
     pub done: bool,
-    /// The headers' answer replaced the message, so its body is not sent.
-    replaced: bool,
 }
 
 impl External {
     pub(crate) fn new(
-        conf: ExternalProcessor,
+        conf: Arc<ExternalProcessor>,
         plugin: Arc<Plugin>,
         ups: Arc<State>,
         stream: Stream,
@@ -228,17 +322,42 @@ impl External {
             stream,
             given: false,
             end: false,
+            mode: conf.mode,
+            request_attributes: None,
+            response_attributes: None,
             conf,
             plugin,
             ups,
             call: None,
             done: false,
-            replaced: false,
         }
     }
 
+    /// The largest request body to read for it now. Only a chunked one has
+    /// trailers.
+    pub(crate) fn request_max(&self, chunked: bool) -> Option<u64> {
+        let m = &self.mode;
+        (!self.done && (m.request_body || (m.request_trailers && chunked)))
+            .then_some(self.conf.max_body)
+    }
+
+    /// The largest response body it takes now.
+    pub(crate) fn response_max(&self) -> Option<u64> {
+        (!self.done && self.mode.response_body).then_some(self.conf.max_body)
+    }
+
+    /// Sets the values that go with the first message about the request.
+    pub(crate) fn describe_request(&mut self, value: impl FnMut(&Attribute) -> Vec<u8>) {
+        self.request_attributes = values(&self.conf.request_attributes, value);
+    }
+
+    /// Sets the values that go with the first message about the response.
+    pub(crate) fn describe_response(&mut self, value: impl FnMut(&Attribute) -> Vec<u8>) {
+        self.response_attributes = values(&self.conf.response_attributes, value);
+    }
+
     pub(crate) async fn request_headers(&mut self) -> Step {
-        if !self.conf.request_headers {
+        if !self.mode.request_headers {
             return Step::Continue;
         }
         let m = ProcessingRequest {
@@ -250,21 +369,42 @@ impl External {
     }
 
     pub(crate) async fn request_body(&mut self) -> Step {
-        if std::mem::take(&mut self.replaced) {
+        if !self.mode.request_body {
             return Step::Continue;
         }
         let m = ProcessingRequest {
             request_body: Some(HttpBody {
                 body: self.stream.request_body.clone(),
-                end_of_stream: true,
+                end_of_stream: self.stream.request_trailers.is_empty(),
             }),
             ..Default::default()
         };
         self.step(m, Way::Request, false, |r| r.request_body).await
     }
 
+    pub(crate) async fn request_trailers(&mut self) -> Step {
+        if !self.mode.request_trailers || self.done || self.stream.request_trailers.is_empty() {
+            return Step::Continue;
+        }
+        let m = ProcessingRequest {
+            request_trailers: Some(self.trailers(&self.stream.request_trailers)),
+            ..Default::default()
+        };
+        let r = match self.ask(m, Way::Request).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return Step::Continue,
+            Err(()) => return Step::Respond,
+        };
+        let changed = trailers_changed(
+            &mut self.stream.request_trailers,
+            r.request_trailers,
+            &self.conf.rules,
+        );
+        self.checked(changed)
+    }
+
     pub(crate) async fn response_headers(&mut self) -> Step {
-        if !self.conf.response_headers {
+        if !self.mode.response_headers {
             return Step::Continue;
         }
         let m = ProcessingRequest {
@@ -276,7 +416,7 @@ impl External {
     }
 
     pub(crate) async fn response_body(&mut self) -> Step {
-        if std::mem::take(&mut self.replaced) {
+        if !self.mode.response_body {
             return Step::Continue;
         }
         let m = ProcessingRequest {
@@ -291,26 +431,23 @@ impl External {
     }
 
     pub(crate) async fn response_trailers(&mut self) -> Step {
-        if !self.conf.response_trailers || self.done {
+        if !self.mode.response_trailers || self.done {
             return Step::Continue;
         }
         let m = ProcessingRequest {
-            response_trailers: Some(HttpTrailers {
-                trailers: Some(header_map(&self.stream.response_trailers)),
-            }),
+            response_trailers: Some(self.trailers(&self.stream.response_trailers)),
             ..Default::default()
         };
-        let r = match self.ask(m).await {
+        let r = match self.ask(m, Way::Response).await {
             Ok(Some(r)) => r,
             Ok(None) => return Step::Continue,
             Err(()) => return Step::Respond,
         };
-        let changed = match r.response_trailers {
-            Some(t) => t.headers.map_or(Ok(()), |h| {
-                mutate(&mut self.stream.response_trailers, &h, None)
-            }),
-            None => Err("an answer to something else".into()),
-        };
+        let changed = trailers_changed(
+            &mut self.stream.response_trailers,
+            r.response_trailers,
+            &self.conf.rules,
+        );
         self.checked(changed)
     }
 
@@ -337,8 +474,38 @@ impl External {
 
     fn headers(&self, pairs: &Pairs) -> HttpHeaders {
         HttpHeaders {
-            headers: Some(header_map(pairs)),
+            headers: Some(header_map(pairs, &self.conf)),
             end_of_stream: self.end,
+        }
+    }
+
+    fn trailers(&self, pairs: &Pairs) -> HttpTrailers {
+        HttpTrailers {
+            trailers: Some(header_map(pairs, &self.conf)),
+        }
+    }
+
+    /// Takes the mode the service asks for in its answer to headers.
+    fn change_mode(&mut self, m: &ModeOverride) {
+        let Some(allowed) = &self.conf.overrides else {
+            return;
+        };
+        let Some(mode) = m.over(self.conf.mode) else {
+            eprintln!(
+                "ext_proc {}: asks for a body mode that is not supported",
+                self.plugin.name
+            );
+            return;
+        };
+        // As in Envoy, whatever they say of the request's headers.
+        let same = |a: &ProcessingMode| {
+            *a == ProcessingMode {
+                request_headers: a.request_headers,
+                ..mode
+            }
+        };
+        if allowed.is_empty() || allowed.iter().any(same) {
+            self.mode = mode;
         }
     }
 
@@ -353,11 +520,14 @@ impl External {
         if self.done {
             return Step::Continue;
         }
-        let r = match self.ask(m).await {
+        let r = match self.ask(m, way).await {
             Ok(Some(r)) => r,
             Ok(None) => return Step::Continue,
             Err(()) => return Step::Respond,
         };
+        if let (true, Some(m)) = (head, &r.mode) {
+            self.change_mode(m);
+        }
         let changed = match pick(r) {
             Some(a) => self.apply(a.common.unwrap_or_default(), way, head),
             None => Err("an answer to something else".into()),
@@ -382,17 +552,18 @@ impl External {
             Way::Response => (&mut st.response_headers, &mut st.response_body),
         };
         if let Some(h) = &c.headers {
-            let own: &[u8] = match way {
-                Way::Request => b":path",
-                Way::Response => b":status",
-            };
-            mutate(headers, h, Some(own))?;
+            mutate(headers, h, Some(way), &self.conf.rules)?;
         }
         let replace = c.status == 1;
         if head {
-            self.replaced = replace;
             if !replace {
                 return Ok(()); // Envoy takes a body only with it.
+            }
+            // The rest of the message is not sent.
+            let m = &mut self.mode;
+            match way {
+                Way::Request => (m.request_body, m.request_trailers) = (false, false),
+                Way::Response => (m.response_body, m.response_trailers) = (false, false),
             }
         }
         let new = match c.body {
@@ -414,12 +585,24 @@ impl External {
 
     /// The answer to `m`. `Ok(None)`: go on without the service; `Err`: the
     /// answer to the client is in the stream.
-    async fn ask(&mut self, m: ProcessingRequest) -> Result<Option<ProcessingResponse>, ()> {
-        let t = Duration::from_millis(self.plugin.filter.timeout_ms.into());
-        let r = tokio::time::timeout(t, self.exchange(m))
-            .await
-            .unwrap_or(Err(Fault::Late));
-        match r {
+    async fn ask(
+        &mut self,
+        mut m: ProcessingRequest,
+        way: Way,
+    ) -> Result<Option<ProcessingResponse>, ()> {
+        let attributes = match way {
+            Way::Request => self.request_attributes.take(),
+            Way::Response => self.response_attributes.take(),
+        };
+        if let Some(a) = attributes {
+            m.attributes.insert(FILTER.into(), a);
+        }
+        match self.exchange(m).await {
+            Ok(ProcessingResponse {
+                immediate: Some(_), ..
+            }) if self.conf.disable_immediate_response => self
+                .fail(500, "an immediate response, which is disabled")
+                .map(|()| None),
             Ok(ProcessingResponse {
                 immediate: Some(i), ..
             }) => {
@@ -460,32 +643,31 @@ impl External {
     }
 
     async fn exchange(&mut self, mut m: ProcessingRequest) -> Result<ProcessingResponse, Fault> {
+        let t = Duration::from_millis(self.plugin.filter.timeout_ms.into());
+        let mut deadline = Instant::now() + t;
         if self.call.is_none() {
-            let mode = |max: Option<u64>| if max.is_some() { BUFFERED } else { 0 };
+            let mode = |sent: bool| if sent { BUFFERED } else { 0 };
             m.protocol = Some(Protocol {
-                request_body: mode(self.plugin.request_body),
-                response_body: mode(self.plugin.response_body),
+                request_body: mode(self.mode.request_body),
+                response_body: mode(self.mode.response_body),
             });
-            self.call = Some(self.open().await?);
+            let opened = tokio::time::timeout_at(deadline, self.open()).await;
+            self.call = Some(opened.unwrap_or(Err(Fault::Late))?);
         }
-        let max = MESSAGE_MAX
-            + self
-                .plugin
-                .request_body
-                .max(self.plugin.response_body)
-                .unwrap_or(0);
+        let max = MESSAGE_MAX.saturating_add(self.conf.max_body);
         let c = self.call.as_mut().expect("opened above");
         // One that ended the stream says why in what is read next.
         let _ = c.send.send_data(crate::grpc::frame(&m), false);
         loop {
-            let r = c.read(max).await?;
-            let alone = r.timeout.is_some()
-                && r == ProcessingResponse {
-                    timeout: r.timeout,
-                    ..Default::default()
-                };
-            if !alone {
+            let r = tokio::time::timeout_at(deadline, c.read(max))
+                .await
+                .unwrap_or(Err(Fault::Late))?;
+            let Some(more) = r.timeout else {
                 return Ok(r);
+            };
+            // Envoy ignores one out of range.
+            if let Some(t) = more.within(self.conf.max_timeout_ms) {
+                deadline = Instant::now() + t;
             }
         }
     }
@@ -574,10 +756,54 @@ impl Call {
     }
 }
 
-fn header_map(pairs: &Pairs) -> HeaderMap {
+/// `None` when there are none.
+fn values(l: &[Attribute], mut value: impl FnMut(&Attribute) -> Vec<u8>) -> Option<Struct> {
+    let mut fields = HashMap::new();
+    for a in l {
+        let v = String::from_utf8_lossy(&value(a)).into_owned();
+        let v = match a.number {
+            _ if v.is_empty() => continue,
+            true => match v.parse() {
+                Ok(n) => Value {
+                    number: Some(n),
+                    string: None,
+                },
+                Err(_) => continue,
+            },
+            false => Value {
+                number: None,
+                string: Some(v),
+            },
+        };
+        fields.insert(a.name.to_string(), v);
+    }
+    (!l.is_empty()).then_some(Struct { fields })
+}
+
+fn trailers_changed(
+    pairs: &mut Pairs,
+    answer: Option<TrailersAnswer>,
+    rules: &MutationRules,
+) -> Result<(), String> {
+    match answer {
+        Some(TrailersAnswer { headers: Some(h) }) => mutate(pairs, &h, None, rules),
+        Some(_) => Ok(()),
+        None => Err("an answer to something else".into()),
+    }
+}
+
+/// Whether the service is sent the header `name`, which is lowercase. One
+/// whose match gave up stays here.
+fn forwarded(name: &[u8], conf: &ExternalProcessor) -> bool {
+    let any = |l: &[NamePattern], failed| l.iter().any(|p| p.is_match(name).unwrap_or(failed));
+    !any(&conf.withheld, true) && (conf.forward.is_empty() || any(&conf.forward, false))
+}
+
+fn header_map(pairs: &Pairs, conf: &ExternalProcessor) -> HeaderMap {
     HeaderMap {
         headers: pairs
             .iter()
+            .filter(|(n, _)| forwarded(&n.to_ascii_lowercase(), conf))
             .map(|(n, v)| HeaderValue {
                 key: String::from_utf8_lossy(n).to_ascii_lowercase(),
                 value: String::new(),
@@ -587,47 +813,115 @@ fn header_map(pairs: &Pairs) -> HeaderMap {
     }
 }
 
-/// Applies `m` as Envoy does without mutation_rules: the host, the method and
-/// x-envoy headers stay, and so do those that frame the message. `own` is the
-/// pseudo-header that may be set. What is no header fails.
-fn mutate(pairs: &mut Pairs, m: &HeaderMutation, own: Option<&[u8]>) -> Result<(), String> {
-    let allowed = |n: &[u8]| {
-        crate::extauth::settable(n)
-            && !n
-                .get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case(b"x-envoy-"))
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    Set,
+    Append,
+    Remove,
+}
+
+/// Whether `rules` let the lowercase header `n` change, as Envoy's checker
+/// decides. A match that gave up counts against the change.
+fn permitted(rules: &MutationRules, op: Change, n: &[u8]) -> bool {
+    let system = n.starts_with(b":");
+    if op == Change::Remove && (system || n == b"host") {
+        return false;
+    }
+    let matches = |p: &Option<NamePattern>, failed| {
+        p.as_ref().is_some_and(|p| p.is_match(n).unwrap_or(failed))
+    };
+    if matches(&rules.disallow, true) {
+        return false;
+    }
+    if matches(&rules.allow, false) {
+        return true;
+    }
+    let routing = matches!(n, b"host" | b":authority" | b":method" | b":scheme");
+    !(rules.disallow_all
+        || (routing && !rules.allow_all_routing)
+        || (system && (op == Change::Append || rules.disallow_system))
+        || (n.starts_with(b"x-envoy-") && !rules.allow_envoy))
+}
+
+/// Whether the pseudo-header `n` of `way` may be `v`.
+fn pseudo(way: Option<Way>, n: &[u8], v: &[u8]) -> bool {
+    match (way, n) {
+        (Some(Way::Request), b":path") | (Some(Way::Response), b":status") => true,
+        // The client waits for a body after neither.
+        (Some(Way::Request), b":method") => is_token(v) && v != b"HEAD" && v != b"CONNECT",
+        (Some(Way::Request), b":scheme") => matches!(v, b"http" | b"https"),
+        (Some(Way::Request), b":authority") => {
+            !v.is_empty()
+                && v.iter()
+                    .all(|c| c.is_ascii_graphic() && !b"/?#@\\\"<>".contains(c))
+        }
+        _ => false,
+    }
+}
+
+/// Applies `m` to the headers of `way`, or to trailers, as far as `rules`
+/// allow. Headers that frame the message stay. What is no header fails.
+fn mutate(
+    pairs: &mut Pairs,
+    m: &HeaderMutation,
+    way: Option<Way>,
+    rules: &MutationRules,
+) -> Result<(), String> {
+    let refused = |n: &[u8]| {
+        if rules.disallow_is_error {
+            return Err(format!(
+                "changes {:?}, which is not allowed",
+                String::from_utf8_lossy(n)
+            ));
+        }
+        Ok(())
     };
     for n in &m.remove {
-        let n = n.as_bytes();
-        if n.starts_with(b":") {
-            continue;
-        }
-        if !is_token(n) {
+        let n = n.to_ascii_lowercase().into_bytes();
+        if !n.starts_with(b":") && !is_token(&n) {
             return Err("removes what is no header".into());
         }
-        if allowed(n) {
-            pairs.retain(|(k, _)| !k.eq_ignore_ascii_case(n));
+        if !permitted(rules, Change::Remove, &n) {
+            refused(&n)?;
+        } else if crate::extauth::settable(&n) {
+            pairs.retain(|(k, _)| !k.eq_ignore_ascii_case(&n));
         }
     }
     for o in &m.set {
         let Some(h) = &o.header else { continue };
-        let n = h.key.to_ascii_lowercase().into_bytes();
+        let mut n = h.key.to_ascii_lowercase().into_bytes();
         let v = if h.raw_value.is_empty() {
             h.value.as_bytes()
         } else {
             &h.raw_value
         };
-        let append = o.append == Some(true);
-        if n.starts_with(b":") {
-            if own != Some(&n) || append {
-                continue;
-            }
-        } else if !is_token(&n) || v.iter().any(|c| matches!(c, b'\r' | b'\n' | 0)) {
+        let mut op = match o.append {
+            Some(true) => Change::Append,
+            _ => Change::Set,
+        };
+        if !n.starts_with(b":")
+            && (!is_token(&n) || v.iter().any(|c| matches!(c, b'\r' | b'\n' | 0)))
+        {
             return Err(format!("sets the header {:?} to what is none", h.key));
-        } else if !allowed(&n) {
+        }
+        if !permitted(rules, op, &n) {
+            refused(&n)?;
             continue;
         }
-        if !append {
+        if n == b"host" {
+            // There is one, and it goes by this name here.
+            n = b":authority".to_vec();
+            op = Change::Set;
+        }
+        if n.starts_with(b":") {
+            if !pseudo(way, &n, v) {
+                refused(&n)?;
+                continue;
+            }
+        } else if !crate::extauth::settable(&n) {
+            continue;
+        }
+        if op == Change::Set {
             pairs.retain(|(k, _)| !k.eq_ignore_ascii_case(&n));
         }
         pairs.push((n, v.to_vec()));
@@ -644,7 +938,7 @@ fn immediate(i: Immediate, request: &Pairs) -> Local {
     };
     let mut headers = Pairs::new();
     if let Some(m) = &i.headers
-        && let Err(e) = mutate(&mut headers, m, None)
+        && let Err(e) = mutate(&mut headers, m, None, &MutationRules::default())
     {
         eprintln!("ext_proc: an immediate response {e}");
     }
@@ -721,7 +1015,7 @@ mod tests {
             ],
             remove: vec![":path".into(), "host".into(), "x-none".into()],
         };
-        mutate(&mut p, &m, Some(b":path")).unwrap();
+        mutate(&mut p, &m, Some(Way::Request), &MutationRules::default()).unwrap();
         let want = [
             (":method", "GET"),
             ("x-b", "2"),
@@ -735,7 +1029,7 @@ mod tests {
                 set: vec![bad],
                 remove: vec![],
             };
-            assert!(mutate(&mut p, &m, None).is_err());
+            assert!(mutate(&mut p, &m, None, &MutationRules::default()).is_err());
         }
     }
 

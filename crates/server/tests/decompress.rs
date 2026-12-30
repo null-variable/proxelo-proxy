@@ -322,3 +322,34 @@ fn directions_are_separate() {
     let (_, got) = post(addr, "gzip", &gzip(b"up"));
     assert_eq!(got, b"up");
 }
+
+#[test]
+fn limits_the_ratio() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let limited = |max_ratio| {
+        let mut list = all();
+        list.iter_mut().for_each(|d| d.max_ratio = max_ratio);
+        start(rt.handle(), list, 1 << 22, false)
+    };
+    let addr = limited(100);
+    let zeros = vec![0; 1 << 20];
+    for (e, bomb) in [
+        ("gzip", gzip(&zeros)),
+        ("br", brotli(&zeros)),
+        ("zstd", zstd(&zeros)),
+    ] {
+        let (head, _) = post(addr, e, &bomb);
+        assert!(head.starts_with("http/1.1 400"), "{e}: {head}");
+    }
+    let (_, got) = post(addr, "gzip", &gzip(&text()));
+    assert!(got == text(), "{} bytes", got.len());
+    let (_, got) = send(addr, "GET /gzip", "", b"");
+    assert!(got == text(), "{} bytes", got.len());
+    // The text shrinks to less than half: its response is cut off.
+    let mut s = TcpStream::connect(limited(1)).unwrap();
+    s.write_all(b"GET /gzip HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    assert!(!out.ends_with(b"0\r\n\r\n") && out.len() < text().len());
+}

@@ -177,6 +177,8 @@ pub struct Decompressor {
     pub response_no_transform: bool,
     /// Add the encoding to the request's Accept-Encoding.
     pub advertise: bool,
+    /// Decoded bytes allowed for each encoded one; 0 for any.
+    pub max_ratio: u32,
 }
 
 pub(crate) fn decompressors(list: &[ir::Decompressor]) -> Result<Box<[Decompressor]>, Invalid> {
@@ -202,6 +204,7 @@ pub(crate) fn decompressors(list: &[ir::Decompressor]) -> Result<Box<[Decompress
             request_no_transform: d.request_no_transform,
             response_no_transform: d.response_no_transform,
             advertise: d.advertise,
+            max_ratio: d.max_ratio,
         });
     }
     Ok(out.into())

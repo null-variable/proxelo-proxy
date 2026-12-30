@@ -14,14 +14,51 @@ use crate::io::write_timeout;
 const STEP: usize = 256;
 
 /// The longest trailer section taken.
-const TRAILER_MAX: usize = 64 * 1024;
+pub(crate) const TRAILER_MAX: usize = 64 * 1024;
 
 /// Decoded bytes passed on at once.
 const BATCH: usize = 16 * 1024;
 
+/// Holds a decoder to a number of decoded bytes for each encoded one.
+pub(crate) struct Ratio {
+    max: u64,
+    fed: u64,
+    out: u64,
+}
+
+impl Ratio {
+    pub(crate) fn new(max: u32) -> Option<Self> {
+        (max != 0).then_some(Self {
+            max: max.into(),
+            fed: 0,
+            out: 0,
+        })
+    }
+
+    /// [`Coder::write`], which fails once the output is too large.
+    pub(crate) fn write(
+        &mut self,
+        coder: &mut Coder,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
+        for part in data.chunks(STEP) {
+            let had = out.len();
+            coder.write(part, out)?;
+            self.fed += part.len() as u64;
+            self.out += (out.len() - had) as u64;
+            if self.out > self.fed.saturating_mul(self.max) {
+                return Err(std::io::Error::other("decodes to too much"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The request body's decoder, until its end.
 pub(crate) struct Decode {
     coder: Coder,
+    ratio: Option<Ratio>,
     fed: bool,
     total: u64,
     /// The trailer lines of a chunked body, which go on after it.
@@ -32,6 +69,7 @@ pub(crate) struct Decode {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Undo {
     pub encoding: Encoding,
+    pub max_ratio: u32,
     /// The Content-Encoding that is left, empty for none.
     pub rest: Vec<u8>,
 }
@@ -79,6 +117,7 @@ pub(crate) fn undo<'a>(
     }
     Some(Undo {
         encoding: d.encoding,
+        max_ratio: d.max_ratio,
         rest: parts.next().unwrap_or_default().trim_ascii().to_vec(),
     })
 }
@@ -133,6 +172,7 @@ impl Conn {
         };
         self.decode = Some(Box::new(Decode {
             coder: Coder::decode(u.encoding)?,
+            ratio: Ratio::new(u.max_ratio),
             fed: false,
             total: 0,
             trailer: Vec::new(),
@@ -199,7 +239,11 @@ impl Conn {
         for part in data.chunks(STEP) {
             d.fed = true;
             let had = plain.len();
-            d.coder.write(part, &mut plain).map_err(|_| Fail::BadBody)?;
+            match &mut d.ratio {
+                Some(r) => r.write(&mut d.coder, part, &mut plain),
+                None => d.coder.write(part, &mut plain),
+            }
+            .map_err(|_| Fail::BadBody)?;
             d.total += (plain.len() - had) as u64;
             if d.total > max {
                 return Err(Fail::TooLarge);
@@ -248,7 +292,12 @@ impl Conn {
                         .map_err(upstream_fail)?;
                 }
             }
-            Sink::Collect(v, _) => v.extend_from_slice(plain),
+            Sink::Collect(v, _) => {
+                v.extend_from_slice(plain);
+                if let Some(trailer) = end {
+                    self.x.body_trailer.extend_from_slice(trailer);
+                }
+            }
             Sink::Spool => spool.push(plain),
             Sink::Gateway(s, t, fcgi) => {
                 self.gw_buf.extend_from_slice(plain);
@@ -266,6 +315,7 @@ mod tests {
     fn gzip() -> Decompressor {
         Decompressor {
             encoding: Encoding::Gzip,
+            max_ratio: 0,
             request: true,
             response: false,
             request_no_transform: false,

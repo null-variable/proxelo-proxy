@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncRead;
 
 use proxelo_http1::{
     Body, ChunkedDecoder, HeaderKind, Response, Span, Version, is_token, parse_response, push_hex,
@@ -203,6 +204,8 @@ pub(crate) type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 #[derive(Default)]
 pub(crate) struct Stream {
     pub request_headers: Vec<(Vec<u8>, Vec<u8>)>,
+    /// For an external processor only.
+    pub request_trailers: Vec<(Vec<u8>, Vec<u8>)>,
     pub response_headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub response_trailers: Vec<(Vec<u8>, Vec<u8>)>,
     pub request_body: Vec<u8>,
@@ -596,18 +599,33 @@ impl Plugin {
         }
     }
 
+    /// The largest request body to read for it.
+    fn request_max(&self, chunked: bool) -> Option<u64> {
+        match &self.filter.external {
+            Some(e) => {
+                (e.mode.request_body || (e.mode.request_trailers && chunked)).then_some(e.max_body)
+            }
+            None => self.request_body,
+        }
+    }
+
     /// Opens a stream context for one request.
     pub(crate) fn open(
         self: &Arc<Self>,
         stream: Stream,
         upstreams: &[Arc<State>],
     ) -> Result<Session, Failed> {
-        if let Some(e) = self.filter.external {
+        if let Some(e) = &self.filter.external {
             let ups = upstreams[e.upstream as usize].clone();
             return Ok(Session {
                 plugin: self.clone(),
                 vm: None,
-                external: Some(Box::new(External::new(e, self.clone(), ups, stream))),
+                external: Some(Box::new(External::new(
+                    e.clone(),
+                    self.clone(),
+                    ups,
+                    stream,
+                ))),
                 id: 0,
                 upstreams: Box::default(),
                 calls: JoinSet::new(),
@@ -663,8 +681,10 @@ impl Session {
 
     /// The largest response body it takes now.
     fn response_max(&self) -> Option<u64> {
-        let done = self.external.as_ref().is_some_and(|e| e.done);
-        self.plugin.response_body.filter(|_| !done)
+        match &self.external {
+            Some(e) => e.response_max(),
+            None => self.plugin.response_body,
+        }
     }
 
     pub(crate) fn stream(&mut self) -> &mut Stream {
@@ -794,6 +814,14 @@ impl Session {
             None => Ok(0),
         });
         self.settle(r).await
+    }
+
+    /// The body and, for an external processor, the trailers.
+    async fn request_rest(&mut self) -> Result<Step, Failed> {
+        match (self.request_body().await?, &mut self.external) {
+            (Step::Continue, Some(e)) => Ok(e.request_trailers().await),
+            (step, _) => Ok(step),
+        }
     }
 
     pub(crate) async fn response_headers(&mut self, end: bool) -> Result<Step, Failed> {
@@ -1989,6 +2017,36 @@ fn replace_path(x: &mut Exchange, before: &Pairs, now: &Pairs) -> Result<(), u16
     Ok(())
 }
 
+/// Takes the method, host and scheme an external processor changed. A HEAD
+/// is still answered as one.
+fn replace_routing(x: &mut Exchange, before: &Pairs, now: &Pairs) {
+    let changed = |name: &[u8]| {
+        let get = |pairs: &Pairs| {
+            let p = pairs.iter().rfind(|(n, _)| n == name);
+            p.map(|(_, v)| v.clone())
+        };
+        get(now).filter(|v| get(before).as_ref() != Some(v))
+    };
+    if let Some(v) = changed(b":method") {
+        let start = x.head.len();
+        x.head.extend_from_slice(&v);
+        x.req.method_span = Span::new(start, x.head.len());
+        if x.req.method != proxelo_http1::Method::Head {
+            // Caching and retries go by what is sent.
+            x.req.method = proxelo_http1::Method::from_bytes(&v);
+        }
+        x.lookup_vals.fill(None);
+    }
+    if let Some(v) = changed(b":authority") {
+        x.set_host(&v);
+        x.lookup_vals.fill(None);
+    }
+    if let Some(v) = changed(b":scheme") {
+        x.set_https = Some(v == b"https");
+        x.lookup_vals.fill(None);
+    }
+}
+
 /// Changes the request headers of `x` from `before` to `now`.
 fn replace_headers(x: &mut Exchange, before: &Pairs, now: &Pairs) {
     let mut headers = std::mem::take(&mut x.req.headers);
@@ -2034,6 +2092,38 @@ fn set_lengths(pairs: &mut Pairs, framing: &Pairs) {
     pairs.extend_from_slice(framing);
 }
 
+/// The field lines of a trailer section.
+fn field_pairs(raw: &[u8]) -> Pairs {
+    raw.split(|&c| c == b'\n')
+        .filter_map(|line| {
+            let colon = line.iter().position(|&c| c == b':')?;
+            Some((
+                line[..colon].to_vec(),
+                line[colon + 1..].trim_ascii().to_vec(),
+            ))
+        })
+        .collect()
+}
+
+fn push_fields(out: &mut Vec<u8>, pairs: &Pairs) {
+    for (k, v) in pairs {
+        // Anything else would end the line or the message.
+        if proxelo_http1::is_token(k) && !v.iter().any(|c| matches!(c, b'\r' | b'\n' | 0)) {
+            out.extend_from_slice(k);
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(v);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+}
+
+/// What `t` expands to.
+fn value(x: &mut Exchange, t: &proxelo_snapshot::Template) -> Vec<u8> {
+    let mut out = Vec::new();
+    crate::vars::expand_into(x, t, &mut out, None);
+    out
+}
+
 /// `body` as one chunk, with `trailer`.
 pub(crate) fn push_chunked(out: &mut Vec<u8>, body: &[u8], trailer: &[u8]) {
     if !body.is_empty() {
@@ -2048,13 +2138,14 @@ pub(crate) fn push_chunked(out: &mut Vec<u8>, body: &[u8], trailer: &[u8]) {
 }
 
 impl Conn {
-    /// Puts `new` where [`peek_body`](Self::peek_body) put `old`.
-    fn replace_body(&mut self, old: &[u8], new: &[u8]) {
+    /// Puts `new` where [`peek_body`](Self::peek_body) put `old`, with
+    /// `trailer` in the place of the one it came with.
+    fn replace_body(&mut self, old: &[u8], new: &[u8], trailer: &[u8]) {
         let mut data = Vec::with_capacity(new.len() + 32 + self.buf.end);
         let framed = if matches!(self.body, BodyLeft::Chunked(..)) {
             let mut was = Vec::new();
-            push_chunked(&mut was, old, b"");
-            push_chunked(&mut data, new, b"");
+            push_chunked(&mut was, old, &self.x.body_trailer);
+            push_chunked(&mut data, new, trailer);
             was.len()
         } else {
             data.extend_from_slice(new);
@@ -2138,13 +2229,19 @@ impl Conn {
             return Ok(());
         }
         self.wasm_req = None;
-        let max = plugins().filter_map(|p| p.request_body).max();
         let end = matches!(self.body, BodyLeft::None);
+        let chunked = matches!(self.body, BodyLeft::Chunked(..));
+        let max = plugins().filter_map(|p| p.request_max(chunked)).max();
         let mut body = match max {
             Some(max) => self.peek_body(max).await?,
             None => None,
         };
-        let read = body.clone();
+        let mut read = body.clone();
+        let mut trailers = match body {
+            Some(_) => field_pairs(&self.x.body_trailer),
+            None => Pairs::new(),
+        };
+        let mut read_trailers = trailers.clone();
         let mut headers = request_pairs(&self.x);
         let props = properties(&mut self.x);
         // An earlier phase may have left some.
@@ -2158,10 +2255,14 @@ impl Conn {
                 ..Stream::default()
             };
             share(&meta, &mut stream);
-            let given = body
+            let max = p.request_max(chunked);
+            let mut given = body
                 .as_ref()
-                .is_some_and(|b| p.request_body.is_some_and(|m| b.len() as u64 <= m));
-            if p.filter.external.is_some() && p.request_body.is_some() && !given && !end {
+                .is_some_and(|b| max.is_some_and(|m| b.len() as u64 <= m));
+            if given {
+                stream.request_trailers = trailers.clone();
+            }
+            if p.filter.external.is_some() && max.is_some() && !given && !end {
                 self.x.req.keep_alive = false;
                 return Err(413);
             }
@@ -2169,11 +2270,34 @@ impl Conn {
                 Ok(mut s) => {
                     if let Some(e) = &mut s.external {
                         (e.given, e.end) = (given, end);
+                        e.describe_request(|a| value(&mut self.x, &a.value));
                     }
-                    let r = match s.request_headers(!given).await {
-                        Ok(Step::Continue) if given => s.request_body().await,
-                        r => r,
-                    };
+                    let mut r = s.request_headers(!given).await;
+                    if let (Ok(Step::Continue), Some(e), false) =
+                        (&r, &mut s.external, given || end)
+                        && let Some(max) = e.request_max(chunked)
+                    {
+                        // It asked for the body in its answer.
+                        if body.is_none() {
+                            body = self.peek_body(max).await?;
+                            read = body.clone();
+                            if body.is_some() {
+                                trailers = field_pairs(&self.x.body_trailer);
+                                read_trailers = trailers.clone();
+                            }
+                        }
+                        let Some(b) = body.as_ref().filter(|b| b.len() as u64 <= max) else {
+                            self.x.req.keep_alive = false;
+                            return Err(413);
+                        };
+                        e.stream.request_body = b.clone();
+                        e.stream.request_trailers = trailers.clone();
+                        e.given = true;
+                        given = true;
+                    }
+                    if given && matches!(r, Ok(Step::Continue)) {
+                        r = s.request_rest().await;
+                    }
                     match r {
                         Ok(step) => {
                             let st = s.stream();
@@ -2181,6 +2305,7 @@ impl Conn {
                             meta = shared(st);
                             if given {
                                 body = Some(std::mem::take(&mut st.request_body));
+                                trailers = std::mem::take(&mut st.request_trailers);
                             }
                             let local = st.local.take();
                             self.wasm.push(s);
@@ -2207,9 +2332,12 @@ impl Conn {
             }
         }
         if let (Some(old), Some(new)) = (&read, &body)
-            && old != new
+            && (old != new || trailers != read_trailers)
         {
-            self.replace_body(old, new);
+            let mut trailer = Vec::new();
+            push_fields(&mut trailer, &trailers);
+            self.replace_body(old, new, &trailer);
+            self.x.body_trailer = trailer;
         }
         let framing = lengths(&request_pairs(&self.x));
         for pairs in [&mut headers, &mut current] {
@@ -2217,6 +2345,9 @@ impl Conn {
         }
         if current != headers {
             replace_path(&mut self.x, &headers, &current)?;
+            if plugins().any(|p| p.filter.external.is_some()) {
+                replace_routing(&mut self.x, &headers, &current);
+            }
             if phase == WasmPhase::Unspecified {
                 self.wasm_req = Some((headers, current));
             } else {
@@ -2269,6 +2400,7 @@ impl Conn {
         }
         let chunked = matches!(self.body, BodyLeft::Chunked(..)) || self.decode.is_some();
         let mut body = Vec::new();
+        self.x.body_trailer.clear();
         match self.pump_body(Sink::Collect(&mut body, limit)).await {
             Ok(()) => {}
             Err(f) => {
@@ -2278,7 +2410,7 @@ impl Conn {
         }
         let mut data = Vec::with_capacity(body.len() + 32 + self.buf.end);
         if chunked {
-            push_chunked(&mut data, &body, b"");
+            push_chunked(&mut data, &body, &self.x.body_trailer);
             self.body = BodyLeft::Chunked(ChunkedDecoder::new(), 0);
         } else if !body.is_empty() {
             data.extend_from_slice(&body);
@@ -2294,14 +2426,17 @@ impl Conn {
     /// as Envoy does. Returns the headers as the filters left them when they
     /// changed them, paired with the original ones. `Err` is the status to
     /// answer instead.
-    pub(crate) async fn wasm_response(
+    pub(crate) async fn wasm_response<S: AsyncRead + Unpin>(
         &mut self,
         status: u16,
-        held: Option<Held>,
+        up: &mut S,
+        mode: crate::proxy::Mode,
+        t: Duration,
     ) -> Result<Option<(Pairs, Pairs)>, u16> {
         if self.wasm.is_empty() {
             return Ok(None);
         }
+        let mut held = self.hold_body(up, mode, t).await?;
         let mut headers: Pairs = Vec::with_capacity(self.resp.headers.iter().count() + 1);
         headers.push((b":status".to_vec(), status.to_string().into_bytes()));
         for h in self.resp.headers.iter() {
@@ -2326,7 +2461,7 @@ impl Conn {
                 .as_ref()
                 .filter(|b| max.is_some_and(|m| b.len() as u64 <= m))
                 .cloned();
-            let has_body = given.is_some();
+            let mut has_body = given.is_some();
             if let Some(e) = &mut s.external {
                 if body.is_some() && max.is_some() && !has_body {
                     eprintln!("ext_proc {}: the response body is too large", s.plugin.name);
@@ -2334,6 +2469,7 @@ impl Conn {
                 }
                 // A HEAD's answer has a length but no body.
                 (e.given, e.end) = (has_body, end || max.is_some() && !has_body);
+                e.describe_response(|a| value(&mut self.x, &a.value));
             }
             let st = s.stream();
             st.response_body = given.unwrap_or_default();
@@ -2341,10 +2477,32 @@ impl Conn {
             share(&meta, st);
             st.properties
                 .insert(b"response\0code".to_vec(), u64_le(status.into()));
-            let r = match s.response_headers(!has_body).await {
-                Ok(Step::Continue) if has_body => s.response_body().await,
-                r => r,
-            };
+            let mut r = s.response_headers(!has_body).await;
+            if matches!(r, Ok(Step::Continue))
+                && !has_body
+                && !end
+                && s.external.is_some()
+                && let Some(max) = s.response_max()
+            {
+                // It may have asked for the body in its answer.
+                if held.is_none() {
+                    held = self.hold_body(up, mode, t).await?;
+                    body = held.as_ref().map(|h| h.body.clone());
+                }
+                if let (Some(b), Some(e)) = (&body, &mut self.wasm[i].external) {
+                    if b.len() as u64 > max {
+                        eprintln!("ext_proc: the response body is too large");
+                        return Err(500);
+                    }
+                    e.stream.response_body = b.clone();
+                    e.given = true;
+                    has_body = true;
+                }
+            }
+            let s = &mut self.wasm[i];
+            if has_body && matches!(r, Ok(Step::Continue)) {
+                r = s.response_body().await;
+            }
             match r {
                 Ok(step) => {
                     let st = s.stream();
@@ -2408,15 +2566,7 @@ impl Conn {
         if self.wasm.is_empty() || self.x.up_trailers.is_empty() {
             return;
         }
-        let mut current: Pairs = Vec::new();
-        for line in self.x.up_trailers.split(|&c| c == b'\n') {
-            if let Some(colon) = line.iter().position(|&c| c == b':') {
-                current.push((
-                    line[..colon].to_vec(),
-                    line[colon + 1..].trim_ascii().to_vec(),
-                ));
-            }
-        }
+        let mut current = field_pairs(&self.x.up_trailers);
         // The first filter had the response last.
         let mut meta = self.wasm.first_mut().and_then(|s| shared(s.stream()));
         let mut i = self.wasm.len();
@@ -2438,17 +2588,8 @@ impl Conn {
                 }
             }
         }
-        let out = &mut self.x.up_trailers;
-        out.clear();
-        for (k, v) in &current {
-            // Anything else would end the line or the message.
-            if proxelo_http1::is_token(k) && !v.iter().any(|c| matches!(c, b'\r' | b'\n' | 0)) {
-                out.extend_from_slice(k);
-                out.extend_from_slice(b": ");
-                out.extend_from_slice(v);
-                out.extend_from_slice(b"\r\n");
-            }
-        }
+        self.x.up_trailers.clear();
+        push_fields(&mut self.x.up_trailers, &current);
     }
 
     /// A filter's own response for `status`, if one asked for it: its

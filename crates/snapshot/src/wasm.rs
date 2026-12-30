@@ -1,6 +1,11 @@
 //! Runtime form of proxy-wasm filters and the modules they run.
 
+use std::sync::Arc;
+
 use proxelo_api::snapshot::v1 as ir;
+
+use crate::runtime::Pattern;
+use crate::template::Template;
 
 type Invalid = (String, String);
 
@@ -56,22 +61,144 @@ pub struct WasmFilter {
     /// `Runtime::upstreams`.
     pub clusters: Box<[(Box<str>, u32)]>,
     /// The service that takes the module's place.
-    pub external: Option<ExternalProcessor>,
+    pub external: Option<Arc<ExternalProcessor>>,
 }
 
 /// An Envoy external processing service.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ExternalProcessor {
     /// Index into `Runtime::upstreams`.
     pub upstream: u32,
-    pub request_headers: bool,
-    pub response_headers: bool,
-    pub response_trailers: bool,
+    /// What the service is sent unless it asks for something else.
+    pub mode: ProcessingMode,
+    /// Largest body of a request or response it is sent.
+    pub max_body: u64,
     /// When the service fails; `None`: 500, or 504 when it is late.
     pub status_on_error: Option<u16>,
+    pub rules: MutationRules,
+    /// Lowercase names that are sent; empty: all.
+    pub forward: Box<[NamePattern]>,
+    /// Lowercase names that are not.
+    pub withheld: Box<[NamePattern]>,
+    pub request_attributes: Box<[Attribute]>,
+    pub response_attributes: Box<[Attribute]>,
+    /// The longest time the service may ask for; zero: it may not.
+    pub max_timeout_ms: u32,
+    pub disable_immediate_response: bool,
+    /// The modes the service may change to; `None`: it may not, empty: any.
+    pub overrides: Option<Box<[ProcessingMode]>>,
 }
 
-fn external(e: &ir::ExternalProcessor, upstreams: usize) -> Result<ExternalProcessor, Invalid> {
+/// What an external processing service is sent of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessingMode {
+    pub request_headers: bool,
+    pub response_headers: bool,
+    pub request_body: bool,
+    pub response_body: bool,
+    pub request_trailers: bool,
+    pub response_trailers: bool,
+}
+
+/// A value an external processing service is sent.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Attribute {
+    pub name: Box<str>,
+    pub value: Template,
+    pub number: bool,
+}
+
+/// Which headers an external processing service may change.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MutationRules {
+    pub allow_all_routing: bool,
+    pub allow_envoy: bool,
+    pub disallow_system: bool,
+    pub disallow_all: bool,
+    pub allow: Option<NamePattern>,
+    pub disallow: Option<NamePattern>,
+    pub disallow_is_error: bool,
+}
+
+/// A pattern of lowercase header names, equal to one with the same source.
+#[derive(Debug)]
+pub struct NamePattern(Pattern);
+
+impl NamePattern {
+    /// `None` when the match gave up.
+    pub fn is_match(&self, name: &[u8]) -> Option<bool> {
+        self.0.is_match(name).ok()
+    }
+}
+
+impl PartialEq for NamePattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.source() == other.0.source()
+    }
+}
+
+impl Eq for NamePattern {}
+
+fn pattern(source: &str, field: impl FnOnce() -> String) -> Result<NamePattern, Invalid> {
+    Pattern::new(source, false)
+        .map(NamePattern)
+        .map_err(|e| (field(), e))
+}
+
+fn patterns(l: &[String], field: &str) -> Result<Box<[NamePattern]>, Invalid> {
+    l.iter()
+        .enumerate()
+        .map(|(i, p)| pattern(p, || format!("external.{field}[{i}]")))
+        .collect()
+}
+
+fn rules(r: &ir::external_processor::MutationRules) -> Result<MutationRules, Invalid> {
+    let expression = |p: &str, field: &str| {
+        (!p.is_empty())
+            .then(|| pattern(p, || format!("external.mutation_rules.{field}")))
+            .transpose()
+    };
+    Ok(MutationRules {
+        allow_all_routing: r.allow_all_routing,
+        allow_envoy: r.allow_envoy,
+        disallow_system: r.disallow_system,
+        disallow_all: r.disallow_all,
+        allow: expression(&r.allow_expression, "allow_expression")?,
+        disallow: expression(&r.disallow_expression, "disallow_expression")?,
+        disallow_is_error: r.disallow_is_error,
+    })
+}
+
+fn attributes(
+    l: &[ir::external_processor::Attribute],
+    field: &str,
+    names: &[Box<str>],
+) -> Result<Box<[Attribute]>, Invalid> {
+    l.iter()
+        .enumerate()
+        .map(|(i, a)| {
+            if a.name.is_empty() {
+                return Err((
+                    format!("external.{field}[{i}].name"),
+                    "must not be empty".into(),
+                ));
+            }
+            Ok(Attribute {
+                name: a.name.as_str().into(),
+                value: Template::parse_in(&a.value, names)
+                    .map_err(|e| (format!("external.{field}[{i}].value"), e))?,
+                number: a.number,
+            })
+        })
+        .collect()
+}
+
+fn external(
+    e: &ir::ExternalProcessor,
+    f: &ir::WasmFilter,
+    upstreams: usize,
+    names: &[Box<str>],
+) -> Result<ExternalProcessor, Invalid> {
     if e.upstream as usize >= upstreams {
         return Err(("external.upstream".into(), "no such upstream".into()));
     }
@@ -85,12 +212,48 @@ fn external(e: &ir::ExternalProcessor, upstreams: usize) -> Result<ExternalProce
             ));
         }
     };
+    let overrides = e.allow_mode_override.then(|| {
+        e.allowed_modes
+            .iter()
+            .map(|m| ProcessingMode {
+                request_headers: !m.skip_request_headers,
+                response_headers: !m.skip_response_headers,
+                request_body: m.request_body,
+                response_body: m.response_body,
+                request_trailers: m.request_trailers,
+                response_trailers: m.response_trailers,
+            })
+            .collect()
+    });
     Ok(ExternalProcessor {
         upstream: e.upstream,
-        request_headers: !e.skip_request_headers,
-        response_headers: !e.skip_response_headers,
-        response_trailers: e.response_trailers,
+        mode: ProcessingMode {
+            request_headers: !e.skip_request_headers,
+            response_headers: !e.skip_response_headers,
+            request_body: f.request_body,
+            response_body: f.response_body,
+            request_trailers: e.request_trailers,
+            response_trailers: e.response_trailers,
+        },
+        max_body: if f.max_body == 0 {
+            1024 * 1024
+        } else {
+            f.max_body
+        },
         status_on_error,
+        rules: e
+            .mutation_rules
+            .as_ref()
+            .map(rules)
+            .transpose()?
+            .unwrap_or_default(),
+        forward: patterns(&e.forward_headers, "forward_headers")?,
+        withheld: patterns(&e.withheld_headers, "withheld_headers")?,
+        request_attributes: attributes(&e.request_attributes, "request_attributes", names)?,
+        response_attributes: attributes(&e.response_attributes, "response_attributes", names)?,
+        max_timeout_ms: e.max_timeout_ms,
+        disable_immediate_response: e.disable_immediate_response,
+        overrides,
     })
 }
 
@@ -118,8 +281,13 @@ pub(crate) fn filter(
     f: &ir::WasmFilter,
     modules: usize,
     upstreams: usize,
+    names: &[Box<str>],
 ) -> Result<WasmFilter, Invalid> {
-    let external = f.external.map(|e| external(&e, upstreams)).transpose()?;
+    let external = f
+        .external
+        .as_ref()
+        .map(|e| external(e, f, upstreams, names).map(Arc::new))
+        .transpose()?;
     if external.is_none() && f.module as usize >= modules {
         return Err(("module".into(), "no such wasm module".into()));
     }

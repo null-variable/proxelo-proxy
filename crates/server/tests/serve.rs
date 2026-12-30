@@ -6747,7 +6747,7 @@ fn proxy_status() {
             status: 418,
             ..Default::default()
         }],
-        format: None,
+        ..Default::default()
     });
     let (_s, addr) = start(&snap);
     assert_eq!(
@@ -6789,6 +6789,7 @@ fn local_replies() {
             text: text.into(),
             escape_json,
             content_type: content_type.into(),
+            ..Default::default()
         })
     };
     let dead = common::free_addr();
@@ -6840,7 +6841,7 @@ fn local_replies() {
                 ..Default::default()
             },
         ],
-        format: None,
+        ..Default::default()
     });
     let (_, addr) = start(&snap);
     let ask = |method: &str, path: &str, more: &str| {
@@ -6904,6 +6905,7 @@ fn local_replies() {
     snap.sites[0].local_replies = Some(ir::LocalReplies {
         mappers: vec![],
         format: format("$status:$local_reply_body", false, ""),
+        ..Default::default()
     });
     let (_, addr) = start(&snap);
     for (path, want) in [
@@ -6919,6 +6921,127 @@ fn local_replies() {
     // A request that does not parse has the default site's.
     let (head, body) = get(addr, "GET / HTTP/1.1\r\nBad Header\r\n\r\n");
     assert_eq!((status(&head), &body[..]), (400, &b"400:Bad Request"[..]));
+}
+
+/// Custom mappers put a new response in place of the proxy's own, never of an
+/// upstream's, and the other mappers see that one too.
+#[test]
+fn local_replies_custom() {
+    use path_match::Kind::Prefix;
+    let e = echo("a");
+    let dead = common::free_addr();
+    let ops = |name: &str, value: &str| {
+        Some(ir::HeaderOps {
+            set: vec![ir::HeaderValue {
+                name: name.into(),
+                value: value.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    };
+    let ret = |status, text: &str| {
+        action::Kind::Return(ir::ReturnAction {
+            status,
+            text: text.into(),
+        })
+    };
+    let mut snap = snapshot(
+        vec![
+            route(Prefix, "/", proxy(0)),
+            route(Prefix, "/dead", proxy(1)),
+            route(Prefix, "/403", ret(403, "no")),
+            route(Prefix, "/404", ret(404, "none")),
+            route(Prefix, "/moved", ret(301, "/new")),
+        ],
+        vec![upstream(&[e.addr], 0), upstream(&[dead], 0)],
+    );
+    snap.sites[0].local_replies = Some(ir::LocalReplies {
+        mappers: vec![
+            ir::LocalReplyMapper {
+                expr: "response.code == 502".into(),
+                status: 503,
+                headers: ops("X-Kind", "dead"),
+                ..Default::default()
+            },
+            ir::LocalReplyMapper {
+                expr: "response.code == 499".into(),
+                headers: ops("X-Again", "$status"),
+                ..Default::default()
+            },
+        ],
+        custom: vec![
+            ir::LocalReplyMapper {
+                expr: r#"string(response.code / 100) + "xx" == "5xx" && "x-kind" in response.headers && response.headers["x-kind"] == "dead""#.into(),
+                status: 499,
+                format: Some(ir::LocalReplyFormat {
+                    text: "$status $local_reply_body $sent_http_x_kind [$arg_none]".into(),
+                    omit_empty: true,
+                    ..Default::default()
+                }),
+                headers: ops("X-Was", "$status"),
+                ..Default::default()
+            },
+            ir::LocalReplyMapper {
+                expr: "response.code == 403".into(),
+                body: Some("50% é".into()),
+                ..Default::default()
+            },
+            ir::LocalReplyMapper {
+                expr: "response.code in [200, 301]".into(),
+                body: Some(String::new()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let (_s, addr) = start(&snap);
+    let ask = |method: &str, path: &str, more: &str| {
+        let (head, body) = get(
+            addr,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: example.com\r\n{more}Connection: close\r\n\r\n"
+            ),
+        );
+        (head, String::from_utf8(body).unwrap())
+    };
+    let want = "503 Bad Gateway dead []";
+    let (head, body) = ask("GET", "/dead", "");
+    assert_eq!((status(&head), &*body), (499, want), "{head}");
+    // The headers of the old response are gone, those for all stay.
+    assert!(
+        !head.contains("X-Kind") && !head.contains("text/html") && head.contains("\r\nServer: "),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\nX-Was: 503\r\n") && head.contains("\r\nX-Again: 499\r\n"),
+        "{head}"
+    );
+    assert_eq!(head.matches("Content-Length: ").count(), 1, "{head}");
+    let (head, body) = ask("HEAD", "/dead", "");
+    assert!(
+        head.contains(&format!("Content-Length: {}\r\n", want.len())),
+        "{head}"
+    );
+    assert_eq!(body, "");
+
+    let (head, body) = ask("GET", "/403", "");
+    assert_eq!((status(&head), &*body), (403, "50% é"));
+    let (head, body) = ask("GET", "/403", "Content-Type: application/grpc\r\n");
+    assert_eq!((status(&head), &*body), (200, ""), "{head}");
+    for line in [
+        "Content-Type: application/grpc",
+        "grpc-status: 7",
+        "grpc-message: 50%25 %C3%A9",
+    ] {
+        assert!(head.contains(&format!("\r\n{line}\r\n")), "{head}");
+    }
+
+    let (head, body) = ask("GET", "/moved", "");
+    assert_eq!((status(&head), &*body), (301, ""));
+    assert!(!head.contains("Location"), "{head}");
+    assert_eq!(ask("GET", "/404", "").1, "none");
+    assert!(ask("GET", "/up", "").1.starts_with("a "));
 }
 
 /// Early header changes apply in order, before routing and before the proxy
