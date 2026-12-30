@@ -456,7 +456,7 @@ fn trailers(list: Box<[HeaderValue]>) -> Option<Arc<[HeaderValue]>> {
 }
 
 /// Changes to a header list: remove, then set, then add.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct HeaderOps {
     pub set: Box<[HeaderValue]>,
     pub add: Box<[HeaderValue]>,
@@ -476,7 +476,7 @@ impl HeaderOps {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct HeaderValue {
     pub name: Box<[u8]>,
     pub value: Template,
@@ -2359,7 +2359,12 @@ impl Runtime {
                 },
                 http3: l.http3,
                 quic: Quic::build(l.quic.as_ref()),
-                head: RequestHead::build(l.head.as_ref()),
+                head: request_head(l.head.as_ref(), &names).map_err(|(field, error)| {
+                    BuildError::Field {
+                        field: format!("listeners[{i}].{field}"),
+                        error,
+                    }
+                })?,
                 passthrough: l.passthrough,
                 destination_stream: l.destination_stream,
                 destinations: HashMap::new(),
@@ -2468,7 +2473,11 @@ impl Runtime {
             sites.push(Site {
                 id: site.id.as_str().into(),
                 conn_limits: site.conn_limits.clone().into(),
-                head: site.head.as_ref().map(|h| RequestHead::build(Some(h))),
+                head: site
+                    .head
+                    .as_ref()
+                    .map(|h| request_head(Some(h), &names).map_err(|(field, e)| b.err(field, e)))
+                    .transpose()?,
                 local_replies: b.local_replies(site.local_replies.as_ref())?,
                 proxy_status: b.proxy_status(site.proxy_status.as_ref())?,
                 conn_rate_limits: site.conn_rate_limits.clone().into(),
@@ -2891,6 +2900,65 @@ impl Runtime {
 }
 
 /// An RFC 9110 token.
+/// The header changes `ops`; an error comes with the field it is about.
+fn header_ops(
+    ops: Option<&ir::HeaderOps>,
+    names: &[Box<str>],
+    at: &str,
+) -> Result<HeaderOps, (String, String)> {
+    let Some(ops) = ops else {
+        return Ok(HeaderOps::default());
+    };
+    Ok(HeaderOps {
+        set: header_values(&ops.set, names, &format!("{at}.set"))?,
+        add: header_values(&ops.add, names, &format!("{at}.add"))?,
+        remove: ops
+            .remove
+            .iter()
+            .map(|n| n.to_ascii_lowercase().into_bytes().into())
+            .collect(),
+    })
+}
+
+fn header_values(
+    list: &[ir::HeaderValue],
+    names: &[Box<str>],
+    at: &str,
+) -> Result<Box<[HeaderValue]>, (String, String)> {
+    list.iter()
+        .enumerate()
+        .map(|(i, h)| {
+            if !valid_name(&h.name) {
+                return Err((format!("{at}[{i}].name"), "not a header name".into()));
+            }
+            Ok(HeaderValue {
+                name: h.name.as_bytes().into(),
+                value: Template::parse_in(&h.value, names)
+                    .map_err(|e| (format!("{at}[{i}].value"), e))?,
+                always: h.always,
+                when: HeaderWhen::try_from(h.when)
+                    .map_err(|_| (format!("{at}[{i}].when"), "unknown condition".into()))?,
+            })
+        })
+        .collect()
+}
+
+/// How request heads are read, with their early header changes.
+fn request_head(
+    h: Option<&ir::RequestHead>,
+    names: &[Box<str>],
+) -> Result<RequestHead, (String, String)> {
+    let early = h.map_or(&[][..], |h| &h.early_headers);
+    Ok(RequestHead {
+        early_headers: early
+            .iter()
+            .enumerate()
+            .map(|(i, ops)| header_ops(Some(ops), names, &format!("head.early_headers[{i}]")))
+            .collect::<Result<_, _>>()?,
+        ..RequestHead::build(h)
+    })
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -3291,28 +3359,6 @@ impl SiteBuilder<'_> {
         })
     }
 
-    fn header_values(
-        &self,
-        list: &[ir::HeaderValue],
-        at: &str,
-    ) -> Result<Box<[HeaderValue]>, BuildError> {
-        list.iter()
-            .enumerate()
-            .map(|(i, h)| {
-                if !valid_name(&h.name) {
-                    return Err(self.err(format!("{at}[{i}].name"), "not a header name"));
-                }
-                Ok(HeaderValue {
-                    name: h.name.as_bytes().into(),
-                    value: self.template(&h.value, &format!("{at}[{i}].value"))?,
-                    always: h.always,
-                    when: HeaderWhen::try_from(h.when)
-                        .map_err(|_| self.err(format!("{at}[{i}].when"), "unknown condition"))?,
-                })
-            })
-            .collect()
-    }
-
     fn local_replies(
         &self,
         l: Option<&ir::LocalReplies>,
@@ -3382,18 +3428,15 @@ impl SiteBuilder<'_> {
     }
 
     fn header_ops(&self, ops: Option<&ir::HeaderOps>, at: &str) -> Result<HeaderOps, BuildError> {
-        let Some(ops) = ops else {
-            return Ok(HeaderOps::default());
-        };
-        Ok(HeaderOps {
-            set: self.header_values(&ops.set, &format!("{at}.set"))?,
-            add: self.header_values(&ops.add, &format!("{at}.add"))?,
-            remove: ops
-                .remove
-                .iter()
-                .map(|n| n.to_ascii_lowercase().into_bytes().into())
-                .collect(),
-        })
+        header_ops(ops, self.names, at).map_err(|(field, e)| self.err(field, e))
+    }
+
+    fn header_values(
+        &self,
+        list: &[ir::HeaderValue],
+        at: &str,
+    ) -> Result<Box<[HeaderValue]>, BuildError> {
+        header_values(list, self.names, at).map_err(|(field, e)| self.err(field, e))
     }
 
     fn gateway(&self, g: &ir::GatewayAction, at: &str) -> Result<Gateway, BuildError> {

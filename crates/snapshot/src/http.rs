@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use proxelo_api::snapshot::v1 as ir;
 
-use crate::runtime::{MatchError, Pattern};
+use crate::runtime::{HeaderOps, MatchError, Pattern};
 use crate::template::Template;
 
 /// How a request head is read before a site is known.
@@ -48,6 +48,8 @@ pub struct RequestHead {
     pub forwarded_client_cert_by: Option<Arc<str>>,
     /// Whether requests are taken to be https, whatever the connection is.
     pub https: Option<bool>,
+    /// Changes to the headers, in order, before anything reads them.
+    pub early_headers: Arc<[HeaderOps]>,
     pub host: HostRules,
     /// From the end of the head to the end of the body at most.
     pub request_timeout: Option<Duration>,
@@ -85,6 +87,7 @@ impl Default for RequestHead {
             drop_forwarded_client_cert: false,
             forwarded_client_cert_by: None,
             https: None,
+            early_headers: Arc::default(),
             host: HostRules::default(),
             request_timeout: None,
         }
@@ -122,6 +125,8 @@ impl RequestHead {
                 "https" => Some(true),
                 _ => None,
             },
+            // Their templates need the snapshot's names: see `Runtime::build`.
+            early_headers: Arc::default(),
             host: HostRules {
                 strip_dot: h.strip_host_dot,
                 strip_port: h.strip_host_port,
