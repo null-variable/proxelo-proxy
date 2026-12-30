@@ -13,6 +13,7 @@ use tokio::io::AsyncRead;
 use crate::conn::{BodyLeft, Conn, Fail, KeepAlive, upstream_fail};
 use crate::exchange::Exchange;
 use crate::io::write_timeout;
+use crate::proxy_status::Failure;
 use crate::upstream::{Choice, Conn as UpConn, ConnectError, State, UpStream, push_host};
 use crate::{Active, compress, headers, reply};
 
@@ -172,7 +173,11 @@ impl Conn {
         let (upstream, ups) =
             crate::dynamic::upstream(active, &mut self.x, p.upstream, p.target.as_deref(), true)
                 .await?;
-        let _admitted = ups.admit()?;
+        self.x.failure = None;
+        let _admitted = ups.admit().map_err(|(status, why)| {
+            self.x.failure = why;
+            status
+        })?;
         let started = Instant::now();
         let mut choice = Choice {
             prefer: self.sticky(active, upstream),
@@ -195,6 +200,7 @@ impl Conn {
                     Ok(()) => {}
                     Err(None) => break,
                     Err(Some(st)) => {
+                        self.x.failure = Some(Failure::Timeout);
                         status = st;
                         break;
                     }
@@ -208,11 +214,14 @@ impl Conn {
                     if ups.wait(Some(deadline)).await {
                         continue;
                     }
+                    self.x.failure = Some(Failure::Overflow);
                 }
+                self.x.failure.get_or_insert(Failure::NoTarget);
                 break;
             };
             let deadline = crate::upstream::deadline(p, self.x.started);
             if deadline.is_some_and(|d| d <= Instant::now()) {
+                self.x.failure = Some(Failure::Timeout);
                 status = 504;
                 break;
             }
@@ -240,6 +249,7 @@ impl Conn {
                     },
                     // Nothing was sent, so any request may move on.
                     Err(ConnectError::Failed) => {
+                        self.x.failure = Some(Failure::Connect);
                         ups.errored(i);
                         active.metrics.upstream_failure(upstream, i);
                         status = 502;
@@ -249,6 +259,7 @@ impl Conn {
                         continue;
                     }
                     Err(ConnectError::TimedOut) => {
+                        self.x.failure = Some(Failure::ConnectTimeout);
                         ups.errored(i);
                         active.metrics.upstream_failure(upstream, i);
                         status = 504;
@@ -324,10 +335,12 @@ impl Conn {
             // failure counts against it, and no other target is tried.
             let Some(exchanged) = exchanged else {
                 self.x.req.keep_alive = false;
+                self.x.failure = Some(Failure::Timeout);
                 return Err(504);
             };
             match exchanged {
                 Ok(()) => {
+                    self.x.failure = None;
                     let st = self.resp.status;
                     self.x.sent.upstream_status = st;
                     self.x.sent.upstream_header = Some(connect.elapsed().as_secs_f64());
@@ -401,6 +414,7 @@ impl Conn {
                         self.x.cut_short = true;
                         if self.x.sent.bytes == 0 {
                             self.x.req.keep_alive = false;
+                            self.x.failure = Some(Failure::Timeout);
                             return Err(504);
                         }
                         return Ok(false);
@@ -420,6 +434,7 @@ impl Conn {
                 }
                 Err(Ok(Retry)) => {
                     // A status listed in next_upstream: try the next target.
+                    self.x.failure = None;
                     let st = self.resp.status;
                     ups.outcome(i, crate::upstream::Outcome::Status(st));
                     if !matches!(st, 403 | 404) {
@@ -439,6 +454,7 @@ impl Conn {
                     }
                     let timed_out = matches!(f, Fail::UpstreamTimeout);
                     status = if timed_out { 504 } else { 502 };
+                    self.x.failure = Some(Failure::exchanging(status));
                     // A pooled connection the upstream closed while idle says
                     // nothing about the target; allow it again on a fresh one.
                     // It may also have closed after it acted on the request,

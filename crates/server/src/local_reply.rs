@@ -9,16 +9,27 @@ use crate::reply;
 use crate::vars::{Escape, expand_into};
 
 impl Conn {
-    /// Changes the complete response in `out`, `body` bytes after its head,
-    /// as the site's local replies say. `text` is its body, also for HEAD;
-    /// `None` for a generated page, which formats see as the reason phrase
-    /// of an error. Returns the status and the body length it has now.
+    /// Finishes the complete response in `out`, one the proxy makes itself:
+    /// the site's local replies, then its Proxy-Status header. Takes and
+    /// returns what [`rewrite_reply`](Self::rewrite_reply) does.
     pub(crate) fn local_reply(
         &mut self,
         status: u16,
         body: usize,
         text: Option<&[u8]>,
     ) -> (u16, usize) {
+        let (new, body) = self.rewrite_reply(status, body, text);
+        if self.x.proxy_status.is_some() {
+            self.x.local_from = status;
+        }
+        (self.proxy_status(new, body), body)
+    }
+
+    /// Changes the complete response in `out`, `body` bytes after its head,
+    /// as the site's local replies say. `text` is its body, also for HEAD;
+    /// `None` for a generated page, which formats see as the reason phrase
+    /// of an error. Returns the status and the body length it has now.
+    fn rewrite_reply(&mut self, status: u16, body: usize, text: Option<&[u8]>) -> (u16, usize) {
         let Some(replies) = self.x.local_replies.clone() else {
             return (status, body);
         };

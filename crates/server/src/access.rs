@@ -9,6 +9,7 @@ use proxelo_snapshot::{Access, Auth, Authorization, BasicAuth, RealIp, WasmPhase
 use crate::Active;
 use crate::conn::Conn;
 use crate::exchange::Exchange;
+use crate::proxy_status::Failure;
 
 /// Parses an address as nginx ngx_parse_addr_port: `ip`, `ip:port` or
 /// `[ip]:port`.
@@ -329,7 +330,10 @@ impl Conn {
             match crate::limits::rate(&mut self.x, rt, &active.zones, &a.rate_limits) {
                 crate::limits::Limited::Pass => {}
                 crate::limits::Limited::Delay(d) => tokio::time::sleep(d).await,
-                crate::limits::Limited::Reject(s) => return Err(s),
+                crate::limits::Limited::Reject(s) => {
+                    self.x.failure = Some(Failure::RateLimited);
+                    return Err(s);
+                }
             }
             crate::limits::conn(
                 &mut self.x,

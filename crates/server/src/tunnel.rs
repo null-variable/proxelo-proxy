@@ -10,6 +10,7 @@ use tokio::time::timeout;
 
 use crate::Active;
 use crate::conn::{Conn, KeepAlive};
+use crate::proxy_status::Failure;
 use crate::reply;
 use crate::upstream::{Choice, ConnectError};
 
@@ -28,7 +29,11 @@ impl Conn {
                 .await?;
         crate::proxy::balancing_key(&mut self.x, &active.rt.upstreams[upstream as usize]);
         let local = crate::edits::bind(&mut self.x, route.edits.as_deref());
-        let _admitted = ups.admit()?;
+        self.x.failure = None;
+        let _admitted = ups.admit().map_err(|(status, why)| {
+            self.x.failure = why;
+            status
+        })?;
         let mut choice = Choice::default();
         let (mut tries, first, mut status) = (0u32, Instant::now(), 502);
         let (mut up, mut picked) = loop {
@@ -40,9 +45,10 @@ impl Conn {
             if tries > 0 {
                 crate::upstream::retry(p, &ups, &mut choice, tries, self.x.started)
                     .await
-                    .map_err(|e| e.unwrap_or(status))?;
+                    .map_err(|e| self.x.no_retry(e, status))?;
             }
             let Some(mut picked) = ups.pick(&mut choice, &self.x.tmpl) else {
+                self.x.failure.get_or_insert(Failure::NoTarget);
                 return Err(status);
             };
             tries += 1;
@@ -65,10 +71,12 @@ impl Conn {
                     active.metrics.upstream_failure(upstream, i);
                     let next = match e {
                         ConnectError::TimedOut => {
+                            self.x.failure = Some(Failure::ConnectTimeout);
                             status = 504;
                             p.next.timeout
                         }
                         ConnectError::Failed => {
+                            self.x.failure = Some(Failure::Connect);
                             status = 502;
                             p.next.error
                         }

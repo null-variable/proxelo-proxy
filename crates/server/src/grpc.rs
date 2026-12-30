@@ -25,6 +25,7 @@ use tokio::time::timeout;
 
 use crate::conn::{Conn, KeepAlive};
 use crate::grpcweb::Web;
+use crate::proxy_status::Failure;
 use crate::transcode::{self, Lines};
 use crate::upstream::{Choice, ConnectError, Pool, State};
 use crate::{Active, headers, reply};
@@ -350,7 +351,11 @@ impl Conn {
         // nginx grpc_pass passes the upstream's trailers (grpc-status).
         self.x.pass_trailers = true;
         let ups = &active.upstreams[p.upstream as usize];
-        let _admitted = ups.admit()?;
+        self.x.failure = None;
+        let _admitted = ups.admit().map_err(|(status, why)| {
+            self.x.failure = why;
+            status
+        })?;
         let mut choice = Choice {
             prefer: self.sticky(active, p.upstream),
             ..Default::default()
@@ -368,13 +373,15 @@ impl Conn {
             if tries > 0 {
                 crate::upstream::retry(p, ups, &mut choice, tries, self.x.started)
                     .await
-                    .map_err(|e| e.unwrap_or(status))?;
+                    .map_err(|e| self.x.no_retry(e, status))?;
             }
             let Some(mut picked) = ups.pick(&mut choice, &self.x.tmpl) else {
+                self.x.failure.get_or_insert(Failure::NoTarget);
                 return Err(status);
             };
             let deadline = crate::upstream::deadline(p, self.x.started);
             if deadline.is_some_and(|d| d <= Instant::now()) {
+                self.x.failure = Some(Failure::Timeout);
                 return Err(504);
             }
             tries += 1;
@@ -388,6 +395,7 @@ impl Conn {
                 Err(st) => {
                     ups.errored(i);
                     active.metrics.upstream_failure(p.upstream, i);
+                    self.x.failure = Some(Failure::connecting(st));
                     status = st;
                     let allowed = if st == 504 {
                         p.next.timeout
@@ -416,6 +424,7 @@ impl Conn {
                 crate::upstream::until(deadline, self.grpc_exchange(send, req, p)).await;
             // The deadline is the request's, not the target's fault.
             let Some(exchanged) = exchanged else {
+                self.x.failure = Some(Failure::Timeout);
                 return Err(504);
             };
             let resp = match exchanged {
@@ -423,6 +432,7 @@ impl Conn {
                 Err(st) => {
                     ups.errored(i);
                     active.metrics.upstream_failure(p.upstream, i);
+                    self.x.failure = Some(Failure::exchanging(st));
                     status = st;
                     let allowed = if st == 504 {
                         p.next.timeout
@@ -435,6 +445,7 @@ impl Conn {
                     continue;
                 }
             };
+            self.x.failure = None;
             let st = resp.status().as_u16();
             ups.outcome(i, crate::upstream::Outcome::Status(st));
             if p.next.on_status(st) {
@@ -493,6 +504,7 @@ impl Conn {
                     }
                     Err(e) => {
                         active.metrics.upstream_failure(p.upstream, i);
+                        self.x.failure = Some(Failure::exchanging(e));
                         return Err(e);
                     }
                 }
@@ -508,6 +520,7 @@ impl Conn {
                     Ok(answer) => json = Some(answer),
                     Err(e) => {
                         active.metrics.upstream_failure(p.upstream, i);
+                        self.x.failure = Some(Failure::exchanging(e));
                         return Err(e);
                     }
                 }

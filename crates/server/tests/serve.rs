@@ -6625,6 +6625,123 @@ fn headers_by_presence() {
 /// Envoy local_reply_config: the first mapper that matches changes a
 /// response the proxy made; an upstream's stays.
 #[test]
+fn proxy_status() {
+    use path_match::Kind::Prefix;
+    let e = echo("a");
+    // Reads a request and closes the connection without an answer.
+    let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = closing.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for c in closing.incoming() {
+            let _ = std::io::Read::read(&mut c.unwrap(), &mut [0; 4096]);
+        }
+    });
+    let ret = |status, text: &str| {
+        action::Kind::Return(ir::ReturnAction {
+            status,
+            text: text.into(),
+        })
+    };
+    let mut snap = snapshot(
+        vec![
+            route(Prefix, "/up", proxy(0)),
+            route(Prefix, "/dead", proxy(1)),
+            route(Prefix, "/closed", proxy(2)),
+            route(Prefix, "/404", ret(404, "")),
+            route(Prefix, "/ok", ret(200, "fine")),
+        ],
+        vec![
+            upstream(&[e.addr], 0),
+            upstream(&[common::free_addr()], 0),
+            upstream(&[closed], 0),
+        ],
+    );
+    let ask = |addr, method: &str, path: &str| {
+        let (head, _) = get(
+            addr,
+            &format!("{method} {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
+        );
+        let line = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Proxy-Status: "))
+            .map(str::to_owned);
+        (status(&head), line)
+    };
+    let some = |s: &str| Some(s.to_owned());
+    let refused = "wp; error=connection_refused; \
+        details=\"upstream_reset_before_response_started{remote_connection_failure}; UF\"";
+
+    // None without the setting.
+    let (_s, addr) = start(&snap);
+    assert_eq!(ask(addr, "GET", "/dead"), (502, None));
+
+    snap.listeners[0].address = common::free_addr().to_string();
+    snap.sites[0].proxy_status = Some(ir::ProxyStatus {
+        name: "wp".into(),
+        ..Default::default()
+    });
+    let (_s, addr) = start(&snap);
+    assert_eq!(ask(addr, "GET", "/dead"), (502, some(refused)));
+    assert_eq!(ask(addr, "HEAD", "/dead"), (502, some(refused)));
+    assert_eq!(
+        ask(addr, "GET", "/closed"),
+        (
+            502,
+            some(
+                "wp; error=connection_terminated; \
+                 details=\"upstream_reset_before_response_started{connection_termination}; UC\""
+            )
+        )
+    );
+    assert_eq!(
+        ask(addr, "GET", "/none"),
+        (
+            404,
+            some("wp; error=destination_not_found; details=\"route_not_found; NR\"")
+        )
+    );
+    // Answers that are no failure.
+    assert_eq!(ask(addr, "GET", "/404"), (404, None));
+    assert_eq!(ask(addr, "GET", "/ok"), (200, None));
+    assert_eq!(ask(addr, "GET", "/up"), (200, None));
+
+    // The recommended status comes after what the local replies say.
+    snap.listeners[0].address = common::free_addr().to_string();
+    snap.sites[0].proxy_status = Some(ir::ProxyStatus {
+        name: "wp".into(),
+        no_flags: true,
+        recommended_status: true,
+        ..Default::default()
+    });
+    snap.sites[0].local_replies = Some(ir::LocalReplies {
+        mappers: vec![ir::LocalReplyMapper {
+            expr: "response.code == 502".into(),
+            status: 418,
+            ..Default::default()
+        }],
+        format: None,
+    });
+    let (_s, addr) = start(&snap);
+    assert_eq!(
+        ask(addr, "GET", "/dead"),
+        (502, some(&refused.replace("; UF", "")))
+    );
+    assert_eq!(ask(addr, "GET", "/none").0, 500);
+
+    snap.listeners[0].address = common::free_addr().to_string();
+    snap.sites[0].proxy_status = Some(ir::ProxyStatus {
+        name: "wp".into(),
+        no_details: true,
+        ..Default::default()
+    });
+    let (_s, addr) = start(&snap);
+    assert_eq!(
+        ask(addr, "GET", "/dead"),
+        (418, some("wp; error=connection_refused"))
+    );
+}
+
+#[test]
 fn local_replies() {
     use path_match::Kind::Prefix;
     let e = echo("a");
