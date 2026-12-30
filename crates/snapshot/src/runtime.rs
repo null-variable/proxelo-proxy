@@ -3619,10 +3619,14 @@ impl Runtime {
 
     /// How request heads on `l` are read: as the site of the connection's
     /// destination says, given with the client's namespace, or else `l`.
-    pub fn head(&self, l: &Listener, to: Option<(SocketAddr, Option<&str>)>) -> RequestHead {
+    pub fn head<'a>(
+        &'a self,
+        l: &'a Listener,
+        to: Option<(SocketAddr, Option<&str>)>,
+    ) -> &'a RequestHead {
         to.and_then(|(to, namespace)| l.destination_site(to, namespace))
-            .and_then(|s| self.sites[s as usize].head)
-            .unwrap_or(l.head)
+            .and_then(|s| self.sites[s as usize].head.as_ref())
+            .unwrap_or(&l.head)
     }
 
     /// The listener bound to `addr`. Snapshots are small and a connection

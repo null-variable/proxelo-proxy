@@ -424,9 +424,14 @@ impl Conn {
             let now = active();
             if let Some(l) = now.rt.listener(self.x.listener) {
                 let to = self.x.proxy.as_ref();
-                self.head = now.rt.head(l, to.map(|h| (h.dst, h.source_namespace())));
+                self.head
+                    .clone_from(now.rt.head(l, to.map(|h| (h.dst, h.source_namespace()))));
                 self.x.keep_slashes = self.head.keep_slashes;
                 self.x.generate_request_id = self.head.generate_request_id;
+                self.x.drop_forwarded_client_cert = self.head.drop_forwarded_client_cert;
+                self.x
+                    .forwarded_client_cert_by
+                    .clone_from(&self.head.forwarded_client_cert_by);
                 self.x.host_rules = self.head.host;
                 self.x.target_rules = proxelo_http1::TargetRules {
                     normalize: self.head.normalize_path,

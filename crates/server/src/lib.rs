@@ -418,7 +418,7 @@ impl Server {
         let Some(acceptor) = acceptor else {
             let head = index.map(|i| {
                 let to = proxy.as_ref().map(|h| (h.dst, h.source_namespace()));
-                active.rt.head(&active.rt.listeners[i], to)
+                active.rt.head(&active.rt.listeners[i], to).clone()
             });
             drop(active);
             // A client that opens with the HTTP/2 preface speaks HTTP/2
