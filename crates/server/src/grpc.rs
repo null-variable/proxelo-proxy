@@ -402,7 +402,7 @@ impl Conn {
             };
             self.x.sent.upstream_connect = Some(started.elapsed().as_secs_f64());
             let req = self
-                .grpc_request(&ups.host, pool, route, web.is_some(), rule, bridge)
+                .grpc_request(ups, pool, route, web.is_some(), rule, bridge)
                 .map_err(|()| 500u16)?;
             // The body was read in full, so the request can go again; once it
             // went out only when the method allows (grpc_next_upstream
@@ -620,7 +620,7 @@ impl Conn {
     /// is a call of its method. With `bridge` it came over HTTP/1.x.
     fn grpc_request(
         &mut self,
-        host: &str,
+        ups: &crate::upstream::State,
         pool: &Pool,
         route: &Route,
         web: bool,
@@ -645,16 +645,18 @@ impl Conn {
         {
             path.truncate(q);
         }
-        let authority = if host.is_empty() {
+        let authority = if ups.host.is_empty() {
             match &pool.addr {
                 proxelo_snapshot::TargetAddr::Inet(a) => a.to_string(),
                 proxelo_snapshot::TargetAddr::Unix(_) => "localhost".into(),
             }
         } else {
-            host.to_string()
+            ups.host.to_string()
         };
+        // Of the upstream's connection, as in nginx, unless it is set.
+        let https = self.x.set_https.unwrap_or(ups.has_tls());
         let uri = http::Uri::builder()
-            .scheme("http")
+            .scheme(if https { "https" } else { "http" })
             .authority(authority)
             .path_and_query(path.as_slice())
             .build();

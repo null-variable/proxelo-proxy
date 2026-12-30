@@ -46,6 +46,8 @@ pub struct RequestHead {
     pub drop_forwarded_client_cert: bool,
     /// They become one of this proxy, by this name, and the client's identity.
     pub forwarded_client_cert_by: Option<Arc<str>>,
+    /// Whether requests are taken to be https, whatever the connection is.
+    pub https: Option<bool>,
     pub host: HostRules,
     /// From the end of the head to the end of the body at most.
     pub request_timeout: Option<Duration>,
@@ -82,6 +84,7 @@ impl Default for RequestHead {
             generate_request_id: false,
             drop_forwarded_client_cert: false,
             forwarded_client_cert_by: None,
+            https: None,
             host: HostRules::default(),
             request_timeout: None,
         }
@@ -114,6 +117,11 @@ impl RequestHead {
             drop_forwarded_client_cert: h.drop_forwarded_client_cert,
             forwarded_client_cert_by: (!h.forwarded_client_cert_by.is_empty())
                 .then(|| h.forwarded_client_cert_by.as_str().into()),
+            https: match h.scheme.as_str() {
+                "http" => Some(false),
+                "https" => Some(true),
+                _ => None,
+            },
             host: HostRules {
                 strip_dot: h.strip_host_dot,
                 strip_port: h.strip_host_port,

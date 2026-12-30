@@ -290,7 +290,7 @@ fn var(x: &mut Exchange, v: Var, out: &mut Vec<u8>) {
         } else {
             &x.host
         }),
-        Var::Scheme => out.extend_from_slice(if x.https() { b"https" } else { b"http" }),
+        Var::Scheme => out.extend_from_slice(if x.https_scheme() { b"https" } else { b"http" }),
         Var::RequestMethod => {
             if x.as_get {
                 out.extend_from_slice(b"GET");

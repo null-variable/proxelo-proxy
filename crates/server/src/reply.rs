@@ -187,9 +187,9 @@ pub(crate) fn push_location_origin(out: &mut Vec<u8>, x: &Exchange) {
         x.local
     } else {
         // The scheme's default port is never written.
-        SocketAddr::new(x.local.ip(), if x.https() { 443 } else { 80 })
+        SocketAddr::new(x.local.ip(), if x.https_scheme() { 443 } else { 80 })
     };
-    push_origin(out, x.https(), x.redirect_host(), local);
+    push_origin(out, x.https_scheme(), x.redirect_host(), local);
 }
 
 /// Appends a decoded path percent-encoded where it could not appear literally

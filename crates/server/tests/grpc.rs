@@ -63,14 +63,18 @@ fn serve(
                     let sni = sni.clone();
                     let peer = peer;
                     tokio::spawn(async move {
+                        let scheme = req.uri().scheme_str().unwrap_or("no").to_owned();
                         let mut body = req.into_body();
                         while let Some(d) = body.data().await {
                             let _ = d;
                         }
                         let resp = http::Response::builder().status(status).body(()).unwrap();
                         let mut send = respond.send_response(resp, false).unwrap();
-                        send.send_data(Bytes::from(format!("from {status}{sni} by {peer}")), true)
-                            .unwrap();
+                        send.send_data(
+                            Bytes::from(format!("from {status}{sni} over {scheme} by {peer}")),
+                            true,
+                        )
+                        .unwrap();
                     });
                 }
             });
@@ -263,7 +267,9 @@ fn grpcs_upstream() {
     workers.block_on(async {
         let r = request(secure, "POST").await;
         assert!(
-            r.starts_with("HTTP/1.1 200") && r.contains("from 200grpc.example.com"),
+            r.starts_with("HTTP/1.1 200")
+                && r.contains("from 200grpc.example.com")
+                && r.contains("over https"),
             "{r}"
         );
         // Cleartext h2 to a TLS port fails.

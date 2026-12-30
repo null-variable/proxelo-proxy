@@ -244,7 +244,7 @@ fn check_request(x: &mut Exchange, f: &ForwardAuth, body: Vec<u8>) -> CheckReque
     let method = text(x.req.method_span.get(&x.head));
     let path = text(x.req.target.get(&x.head));
     let host = text(x.request_header(b"host").unwrap_or(&x.host));
-    let scheme = if x.https() { "https" } else { "http" };
+    let scheme = if x.https_scheme() { "https" } else { "http" };
     let mut headers = HashMap::new();
     for (n, v) in [
         (":method", method.as_str()),
@@ -838,7 +838,7 @@ impl Conn {
         }
         out.extend_from_slice(b"X-Forwarded-Method: ");
         out.extend_from_slice(method);
-        out.extend_from_slice(if self.x.https() {
+        out.extend_from_slice(if self.x.https_scheme() {
             b"\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: "
         } else {
             b"\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: "
