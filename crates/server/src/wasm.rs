@@ -1899,7 +1899,7 @@ fn properties(x: &mut Exchange) -> HashMap<Vec<u8>, Vec<u8>> {
     put(b"request\0method", x.req.method_span.get(&x.head).to_vec());
     put(
         b"request\0scheme",
-        if x.https() {
+        if x.https_scheme() {
             b"https".to_vec()
         } else {
             b"http".to_vec()
@@ -1936,7 +1936,7 @@ fn request_pairs(x: &Exchange) -> Pairs {
     out.push((b":method".to_vec(), x.req.method_span.get(&x.head).to_vec()));
     out.push((
         b":scheme".to_vec(),
-        if x.https() {
+        if x.https_scheme() {
             b"https".to_vec()
         } else {
             b"http".to_vec()

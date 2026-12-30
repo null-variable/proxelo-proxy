@@ -3813,6 +3813,43 @@ fn forwarded_client_certs() {
     }
 }
 
+/// A listener can say what the scheme of requests is; $https still tells of
+/// the connection.
+#[test]
+fn set_schemes() {
+    let mut snap = snapshot(vec![], vec![]);
+    snap.sites = vec![Site {
+        listeners: vec![0],
+        r#return: Some(ir::ReturnAction {
+            status: 200,
+            text: "[$scheme][$http_x_forwarded_proto][$https]".into(),
+        }),
+        ..Default::default()
+    }];
+    for (scheme, want) in [
+        ("", "[http][ftp][]"),
+        ("http", "[http][http][]"),
+        ("https", "[https][https][]"),
+    ] {
+        snap.listeners[0].head = Some(ir::RequestHead {
+            scheme: scheme.into(),
+            ..Default::default()
+        });
+        snap.listeners[0].address = common::free_addr().to_string();
+        let (_, addr) = start(&snap);
+        let mut s = client(addr);
+        for _ in 0..2 {
+            write!(
+                s,
+                "GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-Proto: ftp\r\n\r\n"
+            )
+            .unwrap();
+            let got = String::from_utf8(read_response(&mut s).1).unwrap();
+            assert_eq!(got, want, "{scheme}");
+        }
+    }
+}
+
 #[test]
 fn stripped_hosts() {
     let mut snap = snapshot(vec![], vec![]);

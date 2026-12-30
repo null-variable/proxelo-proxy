@@ -432,6 +432,7 @@ impl Conn {
                 self.x
                     .forwarded_client_cert_by
                     .clone_from(&self.head.forwarded_client_cert_by);
+                self.x.set_https = self.head.https;
                 self.x.host_rules = self.head.host;
                 self.x.target_rules = proxelo_http1::TargetRules {
                     normalize: self.head.normalize_path,

@@ -270,6 +270,8 @@ pub(crate) struct Exchange {
     pub drop_forwarded_client_cert: bool,
     /// They become one of this proxy, by this name, and the client's identity.
     pub forwarded_client_cert_by: Option<std::sync::Arc<str>>,
+    /// Whether the request is taken to be https, whatever the connection is.
+    pub set_https: Option<bool>,
     pub host_rules: proxelo_snapshot::HostRules,
     /// The snapshot answering the request, for its subrequests. `None`
     /// between requests and in the simulator.
@@ -496,6 +498,7 @@ impl Exchange {
             generate_request_id: false,
             drop_forwarded_client_cert: false,
             forwarded_client_cert_by: None,
+            set_https: None,
             host_rules: proxelo_snapshot::HostRules::default(),
             active: None,
             paged: false,
@@ -516,8 +519,15 @@ impl Exchange {
         self.depth > 0
     }
 
+    /// Whether the connection has TLS.
     pub fn https(&self) -> bool {
         self.tls.is_some()
+    }
+
+    /// Whether the scheme of the request is https: as the listener or site
+    /// says, or else by the connection.
+    pub fn https_scheme(&self) -> bool {
+        self.set_https.unwrap_or(self.https())
     }
 
     /// The unique ID of this request, made from 16 random bytes like nginx.
@@ -645,6 +655,7 @@ impl Exchange {
         self.rewrite_target()?;
         self.add_request_id();
         self.set_client_cert();
+        self.set_forwarded_proto();
         if normalize_path_with(
             self.req.path.get(&self.head),
             &mut self.path,
@@ -707,6 +718,21 @@ impl Exchange {
                 .headers
                 .push(&mut self.head, NAME, value.as_bytes());
         }
+    }
+
+    /// Has X-Forwarded-Proto tell the scheme the request is given.
+    fn set_forwarded_proto(&mut self) {
+        const NAME: &[u8] = b"x-forwarded-proto";
+        let Some(https) = self.set_https else { return };
+        if self.is_sub() || self.head.is_empty() {
+            return;
+        }
+        let head = &self.head;
+        self.req
+            .headers
+            .retain(|h| !same_name(NAME, h.name.get(head)));
+        let scheme: &[u8] = if https { b"https" } else { b"http" };
+        self.req.headers.push(&mut self.head, NAME, scheme);
     }
 
     /// Adds an X-Request-Id to a request without one: `$request_id` as a
@@ -1071,7 +1097,11 @@ impl Facts for Exchange {
     }
 
     fn scheme(&self) -> &[u8] {
-        if self.https() { b"https" } else { b"http" }
+        if self.https_scheme() {
+            b"https"
+        } else {
+            b"http"
+        }
     }
 
     fn remote_addr(&self) -> IpAddr {
