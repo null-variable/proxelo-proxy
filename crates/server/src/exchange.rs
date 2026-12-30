@@ -266,6 +266,10 @@ pub(crate) struct Exchange {
     pub target_rules: proxelo_http1::TargetRules,
     /// A request without an X-Request-Id gets one.
     pub generate_request_id: bool,
+    /// X-Forwarded-Client-Cert headers are dropped.
+    pub drop_forwarded_client_cert: bool,
+    /// They become one of this proxy, by this name, and the client's identity.
+    pub forwarded_client_cert_by: Option<std::sync::Arc<str>>,
     pub host_rules: proxelo_snapshot::HostRules,
     /// The snapshot answering the request, for its subrequests. `None`
     /// between requests and in the simulator.
@@ -490,6 +494,8 @@ impl Exchange {
             keep_slashes: false,
             target_rules: proxelo_http1::TargetRules::default(),
             generate_request_id: false,
+            drop_forwarded_client_cert: false,
+            forwarded_client_cert_by: None,
             host_rules: proxelo_snapshot::HostRules::default(),
             active: None,
             paged: false,
@@ -638,6 +644,7 @@ impl Exchange {
         }
         self.rewrite_target()?;
         self.add_request_id();
+        self.set_client_cert();
         if normalize_path_with(
             self.req.path.get(&self.head),
             &mut self.path,
@@ -675,6 +682,30 @@ impl Exchange {
             if h.kind == proxelo_http1::HeaderKind::Host {
                 h.value = new;
             }
+        }
+    }
+
+    /// Drops the client's X-Forwarded-Client-Cert headers, or puts one of the
+    /// connection's identity in their place.
+    fn set_client_cert(&mut self) {
+        const NAME: &[u8] = b"x-forwarded-client-cert";
+        if !self.drop_forwarded_client_cert && self.forwarded_client_cert_by.is_none() {
+            return;
+        }
+        // Also spelled with underscores: $http_* and CGI-style upstreams
+        // cannot tell the two apart.
+        let head = &self.head;
+        self.req
+            .headers
+            .retain(|h| !same_name(NAME, h.name.get(head)));
+        if let Some(by) = &self.forwarded_client_cert_by
+            && !self.head.is_empty()
+        {
+            let id = self.proxy.as_ref().and_then(|p| p.identity.as_deref());
+            let value = format!("By={by};URI={}", id.unwrap_or_default());
+            self.req
+                .headers
+                .push(&mut self.head, NAME, value.as_bytes());
         }
     }
 

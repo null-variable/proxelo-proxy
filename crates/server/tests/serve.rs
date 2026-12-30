@@ -3761,6 +3761,58 @@ fn generated_request_ids() {
     assert_eq!(ask("X-Request-ID: mine\r\n"), "mine");
 }
 
+/// A client's X-Forwarded-Client-Cert is gone for variables and upstreams,
+/// however it is spelled, when the listener drops it.
+#[test]
+fn forwarded_client_certs() {
+    let mut snap = snapshot(vec![], vec![]);
+    snap.sites = vec![Site {
+        listeners: vec![0],
+        r#return: Some(ir::ReturnAction {
+            status: 200,
+            text: "[$http_x_forwarded_client_cert][$http_x_other]".into(),
+        }),
+        ..Default::default()
+    }];
+    for (drop, want) in [(false, "[URI=a][b]"), (true, "[][b]")] {
+        snap.listeners[0].head = Some(ir::RequestHead {
+            underscores: true,
+            drop_forwarded_client_cert: drop,
+            ..Default::default()
+        });
+        snap.listeners[0].address = common::free_addr().to_string();
+        let (_, addr) = start(&snap);
+        for name in ["X-Forwarded-Client-Cert", "x_forwarded_client_cert"] {
+            let mut s = client(addr);
+            write!(
+                s,
+                "GET / HTTP/1.1\r\nHost: a\r\n{name}: URI=a\r\nX-Other: b\r\n\r\n"
+            )
+            .unwrap();
+            let got = String::from_utf8(read_response(&mut s).1).unwrap();
+            assert_eq!(got, want, "{name}, drop {drop}");
+        }
+    }
+
+    // One of the connection's identity takes its place, on each request.
+    snap.listeners[0].proxy_protocol = true;
+    snap.listeners[0].head = Some(ir::RequestHead {
+        forwarded_client_cert_by: "spiffe://td/wp".into(),
+        ..Default::default()
+    });
+    snap.listeners[0].address = common::free_addr().to_string();
+    let (_, addr) = start(&snap);
+    for id in ["spiffe://td/ns/shop/sa/web", ""] {
+        let mut s = client(addr);
+        s.write_all(&mesh_header(([10, 96, 0, 9], 80), id)).unwrap();
+        for sent in ["", "X-Forwarded-Client-Cert: URI=a\r\n"] {
+            write!(s, "GET / HTTP/1.1\r\nHost: a\r\n{sent}\r\n").unwrap();
+            let got = String::from_utf8(read_response(&mut s).1).unwrap();
+            assert_eq!(got, format!("[By=spiffe://td/wp;URI={id}][]"), "{sent}");
+        }
+    }
+}
+
 #[test]
 fn stripped_hosts() {
     let mut snap = snapshot(vec![], vec![]);

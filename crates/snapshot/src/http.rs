@@ -10,7 +10,7 @@ use crate::runtime::{MatchError, Pattern};
 use crate::template::Template;
 
 /// How a request head is read before a site is known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestHead {
     /// First read buffer (client_header_buffer_size).
     pub buffer_size: usize,
@@ -42,6 +42,10 @@ pub struct RequestHead {
     pub reject_escaped_slashes: bool,
     /// A request without an X-Request-Id gets one.
     pub generate_request_id: bool,
+    /// X-Forwarded-Client-Cert headers of the client are dropped.
+    pub drop_forwarded_client_cert: bool,
+    /// They become one of this proxy, by this name, and the client's identity.
+    pub forwarded_client_cert_by: Option<Arc<str>>,
     pub host: HostRules,
     /// From the end of the head to the end of the body at most.
     pub request_timeout: Option<Duration>,
@@ -76,6 +80,8 @@ impl Default for RequestHead {
             redirect_unescaped_slashes: false,
             reject_escaped_slashes: false,
             generate_request_id: false,
+            drop_forwarded_client_cert: false,
+            forwarded_client_cert_by: None,
             host: HostRules::default(),
             request_timeout: None,
         }
@@ -105,6 +111,9 @@ impl RequestHead {
             redirect_unescaped_slashes: h.redirect_unescaped_slashes,
             reject_escaped_slashes: h.reject_escaped_slashes,
             generate_request_id: h.generate_request_id,
+            drop_forwarded_client_cert: h.drop_forwarded_client_cert,
+            forwarded_client_cert_by: (!h.forwarded_client_cert_by.is_empty())
+                .then(|| h.forwarded_client_cert_by.as_str().into()),
             host: HostRules {
                 strip_dot: h.strip_host_dot,
                 strip_port: h.strip_host_port,
