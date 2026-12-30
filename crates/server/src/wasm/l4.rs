@@ -270,7 +270,7 @@ impl Tap {
 
 /// The properties of a connection, as Envoy names them.
 fn properties(x: &Exchange, name: &[u8]) -> HashMap<Vec<u8>, Vec<u8>> {
-    let to = x.proxy.as_ref().map_or(x.local, |h| h.dst);
+    let to = x.destination();
     let mut p = HashMap::from([
         (b"source\0address".to_vec(), x.peer.to_string().into_bytes()),
         (b"source\0port".to_vec(), u64_le(x.peer.port().into())),

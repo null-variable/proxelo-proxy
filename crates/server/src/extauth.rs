@@ -291,7 +291,7 @@ fn check_request(x: &mut Exchange, f: &ForwardAuth, body: Vec<u8>) -> CheckReque
     CheckRequest {
         attributes: Some(AttributeContext {
             source: Some(peer(x.peer, principal)),
-            destination: Some(peer(x.local, String::new())),
+            destination: Some(peer(x.destination(), String::new())),
             request: Some(Request {
                 time: Some(Timestamp {
                     seconds: now.as_secs() as i64,

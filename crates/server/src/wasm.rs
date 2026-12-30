@@ -1948,8 +1948,9 @@ fn properties(x: &mut Exchange) -> HashMap<Vec<u8>, Vec<u8>> {
     put(b"request\0id", x.request_id().to_vec());
     put(b"source\0address", x.peer.to_string().into_bytes());
     put(b"source\0port", u64_le(x.peer.port().into()));
-    put(b"destination\0address", x.local.to_string().into_bytes());
-    put(b"destination\0port", u64_le(x.local.port().into()));
+    let to = x.destination();
+    put(b"destination\0address", to.to_string().into_bytes());
+    put(b"destination\0port", u64_le(to.port().into()));
     p
 }
 

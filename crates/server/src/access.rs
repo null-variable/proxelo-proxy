@@ -227,7 +227,7 @@ pub(crate) fn connection_auth<'a>(x: &'a Exchange, server_name: &'a [u8]) -> Aut
     Auth {
         principal: h.and_then(|h| h.identity.as_deref()).unwrap_or_default(),
         source: Some(h.map_or(x.conn_peer, |h| h.src)),
-        destination: Some(h.map_or(x.local, |h| h.dst)),
+        destination: Some(x.destination()),
         server_name,
         ..Auth::default()
     }
