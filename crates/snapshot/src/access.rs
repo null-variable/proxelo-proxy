@@ -169,6 +169,8 @@ pub struct ForwardAuth {
     pub original: bool,
     /// Any answer but 2xx is the client's as it is.
     pub pass_denial: bool,
+    /// The answer when the check fails, which a 5xx then is too. `None`: 500.
+    pub status_on_error: Option<u16>,
     /// Lookup slots given these values from the service's answer.
     pub sets: Box<[(u32, Template)]>,
 }
@@ -527,6 +529,11 @@ pub(crate) fn forward_auth(
     if f.grpc && !f.sets.is_empty() {
         return Err(("sets".into(), "does not apply with grpc".into()));
     }
+    let status_on_error = match f.status_on_error {
+        0 => None,
+        s @ 400..=599 => Some(s as u16),
+        _ => return Err(("status_on_error".into(), "must be 400 to 599".into())),
+    };
     let sets = f
         .sets
         .iter()
@@ -558,6 +565,7 @@ pub(crate) fn forward_auth(
         failure_mode_allow: f.failure_mode_allow,
         original: f.original,
         pass_denial: f.pass_denial,
+        status_on_error,
         sets,
     })
 }
