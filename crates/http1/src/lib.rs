@@ -132,7 +132,7 @@ pub enum Method {
 }
 
 impl Method {
-    fn from_bytes(b: &[u8]) -> Self {
+    pub fn from_bytes(b: &[u8]) -> Self {
         match b {
             b"GET" => Self::Get,
             b"HEAD" => Self::Head,

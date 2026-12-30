@@ -847,6 +847,8 @@ pub struct LocalReplies {
     pub mappers: Box<[LocalReplyMapper]>,
     /// For responses whose mapper has no format of its own.
     pub format: Option<LocalReplyFormat>,
+    /// Over what those left: the first that matches makes a new response.
+    pub custom: Box<[LocalReplyMapper]>,
 }
 
 #[derive(Debug)]
@@ -862,6 +864,8 @@ pub struct LocalReplyMapper {
 pub struct LocalReplyFormat {
     pub text: Template,
     pub escape_json: bool,
+    /// Unset values are empty instead of "-".
+    pub omit_empty: bool,
     pub content_type: Box<[u8]>,
 }
 
@@ -2265,7 +2269,7 @@ fn stream(
                                 "does not apply to streams".into(),
                             ));
                         }
-                        crate::wasm::filter(f, wasm_modules, upstreams)
+                        crate::wasm::filter(f, wasm_modules, upstreams, &[])
                             .map_err(|(f, e)| err(format!("{at}.routes[{r}].wasm[{i}].{f}"), e))
                     })
                     .collect::<Result<_, _>>()?,
@@ -3405,12 +3409,22 @@ impl SiteBuilder<'_> {
         l: Option<&ir::LocalReplies>,
     ) -> Result<Option<Arc<LocalReplies>>, BuildError> {
         let Some(l) = l else { return Ok(None) };
-        let mappers = l
-            .mappers
-            .iter()
+        Ok(Some(Arc::new(LocalReplies {
+            mappers: self.local_reply_mappers(&l.mappers, "local_replies.mappers")?,
+            format: self.local_reply_format(l.format.as_ref(), "local_replies")?,
+            custom: self.local_reply_mappers(&l.custom, "local_replies.custom")?,
+        })))
+    }
+
+    fn local_reply_mappers(
+        &self,
+        list: &[ir::LocalReplyMapper],
+        at: &str,
+    ) -> Result<Box<[LocalReplyMapper]>, BuildError> {
+        list.iter()
             .enumerate()
             .map(|(i, m)| {
-                let at = format!("local_replies.mappers[{i}]");
+                let at = format!("{at}[{i}]");
                 Ok(LocalReplyMapper {
                     expr: crate::cond::Expr::compile(&m.expr)
                         .map_err(|e| self.err(format!("{at}.expr"), e))?,
@@ -3424,11 +3438,7 @@ impl SiteBuilder<'_> {
                     headers: self.header_ops(m.headers.as_ref(), &format!("{at}.headers"))?,
                 })
             })
-            .collect::<Result<_, _>>()?;
-        Ok(Some(Arc::new(LocalReplies {
-            mappers,
-            format: self.local_reply_format(l.format.as_ref(), "local_replies")?,
-        })))
+            .collect()
     }
 
     fn proxy_status(
@@ -3456,6 +3466,12 @@ impl SiteBuilder<'_> {
         if f.content_type.bytes().any(|c| c < b' ' || c == 0x7f) {
             return Err(self.err(format!("{at}.format.content_type"), "not a header value"));
         }
+        if f.omit_empty && f.escape_json {
+            return Err(self.err(
+                format!("{at}.format.omit_empty"),
+                "cannot be used with escape_json",
+            ));
+        }
         let content_type = match &*f.content_type {
             "" if f.escape_json => "application/json",
             "" => "text/plain",
@@ -3464,6 +3480,7 @@ impl SiteBuilder<'_> {
         Ok(Some(LocalReplyFormat {
             text: self.template(&f.text, &format!("{at}.format.text"))?,
             escape_json: f.escape_json,
+            omit_empty: f.omit_empty,
             content_type: content_type.as_bytes().into(),
         }))
     }

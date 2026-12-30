@@ -24,7 +24,7 @@ const BODY_BUF: usize = 64 * 1024;
 
 /// How the response body is framed toward the client.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(crate) enum Mode {
     None,
     Length(u64),
     /// Chunked both ways; forwarded as is.
@@ -1409,13 +1409,12 @@ impl Conn {
         } else {
             self.resp.status
         };
-        let held = match self.hold_body(up, mode, read_timeout).await {
-            Ok(h) => h,
-            Err(st) => return (self.page(st).await, false),
-        };
-        let mut wasm = match self.wasm_response(status, held).await {
+        let mut wasm = match self.wasm_response(status, up, mode, read_timeout).await {
             Ok(w) => w,
-            Err(st) => return (self.page(st).await, false),
+            Err(st) => {
+                self.x.no_custom = true;
+                return (self.page(st).await, false);
+            }
         };
         // A plugin may have changed the status and the length.
         let status = if self.x.err_status != 0 {
@@ -1709,7 +1708,10 @@ impl Conn {
                 let chain = k.and_then(|k| {
                     let chain = plan.chain(k);
                     Ok(match &undo {
-                        Some(u) => chain.decoding(compress::Coder::decode(u.encoding)?),
+                        Some(u) => chain.decoding(
+                            compress::Coder::decode(u.encoding)?,
+                            crate::decompress::Ratio::new(u.max_ratio),
+                        ),
                         None => chain,
                     })
                 });
@@ -1738,7 +1740,7 @@ impl Conn {
     /// take it. `None` when there is none, it is longer than they take or it
     /// is a stream; what was read is then relayed as usual. `Err` is the
     /// status to answer instead.
-    async fn hold_body<S: AsyncRead + Unpin>(
+    pub(crate) async fn hold_body<S: AsyncRead + Unpin>(
         &mut self,
         up: &mut S,
         mode: Mode,

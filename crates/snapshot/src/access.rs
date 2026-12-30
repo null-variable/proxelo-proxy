@@ -466,7 +466,7 @@ pub(crate) fn access(
             .iter()
             .enumerate()
             .map(|(i, f)| {
-                crate::wasm::filter(f, wasm_modules, upstreams)
+                crate::wasm::filter(f, wasm_modules, upstreams, names)
                     .map_err(|(p, e)| (format!("wasm[{i}].{p}"), e))
             })
             .collect::<Result<_, _>>()?,

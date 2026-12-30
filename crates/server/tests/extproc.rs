@@ -56,6 +56,22 @@ fn answer(path: &str, m: &[u8]) -> Option<Vec<u8>> {
         ),
         2 if path == "/close" => return None,
         2 if path == "/wrong" => ld(4, &[]),
+        // mode_override: the body, buffered, and the trailers.
+        2 if path == "/mode" => [ld(1, &[]), ld(9, &[3 << 3, 2, 5 << 3, 1])].concat(),
+        2 if path == "/route" => ld(
+            1,
+            &common(&[ld(
+                2,
+                &[
+                    set(":method", "PUT"),
+                    set("host", "other.test"),
+                    set("x-envoy-a", "1"),
+                    set("x-ok", "1"),
+                ]
+                .concat(),
+            )]),
+        ),
+        6 => ld(5, &ld(1, &set("x-trail", "new"))),
         // CONTINUE_AND_REPLACE with a body.
         2 if path == "/replace" => ld(1, &common(&[vec![8, 1], ld(3, &ld(1, b"whole new"))])),
         2 => ld(
@@ -129,6 +145,9 @@ fn service(rt: &tokio::runtime::Handle) -> (SocketAddr, Seen) {
                                     "/replace",
                                     "/late-deny",
                                     "/slow",
+                                    "/mode",
+                                    "/route",
+                                    "/more",
                                 ] {
                                     if path.is_empty() && has(&m, p) {
                                         path = p.into();
@@ -137,6 +156,12 @@ fn service(rt: &tokio::runtime::Handle) -> (SocketAddr, Seen) {
                                 log.lock().unwrap().push(m.clone());
                                 if path == "/slow" {
                                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                                }
+                                if path == "/more" && m[0] >> 3 == 2 {
+                                    // override_message_timeout: 2s.
+                                    let f = [&[0, 0, 0, 0, 4][..], &ld(10, &[8, 2])].concat();
+                                    let _ = send.send_data(Bytes::from(f), false);
+                                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                                 }
                                 let Some(a) = answer(&path, &m) else {
                                     let mut t = http::HeaderMap::new();
@@ -173,7 +198,9 @@ fn read_request(s: &mut TcpStream) -> Vec<u8> {
                 .lines()
                 .find_map(|l| l.strip_prefix("content-length: "))
                 .map_or(0, |v| v.parse::<usize>().unwrap());
-            if buf.len() >= end + 4 + len {
+            let whole = !head.contains("transfer-encoding: chunked")
+                || buf.len() > end + 4 && buf.ends_with(b"\r\n\r\n");
+            if whole && buf.len() >= end + 4 + len {
                 return buf;
             }
         }
@@ -214,6 +241,24 @@ fn echo(req: &[u8]) -> Vec<u8> {
 
 /// A proxy to the echo with the service `svc` as `f` has it.
 fn start(rt: &tokio::runtime::Handle, svc: SocketAddr, f: WasmFilter) -> SocketAddr {
+    start_as(rt, svc, f, ProxyAction::default())
+}
+
+/// [`start`] with a request body that goes on as it came, trailers included.
+fn start_unbuffered(rt: &tokio::runtime::Handle, svc: SocketAddr, f: WasmFilter) -> SocketAddr {
+    let p = ProxyAction {
+        no_request_buffering: true,
+        ..Default::default()
+    };
+    start_as(rt, svc, f, p)
+}
+
+fn start_as(
+    rt: &tokio::runtime::Handle,
+    svc: SocketAddr,
+    f: WasmFilter,
+    p: ProxyAction,
+) -> SocketAddr {
     let addr = common::free_addr();
     let (up, _) = http_service(echo);
     let snap = ir::Snapshot {
@@ -238,7 +283,7 @@ fn start(rt: &tokio::runtime::Handle, svc: SocketAddr, f: WasmFilter) -> SocketA
                     ..Default::default()
                 }),
                 action: Some(Action {
-                    kind: Some(action::Kind::Proxy(ProxyAction::default())),
+                    kind: Some(action::Kind::Proxy(p)),
                 }),
                 ..Default::default()
             }],
@@ -413,4 +458,179 @@ fn failures_close_or_open() {
         assert!(r.starts_with("HTTP/1.1 200") && !r.contains("x-ext"), "{r}");
     }
     assert_eq!(status(start(rt.handle(), down, f), "/x"), "200");
+}
+
+/// [`filter`] without bodies, changed by `f`.
+fn filter_with(f: impl FnOnce(&mut ExternalProcessor)) -> WasmFilter {
+    let mut w = filter(false);
+    f(w.external.as_mut().unwrap());
+    w
+}
+
+const CHUNKED: &str =
+    "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail: old\r\nX-Keep: 1\r\n\r\n";
+
+fn steps(seen: &Seen) -> Vec<u8> {
+    let seen = seen.lock().unwrap();
+    seen.iter()
+        .filter(|m| *m != b"end")
+        .map(|m| m[0] >> 3)
+        .collect()
+}
+
+#[test]
+fn changes_request_trailers() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, seen) = service(rt.handle());
+    let f = filter_with(|e| e.request_trailers = true);
+    let addr = start_unbuffered(rt.handle(), svc, f);
+    let r = send(addr, "POST /x", CHUNKED);
+    assert!(r.contains("hello") && r.contains("X-Keep: 1"), "{r}");
+    assert!(r.contains("x-trail: new") && !r.contains("old"), "{r}");
+    assert_eq!(steps(&seen), [2, 6, 3]);
+    // Without trailers there is nothing to send.
+    seen.lock().unwrap().clear();
+    let r = send(addr, "POST /x", "Content-Length: 5\r\n\r\nhello");
+    assert!(r.ends_with("hello"), "{r}");
+    assert_eq!(steps(&seen), [2, 3]);
+}
+
+#[test]
+fn changes_its_mode() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, seen) = service(rt.handle());
+    let run = |f: &dyn Fn(&mut ExternalProcessor)| {
+        seen.lock().unwrap().clear();
+        let r = send(
+            start_unbuffered(rt.handle(), svc, filter_with(f)),
+            "POST /mode",
+            CHUNKED,
+        );
+        assert!(r.starts_with("HTTP/1.1 201"), "{r}");
+        (r, steps(&seen))
+    };
+    let (r, s) = run(&|e| e.allow_mode_override = true);
+    assert_eq!(s, [2, 4, 6, 3]);
+    assert!(r.contains("a longer request body"), "{r}");
+    assert!(r.contains("x-trail: new"), "{r}");
+    let (r, s) = run(&|_| {});
+    assert_eq!(s, [2, 3]);
+    assert!(r.contains("hello") && r.contains("X-Trail: old"), "{r}");
+    let mode = ir::external_processor::Mode {
+        request_body: true,
+        ..Default::default()
+    };
+    let (_, s) = run(&|e| {
+        e.allow_mode_override = true;
+        e.allowed_modes = vec![mode];
+    });
+    assert_eq!(s, [2, 3]);
+    // The request's headers do not count in the comparison.
+    let (_, s) = run(&|e| {
+        e.allow_mode_override = true;
+        e.allowed_modes = vec![ir::external_processor::Mode {
+            request_trailers: true,
+            skip_request_headers: true,
+            ..mode
+        }];
+    });
+    assert_eq!(s, [2, 4, 6, 3]);
+}
+
+#[test]
+fn keeps_to_the_mutation_rules() {
+    use ir::external_processor::{Attribute, MutationRules};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, seen) = service(rt.handle());
+    let run = |rules: MutationRules| {
+        seen.lock().unwrap().clear();
+        let f = filter_with(|e| {
+            e.mutation_rules = Some(rules);
+            e.response_attributes = vec![Attribute {
+                name: "h".into(),
+                value: "<$host>".into(),
+                number: false,
+            }];
+        });
+        send(start(rt.handle(), svc, f), "GET /route", "\r\n")
+    };
+    let r = run(MutationRules::default());
+    assert!(r.contains("GET /route") && r.contains("x-ok: 1"), "{r}");
+    assert!(!r.contains("x-envoy-a"), "{r}");
+    assert!(seen.lock().unwrap().iter().any(|m| has(m, "<example.com>")));
+    let r = run(MutationRules {
+        allow_all_routing: true,
+        allow_envoy: true,
+        ..Default::default()
+    });
+    assert!(
+        r.contains("PUT /route") && r.contains("x-envoy-a: 1"),
+        "{r}"
+    );
+    assert!(seen.lock().unwrap().iter().any(|m| has(m, "<other.test>")));
+    let r = run(MutationRules {
+        disallow_all: true,
+        allow_expression: "^x-envoy".into(),
+        ..Default::default()
+    });
+    assert!(r.contains("x-envoy-a: 1") && !r.contains("x-ok"), "{r}");
+    let r = run(MutationRules {
+        disallow_is_error: true,
+        ..Default::default()
+    });
+    assert!(r.starts_with("HTTP/1.1 500"), "{r}");
+}
+
+#[test]
+fn sends_attributes_and_chosen_headers() {
+    use ir::external_processor::Attribute;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, seen) = service(rt.handle());
+    let mut f = filter(true);
+    let e = f.external.as_mut().unwrap();
+    e.withheld_headers = vec!["^x-secret$".into()];
+    e.request_attributes = vec![
+        Attribute {
+            name: "request.method".into(),
+            value: "<$request_method>".into(),
+            number: false,
+        },
+        Attribute {
+            name: "empty".into(),
+            value: "$arg_none".into(),
+            number: false,
+        },
+    ];
+    let addr = start(rt.handle(), svc, f);
+    let r = send(
+        addr,
+        "POST /x",
+        "X-Secret: s3\r\nX-Open: o3\r\nContent-Length: 5\r\n\r\nhello",
+    );
+    assert!(r.starts_with("HTTP/1.1 201"), "{r}");
+    let seen = seen.lock().unwrap();
+    assert!(has(&seen[0], "envoy.filters.http.ext_proc"));
+    assert!(has(&seen[0], "request.method") && has(&seen[0], "<POST>"));
+    assert!(!has(&seen[0], "empty") && !has(&seen[1], "<POST>"));
+    assert!(has(&seen[0], "x-open") && !has(&seen[0], "s3"));
+    // The upstream still gets it.
+    assert!(has(&seen[3], "s3"));
+}
+
+#[test]
+fn more_time_and_no_immediate_answers() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, _) = service(rt.handle());
+    let status = |path: &str, f: &dyn Fn(&mut ExternalProcessor)| {
+        let addr = start(rt.handle(), svc, filter_with(f));
+        send(addr, &format!("GET {path}"), "\r\n")[9..12].to_owned()
+    };
+    assert_eq!(status("/more", &|e| e.max_timeout_ms = 3000), "201");
+    // Longer than it may ask for, or not allowed at all.
+    assert_eq!(status("/more", &|e| e.max_timeout_ms = 1000), "504");
+    assert_eq!(status("/more", &|_| {}), "504");
+    assert_eq!(
+        status("/deny", &|e| e.disable_immediate_response = true),
+        "500"
+    );
 }

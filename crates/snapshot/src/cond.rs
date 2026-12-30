@@ -110,6 +110,7 @@ impl Expr {
                     "flag".to_string(),
                     Value::String(Arc::new(r.flag.to_string())),
                 ),
+                ("headers".to_string(), r.headers.clone().into()),
             ]),
         );
         matches!(self.program.execute(&ctx), Ok(Value::Bool(true)))
@@ -126,6 +127,8 @@ pub struct Response {
     pub event: &'static str,
     /// Envoy's response flag; empty: none.
     pub flag: &'static str,
+    /// By lowercase name; only for [`LocalReplies::custom`](crate::LocalReplies).
+    pub headers: HashMap<String, String>,
 }
 
 /// Who the earlier access checks found the client to be: the `auth`

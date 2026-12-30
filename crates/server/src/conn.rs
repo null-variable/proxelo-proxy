@@ -705,6 +705,7 @@ impl Conn {
             &self.x.resp_extra,
         );
         let body = body_len(&self.out);
+        self.x.no_custom = true;
         self.local_reply(wire, body, None);
         let _ = self.client.send(&self.out, self.x.http.send_timeout).await;
     }
@@ -1430,17 +1431,30 @@ impl Conn {
                 BodyLeft::Chunked(dec, total) => {
                     let mut data = 0;
                     let filled = &self.buf.data[..self.buf.end];
+                    let keep = matches!(sink, Sink::Collect(..));
+                    let trailer = &mut self.x.body_trailer;
                     let take = dec
-                        .advance_with(filled, |r| {
-                            data += r.len() as u64;
-                            match &mut sink {
-                                Sink::Collect(v, _) => v.extend_from_slice(&filled[r]),
-                                Sink::Spool => spool.push(&filled[r]),
-                                Sink::Gateway(..) => self.gw_buf.extend_from_slice(&filled[r]),
-                                _ => {}
-                            }
-                        })
+                        .advance_full(
+                            filled,
+                            |r| {
+                                data += r.len() as u64;
+                                match &mut sink {
+                                    Sink::Collect(v, _) => v.extend_from_slice(&filled[r]),
+                                    Sink::Spool => spool.push(&filled[r]),
+                                    Sink::Gateway(..) => self.gw_buf.extend_from_slice(&filled[r]),
+                                    _ => {}
+                                }
+                            },
+                            |c| {
+                                if keep {
+                                    trailer.push(c);
+                                }
+                            },
+                        )
                         .map_err(|_| Fail::BadBody)?;
+                    if trailer.len() > crate::decompress::TRAILER_MAX {
+                        return Err(Fail::BadBody);
+                    }
                     *total += data;
                     let max = match sink {
                         Sink::Drop => u64::MAX,

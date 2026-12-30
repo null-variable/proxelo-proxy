@@ -180,6 +180,8 @@ pub(crate) struct Exchange {
     pub trailer_status: u16,
     /// nginx proxy_pass_trailers: the upstream's trailers go on.
     pub pass_trailers: bool,
+    /// The trailer lines of the request body read last, each ending in CRLF.
+    pub body_trailer: Vec<u8>,
     /// The upstream trailer lines that go on, each ending in CRLF.
     pub up_trailers: Vec<u8>,
     /// The client went away while `ignore_abort` held; writes are dropped.
@@ -299,6 +301,9 @@ pub(crate) struct Exchange {
     pub proxy_status: Option<std::sync::Arc<proxelo_snapshot::ProxyStatus>>,
     /// Why the request failed, for that header.
     pub failure: Option<crate::proxy_status::Failure>,
+    /// The response is not one for `LocalReplies::custom`: a filter gave it
+    /// in place of an upstream's, or the request does not parse.
+    pub no_custom: bool,
     /// The status before they changed it, 0 for none.
     pub local_from: u16,
     /// `$local_reply_body`.
@@ -496,6 +501,7 @@ impl Exchange {
             trailers: None,
             trailer_status: 0,
             pass_trailers: false,
+            body_trailer: Vec::new(),
             up_trailers: Vec::new(),
             uid: crate::filter::Uid::default(),
             uid_lines: Vec::new(),
@@ -528,6 +534,7 @@ impl Exchange {
             local_replies: None,
             proxy_status: None,
             failure: None,
+            no_custom: false,
             local_from: 0,
             local_body: Vec::new(),
             ssi: None,
@@ -553,6 +560,17 @@ impl Exchange {
     /// says, or else by the connection.
     pub fn https_scheme(&self) -> bool {
         self.set_https.unwrap_or(self.https())
+    }
+
+    /// Makes `host` the one the request is for.
+    pub(crate) fn set_host(&mut self, host: &[u8]) {
+        self.req
+            .headers
+            .retain(|h| h.kind != proxelo_http1::HeaderKind::Host);
+        self.req.headers.push(&mut self.head, b"Host", host);
+        let end = self.head.len();
+        self.req.host = Some(proxelo_http1::Span::new(end - host.len(), end));
+        host_key(host, &mut self.host);
     }
 
     /// The unique ID of this request, made from 16 random bytes like nginx.
@@ -625,6 +643,7 @@ impl Exchange {
         self.trailers = None;
         self.trailer_status = 0;
         self.pass_trailers = false;
+        self.body_trailer.clear();
         self.up_trailers.clear();
         self.uid.reset();
         self.uid_lines.clear();
@@ -670,6 +689,7 @@ impl Exchange {
         self.local_replies = None;
         self.proxy_status = None;
         self.failure = None;
+        self.no_custom = false;
         self.local_from = 0;
         if !self.is_sub() {
             self.ssi = None;
@@ -1116,6 +1136,7 @@ impl Exchange {
             grpc_status: self.grpc_status.flatten(),
             event,
             flag: self.failure.map_or("", |f| f.flag()),
+            headers: Default::default(),
         }
     }
 

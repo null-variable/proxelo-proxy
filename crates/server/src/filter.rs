@@ -190,6 +190,7 @@ impl Plan {
             k => (None, k),
         };
         Chain {
+            ratio: None,
             gunzip,
             fed: false,
             g: Vec::new(),
@@ -534,6 +535,7 @@ impl Recoder {
 /// The body filters and the encoder after them.
 pub(crate) struct Chain {
     gunzip: Option<Coder>,
+    ratio: Option<crate::decompress::Ratio>,
     /// The decoder got something; an empty body has nothing to end.
     fed: bool,
     g: Vec<u8>,
@@ -637,8 +639,9 @@ impl Chain {
     }
 
     /// Has `k` decode the body before the filters.
-    pub fn decoding(mut self, k: Coder) -> Self {
+    pub fn decoding(mut self, k: Coder, ratio: Option<crate::decompress::Ratio>) -> Self {
         self.gunzip = Some(k);
+        self.ratio = ratio;
         self
     }
 
@@ -656,7 +659,10 @@ impl Chain {
             Some(k) if last => k.finish(&mut g),
             Some(mut k) => {
                 self.fed |= !cur.is_empty();
-                let r = k.write(cur, &mut g);
+                let r = match &mut self.ratio {
+                    Some(l) => l.write(&mut k, cur, &mut g),
+                    None => k.write(cur, &mut g),
+                };
                 self.gunzip = Some(k);
                 r
             }
