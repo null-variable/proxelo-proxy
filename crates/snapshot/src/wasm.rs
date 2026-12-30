@@ -71,7 +71,7 @@ pub struct ExternalProcessor {
     pub upstream: u32,
     /// What the service is sent unless it asks for something else.
     pub mode: ProcessingMode,
-    /// Largest body of a request or response it is sent.
+    /// Largest body of a request or response it is sent whole.
     pub max_body: u64,
     /// When the service fails; `None`: 500, or 504 when it is late.
     pub status_on_error: Option<u16>,
@@ -89,13 +89,23 @@ pub struct ExternalProcessor {
     pub overrides: Option<Box<[ProcessingMode]>>,
 }
 
+/// How an external processing service is sent a body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyMode {
+    None,
+    /// Whole.
+    Buffered,
+    /// In pieces as they arrive.
+    Streamed,
+}
+
 /// What an external processing service is sent of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessingMode {
     pub request_headers: bool,
     pub response_headers: bool,
-    pub request_body: bool,
-    pub response_body: bool,
+    pub request_body: BodyMode,
+    pub response_body: BodyMode,
     pub request_trailers: bool,
     pub response_trailers: bool,
 }
@@ -193,6 +203,16 @@ fn attributes(
         .collect()
 }
 
+fn body_mode(sent: bool, mode: i32, field: &str) -> Result<BodyMode, Invalid> {
+    use ir::external_processor::BodyMode as Mode;
+    match Mode::try_from(mode) {
+        Ok(_) if !sent => Ok(BodyMode::None),
+        Ok(Mode::Unspecified) => Ok(BodyMode::Buffered),
+        Ok(Mode::Streamed) => Ok(BodyMode::Streamed),
+        Err(_) => Err((format!("external.{field}"), "unknown body mode".into())),
+    }
+}
+
 fn external(
     e: &ir::ExternalProcessor,
     f: &ir::WasmFilter,
@@ -212,26 +232,28 @@ fn external(
             ));
         }
     };
-    let overrides = e.allow_mode_override.then(|| {
-        e.allowed_modes
-            .iter()
-            .map(|m| ProcessingMode {
-                request_headers: !m.skip_request_headers,
-                response_headers: !m.skip_response_headers,
-                request_body: m.request_body,
-                response_body: m.response_body,
-                request_trailers: m.request_trailers,
-                response_trailers: m.response_trailers,
-            })
-            .collect()
-    });
+    let allowed = |m: &ir::external_processor::Mode| -> Result<ProcessingMode, Invalid> {
+        let body = |sent, mode| body_mode(sent, mode, "allowed_modes");
+        Ok(ProcessingMode {
+            request_headers: !m.skip_request_headers,
+            response_headers: !m.skip_response_headers,
+            request_body: body(m.request_body, m.request_body_mode)?,
+            response_body: body(m.response_body, m.response_body_mode)?,
+            request_trailers: m.request_trailers,
+            response_trailers: m.response_trailers,
+        })
+    };
+    let overrides = e
+        .allow_mode_override
+        .then(|| e.allowed_modes.iter().map(allowed).collect())
+        .transpose()?;
     Ok(ExternalProcessor {
         upstream: e.upstream,
         mode: ProcessingMode {
             request_headers: !e.skip_request_headers,
             response_headers: !e.skip_response_headers,
-            request_body: f.request_body,
-            response_body: f.response_body,
+            request_body: body_mode(f.request_body, e.request_body_mode, "request_body_mode")?,
+            response_body: body_mode(f.response_body, e.response_body_mode, "response_body_mode")?,
             request_trailers: e.request_trailers,
             response_trailers: e.response_trailers,
         },

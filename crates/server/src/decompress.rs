@@ -177,14 +177,12 @@ impl Conn {
             total: 0,
             trailer: Vec::new(),
         }));
-        self.x.req.body = Body::Chunked;
+        self.unsize_request();
         let mut headers = std::mem::take(&mut self.x.req.headers);
         headers.retain(|h| {
-            h.kind != HeaderKind::ContentLength
-                && !h
-                    .name
-                    .get(&self.x.head)
-                    .eq_ignore_ascii_case(b"content-encoding")
+            !h.name
+                .get(&self.x.head)
+                .eq_ignore_ascii_case(b"content-encoding")
         });
         if !u.rest.is_empty() {
             headers.push(&mut self.x.head, b"Content-Encoding", &u.rest);
@@ -194,17 +192,23 @@ impl Conn {
         Ok(())
     }
 
-    /// Decodes the part of the request body in the buffer into `sink`.
-    pub(crate) async fn pump_decoded(
-        &mut self,
-        mut d: Box<Decode>,
-        sink: &mut Sink<'_>,
-        spool: &mut Spool,
-    ) -> Result<(), Fail> {
+    /// Has the request go on chunked: its body may change its length.
+    pub(crate) fn unsize_request(&mut self) {
+        self.x.req.body = Body::Chunked;
+        self.x
+            .req
+            .headers
+            .retain(|h| h.kind != HeaderKind::ContentLength);
+        self.x.lookup_vals.fill(None);
+    }
+
+    /// Takes the part of the request body in the buffer, without framing.
+    /// True at its end.
+    pub(crate) fn take_body(&mut self, trailer: &mut Vec<u8>) -> Result<(Vec<u8>, bool), Fail> {
         let mut data = Vec::new();
         let filled = &self.buf.data[..self.buf.end];
         let (take, done) = match &mut self.body {
-            BodyLeft::None => return Ok(()),
+            BodyLeft::None => return Ok((data, true)),
             BodyLeft::Length(n) => {
                 let take = (*n).min(filled.len() as u64);
                 *n -= take;
@@ -212,7 +216,6 @@ impl Conn {
                 (take as usize, *n == 0)
             }
             BodyLeft::Chunked(dec, _) => {
-                let trailer = &mut d.trailer;
                 let take = dec
                     .advance_full(
                         filled,
@@ -230,6 +233,17 @@ impl Conn {
         if done {
             self.body = BodyLeft::None;
         }
+        Ok((data, done))
+    }
+
+    /// Decodes the part of the request body in the buffer into `sink`.
+    pub(crate) async fn pump_decoded(
+        &mut self,
+        mut d: Box<Decode>,
+        sink: &mut Sink<'_>,
+        spool: &mut Spool,
+    ) -> Result<(), Fail> {
+        let (data, done) = self.take_body(&mut d.trailer)?;
         crate::limits::draw(&self.x.shared_request, data.len() as u64).await;
         let max = match sink {
             Sink::Collect(_, max) => (*max).min(self.x.http.max_body),
@@ -268,14 +282,22 @@ impl Conn {
         self.deliver(sink, spool, &plain, Some(&d.trailer)).await
     }
 
-    /// Passes decoded bytes on; `end` ends the body, with its trailer lines.
-    async fn deliver(
+    /// Passes body bytes on, past the external processors that take them in
+    /// pieces; `end` ends the body, with its trailer lines.
+    pub(crate) async fn deliver(
         &mut self,
         sink: &mut Sink<'_>,
         spool: &mut Spool,
         plain: &[u8],
         end: Option<&[u8]>,
     ) -> Result<(), Fail> {
+        let (piece, trailer);
+        let (plain, end) = if self.streaming.is_some() {
+            (piece, trailer) = Box::pin(self.stream_request(plain, end)).await?;
+            (&piece[..], end.map(|_| &trailer[..]))
+        } else {
+            (plain, end)
+        };
         match sink {
             Sink::Drop => {}
             Sink::Upstream(u, t) => {

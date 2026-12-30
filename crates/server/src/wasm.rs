@@ -34,7 +34,7 @@ use wasmtime::{
 };
 
 use crate::buf::Buf;
-use crate::conn::{BodyLeft, Conn, Sink};
+use crate::conn::{BodyLeft, Conn, Fail, Sink};
 use crate::exchange::Exchange;
 use crate::extauth::read_body;
 use crate::upstream::{Choice, Conn as UpConn, State};
@@ -602,9 +602,7 @@ impl Plugin {
     /// The largest request body to read for it.
     fn request_max(&self, chunked: bool) -> Option<u64> {
         match &self.filter.external {
-            Some(e) => {
-                (e.mode.request_body || (e.mode.request_trailers && chunked)).then_some(e.max_body)
-            }
+            Some(e) => external::holds_request(&e.mode, chunked).then_some(e.max_body),
             None => self.request_body,
         }
     }
@@ -2125,6 +2123,20 @@ fn value(x: &mut Exchange, t: &proxelo_snapshot::Template) -> Vec<u8> {
     out
 }
 
+/// The request body on its way past external processors, until its end.
+#[derive(Default)]
+pub(crate) struct Streaming {
+    total: u64,
+    /// The trailer lines of a chunked body.
+    trailer: Vec<u8>,
+}
+
+/// Keeps the answer `e` gave the client and returns its status.
+fn answered(local: &mut Option<Local>, e: &mut External) -> u16 {
+    *local = e.stream.local.take();
+    local.as_ref().map_or(500, |l| l.status)
+}
+
 /// `body` as one chunk, with `trailer`.
 pub(crate) fn push_chunked(out: &mut Vec<u8>, body: &[u8], trailer: &[u8]) {
     if !body.is_empty() {
@@ -2257,9 +2269,10 @@ impl Conn {
             };
             share(&meta, &mut stream);
             let max = p.request_max(chunked);
+            // An external processor finds a body that is held in any mode.
             let mut given = body
                 .as_ref()
-                .is_some_and(|b| max.is_some_and(|m| b.len() as u64 <= m));
+                .is_some_and(|b| max.map_or(p.filter.external.is_some(), |m| b.len() as u64 <= m));
             if given {
                 stream.request_trailers = trailers.clone();
             }
@@ -2295,6 +2308,14 @@ impl Conn {
                         e.stream.request_trailers = trailers.clone();
                         e.given = true;
                         given = true;
+                    }
+                    if let (Ok(Step::Continue), Some(e), false) =
+                        (&r, &mut s.external, given || end)
+                        && e.stream_request()
+                        && self.streaming.is_none()
+                    {
+                        self.streaming = Some(Box::default());
+                        self.unsize_request();
                     }
                     if given && matches!(r, Ok(Step::Continue)) {
                         r = s.request_rest().await;
@@ -2399,7 +2420,9 @@ impl Conn {
             }
             self.x.req.expect_continue = false;
         }
-        let chunked = matches!(self.body, BodyLeft::Chunked(..)) || self.decode.is_some();
+        let chunked = matches!(self.body, BodyLeft::Chunked(..))
+            || self.decode.is_some()
+            || self.streaming.is_some();
         let mut body = Vec::new();
         self.x.body_trailer.clear();
         match self.pump_body(Sink::Collect(&mut body, limit)).await {
@@ -2449,7 +2472,10 @@ impl Conn {
                 h.value.get(&self.ubuf.data).to_vec(),
             ));
         }
-        let end = matches!(self.resp.body, Body::None | Body::Length(0));
+        // A HEAD's answer has a length but no body.
+        let end = matches!(self.resp.body, Body::None | Body::Length(0))
+            || mode == crate::proxy::Mode::None
+            || self.body_unread();
         let mut body = held.as_ref().map(|h| h.body.clone());
         let mut current = headers.clone();
         let mut meta = self.wasm.last_mut().and_then(|s| shared(s.stream()));
@@ -2460,7 +2486,7 @@ impl Conn {
             let max = s.response_max();
             let given = body
                 .as_ref()
-                .filter(|b| max.is_some_and(|m| b.len() as u64 <= m))
+                .filter(|b| max.map_or(s.external.is_some(), |m| b.len() as u64 <= m))
                 .cloned();
             let mut has_body = given.is_some();
             if let Some(e) = &mut s.external {
@@ -2468,8 +2494,8 @@ impl Conn {
                     eprintln!("ext_proc {}: the response body is too large", s.plugin.name);
                     return Err(500);
                 }
-                // A HEAD's answer has a length but no body.
-                (e.given, e.end) = (has_body, end || max.is_some() && !has_body);
+                (e.given, e.end) = (has_body, end);
+                e.end_response();
                 e.describe_response(|a| value(&mut self.x, &a.value));
             }
             let st = s.stream();
@@ -2488,7 +2514,16 @@ impl Conn {
                 // It may have asked for the body in its answer.
                 if held.is_none() {
                     held = self.hold_body(up, mode, t).await?;
-                    body = held.as_ref().map(|h| h.body.clone());
+                    if let Some(h) = &held {
+                        // Those before it that take pieces have it first.
+                        let (whole, last) = (h.body.clone(), h.trailer.is_empty());
+                        body = Some(self.stream_response(whole, last).await?);
+                        for s in &mut self.wasm {
+                            if let Some(e) = &mut s.external {
+                                e.end_response();
+                            }
+                        }
+                    }
                 }
                 if let (Some(b), Some(e)) = (&body, &mut self.wasm[i].external) {
                     if b.len() as u64 > max {
@@ -2501,6 +2536,9 @@ impl Conn {
                 }
             }
             let s = &mut self.wasm[i];
+            if let (Ok(Step::Continue), Some(e), false) = (&r, &mut s.external, has_body || end) {
+                e.stream_response();
+            }
             if has_body && matches!(r, Ok(Step::Continue)) {
                 r = s.response_body().await;
             }
@@ -2558,6 +2596,102 @@ impl Conn {
             self.resp.reason = Default::default();
         }
         Ok((current != headers).then_some((headers, current)))
+    }
+
+    /// Whether an external processor has the response body in pieces.
+    pub(crate) fn streams_response(&self) -> bool {
+        let external = self.wasm.iter().filter_map(|s| s.external.as_ref());
+        external.into_iter().any(|e| e.streams_response())
+    }
+
+    /// Has the external processors that take pieces change the next bytes of
+    /// the response body, `last` with nothing after them. `Err` is the status
+    /// of the answer one gave instead, in `wasm_local`.
+    pub(crate) async fn stream_response(
+        &mut self,
+        mut data: Vec<u8>,
+        last: bool,
+    ) -> Result<Vec<u8>, u16> {
+        for s in self.wasm.iter_mut().rev() {
+            let Some(e) = &mut s.external else { continue };
+            if !e.streams_response() || (data.is_empty() && !last) {
+                continue;
+            }
+            data = match e.response_piece(data, last).await {
+                Ok(d) => d,
+                Err(()) => return Err(answered(&mut self.wasm_local, e)),
+            };
+        }
+        Ok(data)
+    }
+
+    /// Reads the part of the request body in the buffer, for the external
+    /// processors that take pieces, into `sink`.
+    pub(crate) async fn pump_streamed(
+        &mut self,
+        mut st: Box<Streaming>,
+        sink: &mut Sink<'_>,
+        spool: &mut crate::conn::Spool,
+    ) -> Result<(), Fail> {
+        let (data, done) = self.take_body(&mut st.trailer)?;
+        crate::limits::draw(&self.x.shared_request, data.len() as u64).await;
+        st.total += data.len() as u64;
+        let max = match sink {
+            Sink::Collect(_, max) => (*max).min(self.x.http.max_body),
+            _ => self.x.http.max_body,
+        };
+        if st.total > max {
+            return Err(Fail::TooLarge);
+        }
+        let trailer = std::mem::take(&mut st.trailer);
+        if !done {
+            st.trailer = trailer;
+            self.streaming = Some(st);
+            return self.deliver(sink, spool, &data, None).await;
+        }
+        self.streaming = Some(st);
+        self.deliver(sink, spool, &data, Some(&trailer)).await
+    }
+
+    /// Has the external processors that take pieces change the next bytes of
+    /// the request body; `end` ends it, with its trailer lines.
+    pub(crate) async fn stream_request(
+        &mut self,
+        data: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<(Vec<u8>, Vec<u8>), Fail> {
+        let mut data = data.to_vec();
+        let mut trailers = end.map(field_pairs).unwrap_or_default();
+        for s in &mut self.wasm {
+            let Some(e) = &mut s.external else { continue };
+            if !e.stream_request() {
+                continue;
+            }
+            // Before trailers an empty piece says nothing.
+            let last = end.is_some() && trailers.is_empty();
+            if !data.is_empty() || last {
+                data = match e.request_piece(data, last).await {
+                    Ok(d) => d,
+                    Err(()) => {
+                        return Err(Fail::Answered(answered(&mut self.wasm_local, e)));
+                    }
+                };
+            }
+            if end.is_some() {
+                e.stream.request_trailers = trailers;
+                if matches!(e.request_trailers().await, Step::Respond) {
+                    return Err(Fail::Answered(answered(&mut self.wasm_local, e)));
+                }
+                trailers = std::mem::take(&mut e.stream.request_trailers);
+                e.end_request();
+            }
+        }
+        let mut lines = Vec::new();
+        if end.is_some() {
+            self.streaming = None;
+            push_fields(&mut lines, &trailers);
+        }
+        Ok((data, lines))
     }
 
     /// Runs the filters on the upstream trailers that go on to the client.

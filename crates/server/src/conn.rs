@@ -39,6 +39,8 @@ pub(crate) enum Fail {
     Late,
     Upstream,
     UpstreamTimeout,
+    /// An external processor answered the client, with this status.
+    Answered(u16),
 }
 
 impl Fail {
@@ -48,6 +50,7 @@ impl Fail {
             Fail::BadBody => Some(400),
             Fail::Late => Some(408),
             Fail::TooLarge => Some(413),
+            Fail::Answered(s) => Some(*s),
             Fail::Client | Fail::Upstream | Fail::UpstreamTimeout => None,
         }
     }
@@ -240,6 +243,8 @@ pub(crate) struct Conn {
     pub wasm_local: Option<crate::wasm::Local>,
     /// Decodes what is left of the request body.
     pub decode: Option<Box<crate::decompress::Decode>>,
+    /// Set while external processors take the request body in pieces.
+    pub streaming: Option<Box<crate::wasm::Streaming>>,
 }
 
 /// Bytes after the head in a response built in one buffer.
@@ -322,6 +327,7 @@ impl Conn {
             wasm_req: None,
             wasm_local: None,
             decode: None,
+            streaming: None,
         }
     }
 
@@ -848,6 +854,7 @@ impl Conn {
         self.x.head.extend_from_slice(&self.buf.data[..head_len]);
         self.buf.consume(head_len);
         self.decode = None;
+        self.streaming = None;
         self.body = match self.x.req.body {
             Body::Length(n) => BodyLeft::Length(n),
             Body::Chunked => BodyLeft::Chunked(ChunkedDecoder::new(), 0),
@@ -1419,6 +1426,12 @@ impl Conn {
                 && let Some(d) = self.decode.take()
             {
                 Box::pin(self.pump_decoded(d, &mut sink, spool)).await?;
+                continue;
+            }
+            if !matches!(sink, Sink::Drop)
+                && let Some(s) = self.streaming.take()
+            {
+                Box::pin(self.pump_streamed(s, &mut sink, spool)).await?;
                 continue;
             }
             let (take, bytes, done) = match &mut self.body {
