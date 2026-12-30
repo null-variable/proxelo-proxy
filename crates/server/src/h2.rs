@@ -80,7 +80,7 @@ pub(crate) async fn serve<T: Transport>(
     // nginx http2_max_concurrent_streams, and keepalive_requests, which
     // bounds the streams of a connection: the server the handshake's name
     // chose sets it, as in nginx.
-    let (max_streams, http, head_size) = {
+    let (max_streams, http, head_size, set) = {
         let active = server.active();
         let rt = &active.rt;
         let l = rt.listener(listener);
@@ -92,8 +92,11 @@ pub(crate) async fn serve<T: Transport>(
             .map(|s| Arc::clone(&rt.sites[s as usize].http));
         let to = proxy.as_ref().map(|h| (h.dst, h.source_namespace()));
         // Each stream's own limits apply once its head is written out.
-        let head = l.map_or(0, |l| rt.head(l, to).max_size).max(32 * 1024);
-        (l.map_or(128, |l| l.h2_streams), http, head)
+        let own = l.map(|l| rt.head(l, to));
+        let head = own.map_or(0, |h| h.max_size).max(32 * 1024);
+        let set = own.map(|h| h.http2).unwrap_or_default();
+        let streams = set.max_streams.or(l.map(|l| l.h2_streams));
+        (streams.unwrap_or(128), http, head, set)
     };
     let keepalive = Keepalive::new(http.as_deref());
     // The socket again, for the lingering close once h2 is done with it.
@@ -110,6 +113,12 @@ pub(crate) async fn serve<T: Transport>(
         .max_concurrent_streams(max_streams)
         .max_header_list_size(u32::try_from(head_size).unwrap_or(u32::MAX))
         .max_send_buffer_size(PIPE);
+    if let Some(w) = set.stream_window {
+        builder.initial_window_size(w);
+    }
+    if let Some(w) = set.connection_window {
+        builder.initial_connection_window_size(w);
+    }
     let early = crate::h2_early::last_early_stream(tls.early());
     // h2 writes each frame head and payload separately; buffered, the frames
     // h2 has ready go out as one TLS record and one send until it flushes,
@@ -136,6 +145,7 @@ pub(crate) async fn serve<T: Transport>(
         keepalive,
         early,
         hold,
+        set.ping,
     )
     .await;
     // nginx lingers after the GOAWAY of an HTTP/2 connection too: closed
@@ -237,6 +247,20 @@ impl Keepalive {
     }
 }
 
+/// Sends PINGs until one is not answered in time; without any, never ends.
+async fn keep_pinging(ping: Option<(h2::PingPong, (Duration, Duration))>) {
+    let Some((mut pp, (every, wait))) = ping else {
+        return std::future::pending().await;
+    };
+    loop {
+        tokio::time::sleep(every).await;
+        let pong = pp.ping(h2::Ping::opaque());
+        if !matches!(tokio::time::timeout(wait, pong).await, Ok(Ok(_))) {
+            return;
+        }
+    }
+}
+
 /// Takes the streams of `conn` until it ends; `addrs` is the listener,
 /// local and peer address.
 #[allow(clippy::too_many_arguments)]
@@ -252,6 +276,7 @@ async fn accept<T: Transport>(
     // The last stream that came in TLS early data.
     last_early: u32,
     hold: Arc<Hold>,
+    ping: Option<(Duration, Duration)>,
 ) {
     let (listener, local, peer) = addrs;
     // Rapid reset (CVE-2023-44487): a stream the client resets no longer
@@ -265,16 +290,23 @@ async fn accept<T: Transport>(
     let mut accepted = 0u64;
     let mut refused = 0u32;
     let mut closing = false;
+    let pings = keep_pinging(ping.and_then(|p| Some((conn.ping_pong()?, p))));
+    tokio::pin!(pings);
     let mut turn = Turn {
         waiting: false,
         hold,
     };
     loop {
         let next = if closing {
-            turn.accept(conn, &in_flight).await
+            tokio::select! {
+                next = turn.accept(conn, &in_flight) => next,
+                () = &mut pings => return,
+            }
         } else {
             tokio::select! {
                 next = turn.accept(conn, &in_flight) => next,
+                // The client is gone.
+                () = &mut pings => return,
                 () = drain::started() => {
                     // GOAWAY; streams already open finish.
                     conn.graceful_shutdown();

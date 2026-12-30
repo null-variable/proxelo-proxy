@@ -32,7 +32,7 @@ pub use access::{
 pub use auth::{Jwt, JwtRule, Key, KeyKind, Oidc, SessionKey, Url, parse_jwks};
 pub use cache::{Cache, CacheZone, Ignore as CacheIgnore, Stale, Valid};
 pub use compression::{Compression, Decompressor, Encoding, Proxied, StaticGz};
-pub use cond::{Auth, Authorization, Cond, Expr, Facts};
+pub use cond::{Auth, Authorization, Cond, Expr, Facts, Response};
 pub use cors::{Cors, CorsList};
 pub use edits::{CookieFlags, CookieName, HeaderRewrite, ProxyEdits, RewriteMatch, Store};
 pub use filters::{
@@ -818,6 +818,9 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
         }
         if site.access_log.is_some_and(|l| l as usize >= logs) {
             return field(format!("sites[{s}].access_log"), "no such access log");
+        }
+        if site.more_access_logs.iter().any(|&l| l as usize >= logs) {
+            return field(format!("sites[{s}].more_access_logs"), "no such access log");
         }
         if site
             .tracer

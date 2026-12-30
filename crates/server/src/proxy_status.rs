@@ -45,6 +45,11 @@ impl Failure {
         }
     }
 
+    /// Envoy's response flag.
+    pub fn flag(self) -> &'static str {
+        self.describe().2
+    }
+
     /// The error type, Envoy's details and response flag, and the status the
     /// RFC recommends.
     fn describe(self) -> (&'static str, &'static str, &'static str, Option<u16>) {

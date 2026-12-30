@@ -141,6 +141,12 @@ pub struct AccessLog {
     /// Each write is one gzip member at this level (access_log gzip); zero:
     /// plain.
     pub gzip: u32,
+    /// Also a line when the request arrives.
+    pub on_request: bool,
+    /// Also a line when the connection switched protocols.
+    pub on_upgrade: bool,
+    /// Also a line this often while the request runs.
+    pub interval: Option<Duration>,
 }
 
 /// OpenTelemetry span export over OTLP/HTTP JSON.
@@ -156,6 +162,14 @@ pub struct Tracer {
     pub flush: Duration,
     /// Added to every span.
     pub attributes: Box<[SpanAttribute]>,
+    /// Requests keep the trace headers they came with.
+    pub no_propagation: bool,
+    /// Requests recorded at most, in basis points.
+    pub overall: u32,
+    /// Requests with X-Client-Trace-Id recorded for it, in basis points.
+    pub client: u32,
+    /// Bytes of the path a span keeps.
+    pub max_path: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +188,10 @@ fn tracer(t: &ir::Tracer, at: &str, names: &[Box<str>]) -> Result<Tracer, BuildE
     if t.sample_basis_points > 10_000 {
         return Err(bad("sample_basis_points", "must be at most 10000".into()));
     }
+    let share = |field: &str, v: Option<u32>, unset: u32| match v.unwrap_or(unset) {
+        v if v > 10_000 => Err(bad(field, "must be at most 10000".into())),
+        v => Ok(v),
+    };
     Ok(Tracer {
         endpoint: crate::Url::parse(&t.endpoint).map_err(|e| bad("endpoint", e))?,
         service_name: if t.service_name.is_empty() {
@@ -193,6 +211,14 @@ fn tracer(t: &ir::Tracer, at: &str, names: &[Box<str>]) -> Result<Tracer, BuildE
             t.queue_size as usize
         },
         flush: ms(t.flush_ms, Duration::from_secs(5)),
+        no_propagation: t.no_propagation,
+        overall: share("overall_basis_points", t.overall_basis_points, 10_000)?,
+        client: share("client_basis_points", t.client_basis_points, 0)?,
+        max_path: if t.max_path == 0 {
+            usize::MAX
+        } else {
+            t.max_path as usize
+        },
         attributes: t
             .attributes
             .iter()
@@ -869,6 +895,8 @@ pub struct Site {
     /// add_trailer; `None` without any.
     pub response_trailers: Option<Arc<[HeaderValue]>>,
     pub access_log: Option<u32>,
+    /// Written besides `access_log` or the route's.
+    pub more_access_logs: Box<[u32]>,
     /// Index into `Runtime::tracers` for requests without a route.
     pub tracer: Option<u32>,
     pub real_ip: Option<RealIp>,
@@ -2510,6 +2538,7 @@ impl Runtime {
                     b.header_values(&site.response_trailers, "response_trailers")?,
                 ),
                 access_log: site.access_log,
+                more_access_logs: site.more_access_logs.as_slice().into(),
                 tracer: site.tracer,
                 real_ip: site
                     .real_ip
@@ -2724,6 +2753,10 @@ impl Runtime {
                         }
                     })?,
                     escape_json: l.escape_json,
+                    on_request: l.on_request,
+                    on_upgrade: l.on_upgrade,
+                    interval: (l.interval_ms != 0)
+                        .then(|| Duration::from_millis(l.interval_ms.into())),
                     escape_none: l.escape_none && !l.escape_json,
                     condition: if l.condition.is_empty() {
                         None
@@ -2949,7 +2982,15 @@ fn request_head(
     names: &[Box<str>],
 ) -> Result<RequestHead, (String, String)> {
     let early = h.map_or(&[][..], |h| &h.early_headers);
+    let keep = h.map_or("", |h| &h.keep_client_cert_expr);
     Ok(RequestHead {
+        keep_client_cert: if keep.is_empty() {
+            None
+        } else {
+            let e = crate::cond::Expr::compile(keep)
+                .map_err(|e| ("head.keep_client_cert_expr".to_string(), e))?;
+            Some(Arc::new(e))
+        },
         early_headers: early
             .iter()
             .enumerate()

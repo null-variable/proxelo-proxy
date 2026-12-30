@@ -148,6 +148,7 @@ impl Conn {
         // send it again.
         if client_body
             && !p.stream_body
+            && !self.forwards_expect(edits)
             && let Some(keep) = self.spool_body().await
         {
             return Ok(keep);
@@ -630,17 +631,89 @@ impl Conn {
         Some(self.page(status).await)
     }
 
-    /// Sends the request in `out` and the client's body.
+    /// Whether the upstream is to answer the request's
+    /// `Expect: 100-continue`: its body is still to come, and goes on.
+    fn forwards_expect(&self, edits: Option<&ProxyEdits>) -> bool {
+        self.x.forward_expect
+            && self.x.req.expect_continue
+            && !self.x.as_get
+            && !self.x.spool.active
+            && !matches!(self.body, BodyLeft::None)
+            && self.buf.end == 0
+            && !edits.is_some_and(ProxyEdits::replaces_body)
+    }
+
+    /// Waits until the upstream asks for the body, which the client is then
+    /// told, or the client sends it unasked. True when the upstream answered
+    /// instead; the answer is in `ubuf`.
+    async fn await_continue(
+        &mut self,
+        up: &mut UpStream,
+        p: &Proxy,
+        edits: Option<&ProxyEdits>,
+    ) -> Result<bool, Fail> {
+        loop {
+            if self.ubuf.end > 0
+                && parse_response(self.ubuf.filled(), false, &mut self.resp)
+                    .map_err(|_| Fail::Upstream)?
+            {
+                if self.resp.status >= 200 || self.resp.status == 101 {
+                    return Ok(true);
+                }
+                if self.resp.status != 100 {
+                    if self.resp.status == 103 {
+                        self.early_hints(edits).await.map_err(|()| Fail::Client)?;
+                    }
+                    self.ubuf.consume(self.resp.head_len);
+                    continue;
+                }
+                self.ubuf.consume(self.resp.head_len);
+                self.client
+                    .send(b"HTTP/1.1 100 Continue\r\n\r\n", self.x.http.send_timeout)
+                    .await
+                    .map_err(|_| Fail::Client)?;
+                return Ok(false);
+            }
+            if self.ubuf.end >= HEAD_BUF {
+                return Err(Fail::Upstream);
+            }
+            let size = self.head.buffer_size;
+            tokio::select! {
+                n = read(up, &mut self.ubuf, HEAD_BUF, p.read_timeout) => {
+                    if n? == 0 {
+                        return Err(Fail::Upstream);
+                    }
+                }
+                n = self.buf.fill(&mut self.client, size, size) => {
+                    return match n {
+                        Ok(n) if n > 0 => Ok(false),
+                        _ => Err(Fail::Client),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Sends the request in `out` and the client's body. True when the
+    /// upstream answered before it was sent the body.
     async fn send_request(
         &mut self,
         up: &mut UpStream,
         p: &Proxy,
         edits: Option<&ProxyEdits>,
-    ) -> Result<(), Fail> {
+    ) -> Result<bool, Fail> {
         write_timeout(up, &self.out, p.send_timeout)
             .await
             .map_err(upstream_fail)?;
-        if self.x.req.expect_continue && !matches!(self.body, BodyLeft::None) && self.buf.end == 0 {
+        if self.forwards_expect(edits) {
+            if self.await_continue(up, p, edits).await? {
+                return Ok(true);
+            }
+            self.x.req.expect_continue = false;
+        } else if self.x.req.expect_continue
+            && !matches!(self.body, BodyLeft::None)
+            && self.buf.end == 0
+        {
             self.client
                 .send(b"HTTP/1.1 100 Continue\r\n\r\n", self.x.http.send_timeout)
                 .await
@@ -658,7 +731,7 @@ impl Conn {
             };
             self.pump_body(sink).await?;
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Sends the spooled request body.
@@ -824,7 +897,7 @@ impl Conn {
     /// main HTTP/1.1 request on its own connection, without a body, not
     /// filling a cache. Over HTTP/2 only a WebSocket's extended CONNECT
     /// arrives with these fields; the stream layer wrote them.
-    fn upgrade_request(&self) -> Option<proxelo_http1::Span> {
+    pub(crate) fn upgrade_request(&self) -> Option<proxelo_http1::Span> {
         let x = &self.x;
         if x.req.version != Version::Http11
             || x.h3
@@ -930,21 +1003,16 @@ impl Conn {
             }
             self.buf.consume(early_up);
         }
-        let (_, down) = crate::stream::relay(
-            &mut self.client,
-            up,
-            crate::stream::Idle {
-                client_read: None,
-                upstream_read: p.read_timeout,
-                client_send: self.x.http.send_timeout,
-                upstream_send: p.send_timeout,
-            },
-            false,
-            &crate::stream::Rates::default(),
-            picked,
-            None,
-        )
-        .await;
+        crate::log::upgraded(&mut self.x);
+        let idle = crate::stream::Idle {
+            client_read: None,
+            upstream_read: p.read_timeout,
+            client_send: self.x.http.send_timeout,
+            upstream_send: p.send_timeout,
+        };
+        let rates = crate::stream::Rates::default();
+        let work = crate::stream::relay(&mut self.client, up, idle, false, &rates, picked, None);
+        let (_, down) = crate::log::during(&mut self.x, work).await;
         self.x.sent.bytes += down;
     }
 
@@ -1011,12 +1079,13 @@ impl Conn {
                     .as_ref()
                     .is_some_and(|(_, now)| !crate::wasm::has(now, name, h.value.get(&self.x.head)))
                 || h.kind == HeaderKind::Host
-                || h.kind == HeaderKind::Expect
+                || (h.kind == HeaderKind::Expect && !self.forwards_expect(edits))
                 || ((!client_body || self.x.spool.active) && h.kind == HeaderKind::ContentLength)
                 || (!ops.is_empty() && ops.drops(name))
                 || self.x.auth_owns(name)
                 || (self.fill.is_some() && crate::cache_serve::dropped_on_fill(name))
-                || (self.x.trace.is_some() && name.eq_ignore_ascii_case(b"traceparent"))
+                || (self.x.trace.is_some_and(|t| !t.detached)
+                    && name.eq_ignore_ascii_case(b"traceparent"))
             {
                 continue;
             }
@@ -1043,7 +1112,7 @@ impl Conn {
         }
         self.wasm_req = wasm;
         out.extend_from_slice(&self.x.auth_resp);
-        if let Some(t) = &self.x.trace {
+        if let Some(t) = self.x.trace.filter(|t| !t.detached) {
             out.extend_from_slice(b"traceparent: ");
             t.traceparent(&mut out);
             out.extend_from_slice(b"\r\n");
@@ -1257,13 +1326,13 @@ impl Conn {
     ) -> Result<(), Result<Retry, Fail>> {
         // An upstream may answer and close before it has read the whole
         // request: the write fails, but the answer is there to read.
+        self.ubuf.end = 0;
         let early = match self.send_request(up, p, edits).await {
-            Ok(()) => false,
+            Ok(answered) => answered,
             Err(Fail::Upstream) if !self.x.spool.failed => true,
             Err(f) => return Err(Err(f)),
         };
 
-        self.ubuf.end = 0;
         loop {
             if self.ubuf.end > 0
                 && parse_response(self.ubuf.filled(), head, &mut self.resp)
@@ -1300,11 +1369,8 @@ impl Conn {
             if self.ubuf.end >= HEAD_BUF {
                 return Err(Err(Fail::Upstream));
             }
-            if read(up, &mut self.ubuf, HEAD_BUF, p.read_timeout)
-                .await
-                .map_err(Err)?
-                == 0
-            {
+            let next = read(up, &mut self.ubuf, HEAD_BUF, p.read_timeout);
+            if crate::log::during(&mut self.x, next).await.map_err(Err)? == 0 {
                 return Err(Err(Fail::Upstream));
             }
         }
@@ -1950,7 +2016,7 @@ impl Conn {
                     } else {
                         self.out.extend_from_slice(&coded);
                     }
-                    self.flush().await.map(|()| complete)
+                    self.flush_last().await.map(|()| complete)
                 }
             }
             Err(()) => Err(()),
@@ -1964,17 +2030,22 @@ impl Conn {
     /// a client that went away does not stop the caller: what follows is
     /// read and dropped.
     pub(crate) async fn flush(&mut self) -> Result<(), ()> {
+        self.flush_within(self.x.http.send_timeout).await
+    }
+
+    /// [`Self::flush`] with the end of a response.
+    async fn flush_last(&mut self) -> Result<(), ()> {
+        self.flush_within(self.x.http.flush_timeout).await
+    }
+
+    async fn flush_within(&mut self, t: Duration) -> Result<(), ()> {
         if self.x.client_gone {
             self.out.clear();
             return Ok(());
         }
         self.x.sent.bytes += self.out.len() as u64;
         self.draw_response().await;
-        let mut r = self
-            .client
-            .send(&self.out, self.x.http.send_timeout)
-            .await
-            .map_err(|_| ());
+        let mut r = self.client.send(&self.out, t).await.map_err(|_| ());
         if r.is_err() && self.x.ignore_abort {
             self.x.client_gone = true;
             r = Ok(());
@@ -2103,11 +2174,12 @@ impl Conn {
                 }
             };
             skip = 0;
-            if done || self.out.len() >= BODY_BUF || self.x.unbuffered && !self.out.is_empty() {
-                self.flush().await?;
-            }
             if done {
+                self.flush_last().await?;
                 return Ok(true);
+            }
+            if self.out.len() >= BODY_BUF || self.x.unbuffered && !self.out.is_empty() {
+                self.flush().await?;
             }
             // Throttled responses read at most a second's worth at a time.
             let max = match self.x.bandwidth {
@@ -2122,7 +2194,7 @@ impl Conn {
                     if mode == Mode::Encode {
                         headers::last_chunk(&mut self.x, &mut self.out);
                     }
-                    self.flush().await?;
+                    self.flush_last().await?;
                     return Ok(false);
                 }
                 // Truncated upstream response: nginx closes the client
@@ -2146,7 +2218,8 @@ impl Conn {
         max: usize,
         t: Duration,
     ) -> Result<usize, Fail> {
-        let n = read(up, &mut self.ubuf, max, t).await?;
+        let next = read(up, &mut self.ubuf, max, t);
+        let n = crate::log::during(&mut self.x, next).await?;
         let pace = self.x.upstream_pace;
         if pace.rate != 0 {
             let before = self.x.upstream_read;

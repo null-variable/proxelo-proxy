@@ -37,7 +37,7 @@ impl Conn {
         let mapper = replies
             .mappers
             .iter()
-            .find(|m| m.expr.eval_response(&self.x, status, 0));
+            .find(|m| m.expr.eval_response(&self.x, &self.x.answer(status, "end")));
         let format = mapper
             .and_then(|m| m.format.as_ref())
             .or(replies.format.as_ref());

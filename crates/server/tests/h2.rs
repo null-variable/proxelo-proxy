@@ -722,6 +722,15 @@ fn start_plain() -> SocketAddr {
 /// Like [`start_plain`], reading request heads as `head` says.
 fn start_plain_with(head: Option<ir::RequestHead>) -> SocketAddr {
     let (up, _) = slow_upstream(Duration::ZERO);
+    start_plain_to(up, head, None)
+}
+
+/// Cleartext HTTP/2 to `up`, with `http` as the route's settings.
+fn start_plain_to(
+    up: SocketAddr,
+    head: Option<ir::RequestHead>,
+    http: Option<ir::Http>,
+) -> SocketAddr {
     let addr = common::free_addr();
     let snap = ir::Snapshot {
         revision: 1,
@@ -733,6 +742,7 @@ fn start_plain_with(head: Option<ir::RequestHead>) -> SocketAddr {
         sites: vec![Site {
             listeners: vec![0],
             routes: vec![Route {
+                http,
                 path: Some(PathMatch {
                     kind: path_match::Kind::Prefix as i32,
                     value: "/".into(),
@@ -921,5 +931,97 @@ async fn concurrent_responses_all_arrive() {
         })
         .await
         .expect("a response never finished");
+    }
+}
+
+/// The listener's HTTP/2 settings reach the client, and a client that does
+/// not answer PINGs is dropped.
+#[tokio::test]
+async fn http2_settings() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = start_plain_with(Some(ir::RequestHead {
+        http2: Some(ir::Http2Settings {
+            max_concurrent_streams: 7,
+            stream_window: 70_000,
+            connection_window: 100_000,
+            ping_interval_ms: 200,
+            ping_timeout_ms: 200,
+        }),
+        ..Default::default()
+    }));
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut got))
+        .await
+        .expect("the connection ends without PING answers")
+        .ok();
+    let (mut settings, mut window, mut ping) = (Vec::new(), 0, false);
+    let mut at = &got[..];
+    while at.len() >= 9 {
+        let len = u32::from_be_bytes([0, at[0], at[1], at[2]]) as usize;
+        let (kind, flags) = (at[3], at[4]);
+        let body = &at[9..9 + len];
+        match kind {
+            4 if flags & 1 == 0 => {
+                for e in body.chunks(6) {
+                    let v = u32::from_be_bytes([e[2], e[3], e[4], e[5]]);
+                    settings.push((u16::from_be_bytes([e[0], e[1]]), v));
+                }
+            }
+            6 => ping = true,
+            8 => window += u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+            _ => {}
+        }
+        at = &at[9 + len..];
+    }
+    assert!(settings.contains(&(3, 7)), "{settings:?}");
+    assert!(settings.contains(&(4, 70_000)), "{settings:?}");
+    assert_eq!(window, 100_000 - 65_535);
+    assert!(ping);
+}
+
+/// The flush timeout ends a response that is whole but that the client gives
+/// no window for; before that the send timeout holds.
+#[tokio::test]
+async fn flush_timeout_after_the_response() {
+    let up = |len: usize| {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let _ = s.read(&mut [0u8; 4096]);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&vec![b'a'; len]);
+            }
+        });
+        addr
+    };
+    for (len, ends) in [(3000, true), (4_000_000, false)] {
+        let http = ir::Http {
+            send_timeout_ms: 60_000,
+            flush_timeout_ms: 300,
+            ..Default::default()
+        };
+        let addr = start_plain_to(up(len), None, Some(http));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut send, conn) = h2::client::Builder::new()
+            .initial_window_size(1000)
+            .handshake::<_, bytes::Bytes>(tcp)
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        let req = http::Request::get("http://a.test/").body(()).unwrap();
+        let (resp, _) = send.send_request(req, true).unwrap();
+        let mut body = resp.await.unwrap().into_body();
+        // The window is never given back.
+        let all = async { while let Some(Ok(_)) = body.data().await {} };
+        let ended = tokio::time::timeout(Duration::from_millis(1500), all).await;
+        assert_eq!(ended.is_ok(), ends, "{len} bytes");
     }
 }
