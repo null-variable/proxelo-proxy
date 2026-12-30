@@ -1466,16 +1466,22 @@ impl Conn {
         }
         let plain = undo.as_ref().is_some_and(|u| u.rest.is_empty());
         let mut plan = self.filter_plan(status, mode, plain);
+        let pieces = self.streams_response();
         // Compression, gunzip or a filter that changes the body changes its
         // framing: it goes out chunked to HTTP/1.1 clients and ends with the
         // connection for HTTP/1.0 ones.
-        let (mut coder, vary) =
-            self.response_coder(status, mode, plan.reframe || undo.is_some(), plain);
+        let (mut coder, vary) = self.response_coder(
+            status,
+            mode,
+            plan.reframe || undo.is_some() || pieces,
+            plain,
+        );
         let coded = coder.as_ref().map(|(_, gunzip)| *gunzip);
         // add_trailer's trailers need a chunked body.
         let reframe = coded.is_some()
             || undo.is_some()
             || plan.reframe
+            || pieces
             || (self.x.trailer_status != 0 && matches!(mode, Mode::Length(_)));
         if reframe && mode != Mode::None && !compress::chunked_for(&self.x) {
             keep = false;
@@ -1769,14 +1775,9 @@ impl Conn {
             }
             Ok(None)
         };
-        let unread = self.x.drop_upstream_body
-            || self
-                .fill
-                .as_deref()
-                .is_some_and(|f| f.head_only || f.silent);
         match mode {
             Mode::None | Mode::Length(0) => return Ok(None),
-            _ if unread || (stream && !whole) => return Ok(None),
+            _ if self.body_unread() || (stream && !whole) => return Ok(None),
             Mode::Length(n) if n > max => return over(),
             _ => {}
         }
@@ -1831,6 +1832,12 @@ impl Conn {
                 Err(_) => return Err(502),
             }
         }
+    }
+
+    /// Whether the client gets nothing of the response body there is.
+    pub(crate) fn body_unread(&self) -> bool {
+        let fill = self.fill.as_deref();
+        self.x.drop_upstream_body || fill.is_some_and(|f| f.head_only || f.silent)
     }
 
     fn filter_plan(&mut self, status: u16, mode: Mode, decoded: bool) -> crate::filter::Plan {
@@ -1939,6 +1946,9 @@ impl Conn {
         let mut trailer = Vec::new();
         let mut plain = std::mem::take(&mut self.zin);
         let mut coded = std::mem::take(&mut self.zout);
+        let pieces = self.streams_response();
+        // What an external processor added when the upstream closed.
+        let mut rest = Vec::new();
         let result = loop {
             plain.clear();
             let done = match mode {
@@ -1974,6 +1984,19 @@ impl Conn {
             if let Some(f) = &mut self.fill {
                 f.tee(&plain);
             }
+            if pieces {
+                let last = done && (trailer.is_empty() || !self.x.pass_trailers);
+                let data = std::mem::take(&mut plain);
+                match Box::pin(self.stream_response(data, last)).await {
+                    Ok(d) => plain = d,
+                    Err(_) => {
+                        // Too late for its answer: the client sees the cut.
+                        self.wasm_local = None;
+                        let _ = self.flush().await;
+                        break Err(());
+                    }
+                }
+            }
             if let Some(s) = &mut self.store {
                 s.write(&plain);
             }
@@ -1995,7 +2018,22 @@ impl Conn {
                 break Err(());
             }
             match self.read_upstream(up, BODY_BUF, t).await {
-                Ok(0) if matches!(mode, Mode::Encode | Mode::Raw) => break Ok(false),
+                Ok(0) if matches!(mode, Mode::Encode | Mode::Raw) => {
+                    if pieces {
+                        match Box::pin(self.stream_response(Vec::new(), true)).await {
+                            Ok(d) => rest = d,
+                            Err(_) => {
+                                self.wasm_local = None;
+                                let _ = self.flush().await;
+                                break Err(());
+                            }
+                        }
+                        if let Some(s) = &mut self.store {
+                            s.write(&rest);
+                        }
+                    }
+                    break Ok(false);
+                }
                 Ok(0) | Err(_) => {
                     let _ = self.flush().await;
                     break Err(());
@@ -2006,7 +2044,8 @@ impl Conn {
         let result = match result {
             Ok(complete) => {
                 coded.clear();
-                if coder.finish(&mut self.x, &mut coded).await.is_err()
+                if (!rest.is_empty() && coder.write(&mut self.x, &rest, &mut coded).await.is_err())
+                    || coder.finish(&mut self.x, &mut coded).await.is_err()
                     || !pass_trailers(&mut self.x, edits, &trailer)
                 {
                     Err(())

@@ -6,9 +6,10 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use external_processor::BodyMode;
 use proxelo_api::snapshot::v1::{
     self as ir, Access, Action, ExternalProcessor, HostMatch, Listener, PathMatch, ProxyAction,
-    Route, Site, Target, Upstream, WasmFilter, action, host_match, path_match,
+    Route, Site, Target, Upstream, WasmFilter, action, external_processor, host_match, path_match,
 };
 use proxelo_server::{Listeners, Server};
 use proxelo_snapshot::Runtime;
@@ -38,6 +39,44 @@ fn set(name: &str, value: &str) -> Vec<u8> {
     ld(1, &ld(1, &h))
 }
 
+/// The body in `m`, a ProcessingRequest that starts with one, and whether it
+/// is the last piece.
+fn piece(m: &[u8]) -> (Vec<u8>, bool) {
+    let varint = |at: &mut usize| {
+        let (mut n, mut shift) = (0usize, 0);
+        loop {
+            let b = m[*at];
+            *at += 1;
+            n |= usize::from(b & 127) << shift;
+            shift += 7;
+            if b < 128 {
+                return n;
+            }
+        }
+    };
+    let mut at = 1;
+    let len = varint(&mut at);
+    let end = at + len;
+    let mut data = Vec::new();
+    if at < end && m[at] == 1 << 3 | 2 {
+        at += 1;
+        let n = varint(&mut at);
+        data = m[at..at + n].to_vec();
+        at += n;
+    }
+    (data, m[at..end] == [2 << 3, 1])
+}
+
+/// Each piece in brackets, an empty one as an exclamation mark.
+fn bracketed(m: &[u8]) -> Vec<u8> {
+    let (data, _) = piece(m);
+    let new = match data.is_empty() {
+        true => b"!".to_vec(),
+        false => [b"<", &data[..], b">"].concat(),
+    };
+    ld(1, &ld(3, &ld(1, &new)))
+}
+
 /// The service's answer to `m`, a ProcessingRequest, by the path `path` of
 /// the request. `None` ends the stream.
 fn answer(path: &str, m: &[u8]) -> Option<Vec<u8>> {
@@ -58,6 +97,14 @@ fn answer(path: &str, m: &[u8]) -> Option<Vec<u8>> {
         2 if path == "/wrong" => ld(4, &[]),
         // mode_override: the body, buffered, and the trailers.
         2 if path == "/mode" => [ld(1, &[]), ld(9, &[3 << 3, 2, 5 << 3, 1])].concat(),
+        // mode_override: the bodies streamed.
+        2 if path == "/streamed" => [ld(1, &[]), ld(9, &[3 << 3, 1, 4 << 3, 1])].concat(),
+        2 | 3 if path.starts_with("/pieces") => ld(step - 1, &[]),
+        4 if path == "/pieces-deny" => {
+            ld(7, &[ld(1, &[8, 0x93, 0x03]), ld(3, b"no more")].concat())
+        }
+        5 if path == "/pieces-wrong" => ld(1, &[]),
+        4 | 5 if path.starts_with("/pieces") || path == "/streamed" => ld(step - 1, &bracketed(m)),
         2 if path == "/route" => ld(
             1,
             &common(&[ld(
@@ -146,6 +193,10 @@ fn service(rt: &tokio::runtime::Handle) -> (SocketAddr, Seen) {
                                     "/late-deny",
                                     "/slow",
                                     "/mode",
+                                    "/streamed",
+                                    "/pieces-deny",
+                                    "/pieces-wrong",
+                                    "/pieces",
                                     "/route",
                                     "/more",
                                 ] {
@@ -232,6 +283,9 @@ fn http_service(answer: fn(&[u8]) -> Vec<u8>) -> (SocketAddr, Seen) {
 
 /// The upstream: the request it got is the body of its answer.
 fn echo(req: &[u8]) -> Vec<u8> {
+    if has(req, "until-close") {
+        return [b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", req].concat();
+    }
     let head = format!(
         "HTTP/1.1 200 OK\r\nX-Up: upstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         req.len()
@@ -633,4 +687,184 @@ fn more_time_and_no_immediate_answers() {
         status("/deny", &|e| e.disable_immediate_response = true),
         "500"
     );
+}
+
+/// [`filter`] with both bodies in pieces, which `max_body` does not limit.
+fn streamed(f: impl FnOnce(&mut WasmFilter)) -> WasmFilter {
+    let mut w = filter(true);
+    w.max_body = 4;
+    let e = w.external.as_mut().unwrap();
+    e.request_body_mode = BodyMode::Streamed as i32;
+    e.response_body_mode = BodyMode::Streamed as i32;
+    f(&mut w);
+    w
+}
+
+/// Sends the parts of a request a moment apart.
+fn send_parts(addr: SocketAddr, parts: &[&str]) -> String {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    for p in parts {
+        s.write_all(p.as_bytes()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const HEAD: &str = "HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n";
+
+#[test]
+fn streamed_bodies_change_piece_by_piece() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, seen) = service(rt.handle());
+    let parts = [
+        &format!("POST /pieces {HEAD}Transfer-Encoding: chunked\r\n\r\n")[..],
+        "5\r\nhello\r\n",
+        "6\r\n world\r\n",
+        "0\r\n\r\n",
+    ];
+    for start in [start, start_unbuffered] {
+        seen.lock().unwrap().clear();
+        let r = send_parts(start(rt.handle(), svc, streamed(|_| {})), &parts);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        for want in ["<hello>", "< world>", "!", "Transfer-Encoding: chunked"] {
+            assert!(r.contains(want), "{want}: {r}");
+        }
+        assert!(
+            r.contains("<POST /pieces") && r.ends_with("0\r\n\r\n"),
+            "{r}"
+        );
+        let seen = seen.lock().unwrap();
+        let sent: Vec<_> = seen
+            .iter()
+            .filter(|m| m[0] == 4 << 3 | 2)
+            .map(|m| piece(m))
+            .collect();
+        let want = [(&b"hello"[..], false), (b" world", false), (b"", true)];
+        assert_eq!(sent, want.map(|(d, e)| (d.to_vec(), e)));
+        let last = seen.iter().rfind(|m| m[0] == 5 << 3 | 2).unwrap();
+        assert!(piece(last).1);
+    }
+}
+
+#[test]
+fn streamed_bodies_may_be_long_or_absent() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, seen) = service(rt.handle());
+    let addr = start(rt.handle(), svc, streamed(|_| {}));
+    let big = "b".repeat(200_000);
+    let r = send(
+        addr,
+        "POST /pieces",
+        &format!("Content-Length: {}\r\n\r\n{big}", big.len()),
+    );
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert!(r.matches('b').count() >= big.len(), "{}", r.len());
+    // The upstream was told the new length: the body was held by then.
+    assert!(!r.contains("Content-Length: 200000\r\n"), "{r}");
+    seen.lock().unwrap().clear();
+    let r = send(addr, "GET /pieces", "\r\n");
+    assert!(r.contains("<GET /pieces"), "{r}");
+    assert_eq!(steps(&seen)[..3], [2, 3, 5]);
+    seen.lock().unwrap().clear();
+    let r = send(addr, "HEAD /pieces", "\r\n");
+    assert!(
+        r.starts_with("HTTP/1.1 200") && r.ends_with("\r\n\r\n"),
+        "{r}"
+    );
+    assert_eq!(steps(&seen), [2, 3]);
+    // One that ends with the connection has an empty last piece.
+    let r = send(addr, "GET /pieces/until-close", "\r\n");
+    assert!(r.contains("1\r\n!\r\n0\r\n\r\n"), "{r}");
+}
+
+#[test]
+fn streamed_body_before_trailers() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, seen) = service(rt.handle());
+    let f = streamed(|w| {
+        w.response_body = false;
+        w.external.as_mut().unwrap().request_trailers = true;
+    });
+    let r = send(
+        start_unbuffered(rt.handle(), svc, f),
+        "POST /pieces",
+        CHUNKED,
+    );
+    assert!(r.contains("<hello>") && r.contains("X-Keep: 1"), "{r}");
+    assert!(r.contains("x-trail: new") && !r.contains("old"), "{r}");
+    assert_eq!(steps(&seen), [2, 4, 6, 3]);
+    assert_eq!(piece(&seen.lock().unwrap()[1]), (b"hello".to_vec(), false));
+}
+
+#[test]
+fn streams_when_asked_to() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, _) = service(rt.handle());
+    let run = |allowed: Vec<external_processor::Mode>| {
+        let f = filter_with(|e| {
+            e.allow_mode_override = true;
+            e.allowed_modes = allowed;
+        });
+        send(
+            start(rt.handle(), svc, f),
+            "POST /streamed",
+            "Content-Length: 5\r\n\r\nhello",
+        )
+    };
+    let r = run(vec![]);
+    assert!(
+        r.contains("<POST /streamed") && r.contains("<hello>"),
+        "{r}"
+    );
+    let mode = |m: BodyMode| external_processor::Mode {
+        request_body: true,
+        request_body_mode: m as i32,
+        response_body: true,
+        response_body_mode: m as i32,
+        ..Default::default()
+    };
+    assert!(run(vec![mode(BodyMode::Streamed)]).contains("<hello>"));
+    // Whole bodies are something else.
+    assert!(!run(vec![mode(BodyMode::Unspecified)]).contains("<hello>"));
+}
+
+#[test]
+fn failures_in_a_streamed_body() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, _) = service(rt.handle());
+    for start in [start, start_unbuffered] {
+        let addr = start(rt.handle(), svc, streamed(|_| {}));
+        let r = send(addr, "POST /pieces-deny", "Content-Length: 5\r\n\r\nhello");
+        assert!(
+            r.starts_with("HTTP/1.1 403") && r.ends_with("no more"),
+            "{r}"
+        );
+        // The head is out: the client sees that the body does not end.
+        let r = send(addr, "GET /pieces-wrong", "\r\n");
+        assert!(!r.ends_with("0\r\n\r\n"), "{r}");
+        let open = start(rt.handle(), svc, streamed(|w| w.fail_open = true));
+        let r = send(open, "GET /pieces-wrong", "\r\n");
+        assert!(
+            r.contains("GET /pieces-wrong") && r.ends_with("0\r\n\r\n"),
+            "{r}"
+        );
+    }
+}
+
+#[test]
+fn replaces_a_body_it_is_not_sent() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, seen) = service(rt.handle());
+    for f in [filter(false), streamed(|w| w.response_body = false)] {
+        for start in [start, start_unbuffered] {
+            seen.lock().unwrap().clear();
+            let r = send(start(rt.handle(), svc, f.clone()), "POST /replace", CHUNKED);
+            assert!(r.contains("whole new") && !r.contains("hello"), "{r}");
+            assert_eq!(steps(&seen), [2, 3]);
+        }
+    }
 }

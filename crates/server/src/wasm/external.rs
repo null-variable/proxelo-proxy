@@ -11,7 +11,9 @@ use h2::client::ResponseFuture;
 use h2::{RecvStream, SendStream};
 use prost::Message;
 use proxelo_http1::is_token;
-use proxelo_snapshot::{Attribute, ExternalProcessor, MutationRules, NamePattern, ProcessingMode};
+use proxelo_snapshot::{
+    Attribute, BodyMode, ExternalProcessor, MutationRules, NamePattern, ProcessingMode,
+};
 use tokio::time::Instant;
 
 use super::{Local, Pairs, Plugin, Step, Stream};
@@ -74,6 +76,7 @@ struct Protocol {
 }
 
 /// ProcessingMode.BodySendMode.
+const STREAMED: i32 = 1;
 const BUFFERED: i32 = 2;
 
 /// ProcessingMode. Headers and trailers: 0 leaves the setting, 1 sends, 2
@@ -95,15 +98,16 @@ struct ModeOverride {
 }
 
 impl ModeOverride {
-    /// `conf` with the changes. `None` for a body mode other than BUFFERED.
+    /// `conf` with the changes. `None` for a body mode there is none of here.
     fn over(&self, conf: ProcessingMode) -> Option<ProcessingMode> {
         let send = |v: i32, conf: bool| match v {
             0 => conf,
             v => v == 1,
         };
         let body = |v: i32| match v {
-            0 => Some(false),
-            BUFFERED => Some(true),
+            0 => Some(BodyMode::None),
+            STREAMED => Some(BodyMode::Streamed),
+            BUFFERED => Some(BodyMode::Buffered),
             _ => None,
         };
         Some(ProcessingMode {
@@ -250,6 +254,16 @@ struct BodyMutation {
     clear: Option<bool>,
 }
 
+impl BodyMutation {
+    /// The body in the place of the one sent, if it changes.
+    fn into_body(self) -> Option<Vec<u8>> {
+        match self.clear {
+            Some(true) => Some(Vec::new()),
+            _ => self.body,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Message)]
 struct Immediate {
     #[prost(message, optional, tag = "1")]
@@ -291,6 +305,26 @@ enum Way {
     Response,
 }
 
+/// How a body goes past the service while it is relayed.
+enum Flow {
+    /// Not at all, or it had the whole one before.
+    Past,
+    /// Piece by piece.
+    Pieces,
+    /// This goes on in its place, once.
+    Replaced(Vec<u8>),
+}
+
+impl Flow {
+    /// Whether the body changes on its way, which it does with `pieces`.
+    fn start(&mut self, pieces: bool) -> bool {
+        if pieces && matches!(self, Flow::Past) {
+            *self = Flow::Pieces;
+        }
+        !matches!(self, Flow::Past)
+    }
+}
+
 /// The service for one request.
 pub(crate) struct External {
     pub stream: Stream,
@@ -301,6 +335,8 @@ pub(crate) struct External {
     pub conf: Arc<ExternalProcessor>,
     /// What it is sent of this request.
     pub mode: ProcessingMode,
+    request_flow: Flow,
+    response_flow: Flow,
     /// Values for the next message about the request and the response.
     request_attributes: Option<Struct>,
     response_attributes: Option<Struct>,
@@ -323,6 +359,8 @@ impl External {
             given: false,
             end: false,
             mode: conf.mode,
+            request_flow: Flow::Past,
+            response_flow: Flow::Past,
             request_attributes: None,
             response_attributes: None,
             conf,
@@ -336,14 +374,90 @@ impl External {
     /// The largest request body to read for it now. Only a chunked one has
     /// trailers.
     pub(crate) fn request_max(&self, chunked: bool) -> Option<u64> {
-        let m = &self.mode;
-        (!self.done && (m.request_body || (m.request_trailers && chunked)))
-            .then_some(self.conf.max_body)
+        (!self.done && holds_request(&self.mode, chunked)).then_some(self.conf.max_body)
     }
 
     /// The largest response body it takes now.
     pub(crate) fn response_max(&self) -> Option<u64> {
-        (!self.done && self.mode.response_body).then_some(self.conf.max_body)
+        (!self.done && self.mode.response_body == BodyMode::Buffered).then_some(self.conf.max_body)
+    }
+
+    /// Whether [`request_piece`](Self::request_piece) is to have the body,
+    /// which was not held for it.
+    pub(crate) fn stream_request(&mut self) -> bool {
+        let pieces = !self.done && self.mode.request_body == BodyMode::Streamed;
+        self.request_flow.start(pieces)
+    }
+
+    pub(crate) fn stream_response(&mut self) -> bool {
+        let pieces = !self.done && self.mode.response_body == BodyMode::Streamed;
+        self.response_flow.start(pieces)
+    }
+
+    pub(crate) fn streams_response(&self) -> bool {
+        !matches!(self.response_flow, Flow::Past)
+    }
+
+    /// The body went past.
+    pub(crate) fn end_request(&mut self) {
+        self.request_flow = Flow::Past;
+    }
+
+    pub(crate) fn end_response(&mut self) {
+        self.response_flow = Flow::Past;
+    }
+
+    /// What goes on in the place of the next bytes of the request body.
+    /// `Err`: the answer to the client is in the stream.
+    pub(crate) async fn request_piece(&mut self, data: Vec<u8>, end: bool) -> Result<Vec<u8>, ()> {
+        self.piece(Way::Request, data, end).await
+    }
+
+    pub(crate) async fn response_piece(&mut self, data: Vec<u8>, end: bool) -> Result<Vec<u8>, ()> {
+        self.piece(Way::Response, data, end).await
+    }
+
+    async fn piece(&mut self, way: Way, data: Vec<u8>, end: bool) -> Result<Vec<u8>, ()> {
+        let flow = match way {
+            Way::Request => &mut self.request_flow,
+            Way::Response => &mut self.response_flow,
+        };
+        match flow {
+            Flow::Past => return Ok(data),
+            Flow::Replaced(new) => return Ok(std::mem::take(new)),
+            Flow::Pieces if self.done => return Ok(data),
+            Flow::Pieces => {}
+        }
+        let body = Some(HttpBody {
+            body: data.clone(),
+            end_of_stream: end,
+        });
+        let m = match way {
+            Way::Request => ProcessingRequest {
+                request_body: body,
+                ..Default::default()
+            },
+            Way::Response => ProcessingRequest {
+                response_body: body,
+                ..Default::default()
+            },
+        };
+        let Some(r) = self.ask(m, way).await? else {
+            return Ok(data);
+        };
+        let answer = match way {
+            Way::Request => r.request_body,
+            Way::Response => r.response_body,
+        };
+        let Some(a) = answer else {
+            return self.fail(500, "an answer to something else").map(|()| data);
+        };
+        // The headers went on before; Envoy ignores changes to them too.
+        let new = a
+            .common
+            .and_then(|c| c.body)
+            .and_then(BodyMutation::into_body);
+        Ok(new.unwrap_or(data))
     }
 
     /// Sets the values that go with the first message about the request.
@@ -369,7 +483,7 @@ impl External {
     }
 
     pub(crate) async fn request_body(&mut self) -> Step {
-        if !self.mode.request_body {
+        if self.mode.request_body == BodyMode::None {
             return Step::Continue;
         }
         let m = ProcessingRequest {
@@ -416,7 +530,7 @@ impl External {
     }
 
     pub(crate) async fn response_body(&mut self) -> Step {
-        if !self.mode.response_body {
+        if self.mode.response_body == BodyMode::None {
             return Step::Continue;
         }
         let m = ProcessingRequest {
@@ -562,24 +676,24 @@ impl External {
             // The rest of the message is not sent.
             let m = &mut self.mode;
             match way {
-                Way::Request => (m.request_body, m.request_trailers) = (false, false),
-                Way::Response => (m.response_body, m.response_trailers) = (false, false),
+                Way::Request => (m.request_body, m.request_trailers) = (BodyMode::None, false),
+                Way::Response => (m.response_body, m.response_trailers) = (BodyMode::None, false),
             }
         }
-        let new = match c.body {
-            Some(BodyMutation { body: Some(b), .. }) => b,
-            Some(BodyMutation {
-                clear: Some(true), ..
-            }) => Vec::new(),
-            _ => return Ok(()),
+        let Some(new) = c.body.and_then(BodyMutation::into_body) else {
+            return Ok(());
         };
-        if !self.given {
-            if self.end && new.is_empty() {
-                return Ok(());
-            }
-            return Err("replaces a body it is not sent".into());
+        if self.given {
+            *body = new;
+        } else if !self.end {
+            let flow = match way {
+                Way::Request => &mut self.request_flow,
+                Way::Response => &mut self.response_flow,
+            };
+            *flow = Flow::Replaced(new);
+        } else if !new.is_empty() {
+            return Err("replaces a body where there is none".into());
         }
-        *body = new;
         Ok(())
     }
 
@@ -646,7 +760,11 @@ impl External {
         let t = Duration::from_millis(self.plugin.filter.timeout_ms.into());
         let mut deadline = Instant::now() + t;
         if self.call.is_none() {
-            let mode = |sent: bool| if sent { BUFFERED } else { 0 };
+            let mode = |m: BodyMode| match m {
+                BodyMode::None => 0,
+                BodyMode::Streamed => STREAMED,
+                BodyMode::Buffered => BUFFERED,
+            };
             m.protocol = Some(Protocol {
                 request_body: mode(self.mode.request_body),
                 response_body: mode(self.mode.response_body),
@@ -753,6 +871,16 @@ impl Call {
                 }
             }
         }
+    }
+}
+
+/// Whether a request is held for `m`. Only a chunked one has trailers, and
+/// those of a streamed body follow it.
+pub(super) fn holds_request(m: &ProcessingMode, chunked: bool) -> bool {
+    match m.request_body {
+        BodyMode::Buffered => true,
+        BodyMode::Streamed => false,
+        BodyMode::None => m.request_trailers && chunked,
     }
 }
 

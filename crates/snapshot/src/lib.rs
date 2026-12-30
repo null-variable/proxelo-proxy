@@ -65,7 +65,7 @@ pub use transcode::{
     Matched, Options as TranscodeOptions, Rule as TranscodeRule, StreamStyle, Transcoder,
 };
 pub use wasm::{
-    Attribute, ExternalProcessor, MutationRules, NamePattern, ProcessingMode, WasmFilter,
+    Attribute, BodyMode, ExternalProcessor, MutationRules, NamePattern, ProcessingMode, WasmFilter,
     WasmModule, WasmPhase, hex,
 };
 
