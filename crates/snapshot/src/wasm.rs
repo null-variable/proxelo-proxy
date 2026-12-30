@@ -87,6 +87,10 @@ pub struct ExternalProcessor {
     pub disable_immediate_response: bool,
     /// The modes the service may change to; `None`: it may not, empty: any.
     pub overrides: Option<Box<[ProcessingMode]>>,
+    /// Namespaces of the filters' metadata it is sent.
+    pub forward_metadata: Box<[Box<str>]>,
+    /// Namespaces its answers may set keys of.
+    pub receive_metadata: Box<[Box<str>]>,
 }
 
 /// How an external processing service is sent a body.
@@ -276,6 +280,16 @@ fn external(
         max_timeout_ms: e.max_timeout_ms,
         disable_immediate_response: e.disable_immediate_response,
         overrides,
+        forward_metadata: e
+            .forward_metadata
+            .iter()
+            .map(|n| n.as_str().into())
+            .collect(),
+        receive_metadata: e
+            .receive_metadata
+            .iter()
+            .map(|n| n.as_str().into())
+            .collect(),
     })
 }
 
