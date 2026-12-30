@@ -907,6 +907,11 @@ impl Exchange {
         host_port(self.req.host?.get(&self.head))
     }
 
+    /// Where the client connected to: as its PROXY header says, else here.
+    pub(crate) fn destination(&self) -> SocketAddr {
+        self.proxy.as_ref().map_or(self.local, |h| h.dst)
+    }
+
     /// The site for the request: by the destination in the connection's PROXY
     /// protocol header, or else by its host.
     pub fn site(&self, listener: &Listener) -> Result<Option<u32>, MatchError> {

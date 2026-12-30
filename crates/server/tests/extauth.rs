@@ -175,11 +175,23 @@ fn start_vars(
     variables: &[&str],
     change: impl FnOnce(&mut Site),
 ) -> SocketAddr {
+    start_snapshot(rt, services, auth, |snap| {
+        snap.variables = variables.iter().map(|v| v.to_string()).collect();
+        change(&mut snap.sites[0]);
+    })
+}
+
+/// As `start_with`, with `change` made to the whole snapshot.
+fn start_snapshot(
+    rt: &tokio::runtime::Handle,
+    services: &[SocketAddr],
+    auth: ForwardAuth,
+    change: impl FnOnce(&mut ir::Snapshot),
+) -> SocketAddr {
     let addr = common::free_addr();
     let (up, _) = http_service(echo);
     let mut snap = ir::Snapshot {
         revision: 1,
-        variables: variables.iter().map(|v| v.to_string()).collect(),
         listeners: vec![Listener {
             address: addr.to_string(),
             ..Default::default()
@@ -223,7 +235,7 @@ fn start_vars(
             .collect(),
         ..Default::default()
     };
-    change(&mut snap.sites[0]);
+    change(&mut snap);
     proxelo_snapshot::validate(&snap).unwrap();
     let built = Runtime::build(&snap).unwrap();
     let server = Server::new(Runtime::empty(), 2);
@@ -366,6 +378,21 @@ fn failed_checks_get_the_status_on_error() {
         assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{path}: {r}");
         assert!(!r.contains("X-Secret"), "{path}: {r}");
     }
+}
+
+/// The destination in a check is the PROXY header's, not the socket's.
+#[test]
+fn grpc_tells_the_proxied_destination() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, seen) = grpc_service(rt.handle());
+    let auth = grpc(ForwardAuth::default());
+    let addr = start_snapshot(rt.handle(), &[svc], auth, |snap| {
+        snap.listeners[0].proxy_protocol = true;
+    });
+    let line = "PROXY TCP4 203.0.113.7 198.51.100.2 4000 443\r\nGET /";
+    let r = send(addr, line, "\r\n");
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert!(has(&seen.lock().unwrap()[0], "198.51.100.2"));
 }
 
 #[test]
