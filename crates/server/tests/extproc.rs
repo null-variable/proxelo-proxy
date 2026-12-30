@@ -77,6 +77,17 @@ fn bracketed(m: &[u8]) -> Vec<u8> {
     ld(1, &ld(3, &ld(1, &new)))
 }
 
+/// An entry of a map with messages.
+fn entry(key: &str, v: &[u8]) -> Vec<u8> {
+    ld(1, &[ld(1, key.as_bytes()), ld(2, v)].concat())
+}
+
+/// dynamic_metadata that sets `key` to `value` in the namespaces a and b.
+fn metadata(key: &str, value: &str) -> Vec<u8> {
+    let v = ld(5, &entry(key, &ld(3, value.as_bytes())));
+    ld(8, &[entry("a", &v), entry("b", &v)].concat())
+}
+
 /// The service's answer to `m`, a ProcessingRequest, by the path `path` of
 /// the request. `None` ends the stream.
 fn answer(path: &str, m: &[u8]) -> Option<Vec<u8>> {
@@ -93,6 +104,8 @@ fn answer(path: &str, m: &[u8]) -> Option<Vec<u8>> {
             ]
             .concat(),
         ),
+        2 if path == "/meta" => [ld(1, &[]), metadata("k", "one")].concat(),
+        3 if path == "/meta" => [ld(2, &[]), metadata("l", "two")].concat(),
         2 if path == "/close" => return None,
         2 if path == "/wrong" => ld(4, &[]),
         // mode_override: the body, buffered, and the trailers.
@@ -199,6 +212,7 @@ fn service(rt: &tokio::runtime::Handle) -> (SocketAddr, Seen) {
                                     "/pieces",
                                     "/route",
                                     "/more",
+                                    "/meta",
                                 ] {
                                     if path.is_empty() && has(&m, p) {
                                         path = p.into();
@@ -530,6 +544,38 @@ fn steps(seen: &Seen) -> Vec<u8> {
         .filter(|m| *m != b"end")
         .map(|m| m[0] >> 3)
         .collect()
+}
+
+#[test]
+fn shares_metadata() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (svc, seen) = service(rt.handle());
+    let mut f = filter(true);
+    let e = f.external.as_mut().unwrap();
+    e.forward_metadata = vec!["a".into(), "b".into()];
+    e.receive_metadata = vec!["a".into()];
+    let addr = start(rt.handle(), svc, f);
+    let r = send(addr, "GET /meta", "\r\n");
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert_eq!(steps(&seen), [2, 3, 5]);
+    let seen = seen.lock().unwrap();
+    // In metadata_context: only a, which it may set, with the keys so far.
+    let context = |pairs: &[(&str, &str)]| {
+        let s: Vec<u8> = pairs
+            .iter()
+            .flat_map(|(k, v)| entry(k, &ld(3, v.as_bytes())))
+            .collect();
+        ld(8, &entry("a", &s))
+    };
+    let holds = |m: &[u8], want: &[u8]| m.windows(want.len()).any(|w| w == want);
+    assert!(holds(&seen[0], &[8 << 3 | 2, 0]), "{:?}", seen[0]);
+    assert!(holds(&seen[1], &context(&[("k", "one")])), "{:?}", seen[1]);
+    let (k, l) = (("k", "one"), ("l", "two"));
+    assert!(
+        holds(&seen[2], &context(&[k, l])) || holds(&seen[2], &context(&[l, k])),
+        "{:?}",
+        seen[2]
+    );
 }
 
 #[test]

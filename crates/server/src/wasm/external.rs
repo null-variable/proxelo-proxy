@@ -14,9 +14,10 @@ use proxelo_http1::is_token;
 use proxelo_snapshot::{
     Attribute, BodyMode, ExternalProcessor, MutationRules, NamePattern, ProcessingMode,
 };
+use serde_json::Value as Json;
 use tokio::time::Instant;
 
-use super::{Local, Pairs, Plugin, Step, Stream};
+use super::{DYNAMIC_METADATA, Local, MAX_DYNAMIC_METADATA, Pairs, Plugin, Step, Stream};
 use crate::upstream::{Choice, State};
 
 const PATH: &str = "/envoy.service.ext_proc.v3.ExternalProcessor/Process";
@@ -44,10 +45,19 @@ struct ProcessingRequest {
     request_trailers: Option<HttpTrailers>,
     #[prost(message, optional, tag = "7")]
     response_trailers: Option<HttpTrailers>,
+    #[prost(message, optional, tag = "8")]
+    metadata: Option<Metadata>,
     #[prost(map = "string, message", tag = "9")]
     attributes: HashMap<String, Struct>,
     #[prost(message, optional, tag = "11")]
     protocol: Option<Protocol>,
+}
+
+/// envoy.config.core.v3.Metadata.
+#[derive(Clone, PartialEq, Message)]
+struct Metadata {
+    #[prost(map = "string, message", tag = "1")]
+    filters: HashMap<String, Struct>,
 }
 
 /// google.protobuf.Struct.
@@ -60,10 +70,77 @@ struct Struct {
 /// google.protobuf.Value, one of these.
 #[derive(Clone, PartialEq, Message)]
 struct Value {
+    #[prost(int32, optional, tag = "1")]
+    null: Option<i32>,
     #[prost(double, optional, tag = "2")]
     number: Option<f64>,
     #[prost(string, optional, tag = "3")]
     string: Option<String>,
+    #[prost(bool, optional, tag = "4")]
+    bool: Option<bool>,
+    #[prost(message, optional, tag = "5")]
+    object: Option<Struct>,
+    #[prost(message, optional, tag = "6")]
+    list: Option<List>,
+}
+
+/// google.protobuf.ListValue.
+#[derive(Clone, PartialEq, Message)]
+struct List {
+    #[prost(message, repeated, tag = "1")]
+    values: Vec<Value>,
+}
+
+impl From<serde_json::Map<String, Json>> for Struct {
+    fn from(m: serde_json::Map<String, Json>) -> Self {
+        Self {
+            fields: m.into_iter().map(|(k, v)| (k, v.into())).collect(),
+        }
+    }
+}
+
+impl From<Struct> for serde_json::Map<String, Json> {
+    fn from(s: Struct) -> Self {
+        s.fields.into_iter().map(|(k, v)| (k, v.into())).collect()
+    }
+}
+
+impl From<Json> for Value {
+    fn from(j: Json) -> Self {
+        let mut v = Self::default();
+        match j {
+            Json::Null => v.null = Some(0),
+            Json::Bool(b) => v.bool = Some(b),
+            Json::Number(n) => v.number = n.as_f64(),
+            Json::String(s) => v.string = Some(s),
+            Json::Array(l) => {
+                v.list = Some(List {
+                    values: l.into_iter().map(Into::into).collect(),
+                });
+            }
+            Json::Object(m) => v.object = Some(m.into()),
+        }
+        v
+    }
+}
+
+impl From<Value> for Json {
+    fn from(v: Value) -> Self {
+        match v {
+            Value {
+                number: Some(n), ..
+            } => n.into(),
+            Value {
+                string: Some(s), ..
+            } => s.into(),
+            Value { bool: Some(b), .. } => b.into(),
+            Value {
+                object: Some(o), ..
+            } => Json::Object(o.into()),
+            Value { list: Some(l), .. } => l.values.into_iter().map(Json::from).collect(),
+            _ => Json::Null,
+        }
+    }
 }
 
 /// ProtocolConfiguration: the body modes, in the first message.
@@ -197,6 +274,8 @@ struct ProcessingResponse {
     response_trailers: Option<TrailersAnswer>,
     #[prost(message, optional, tag = "7")]
     immediate: Option<Immediate>,
+    #[prost(message, optional, tag = "8")]
+    metadata: Option<Struct>,
     #[prost(message, optional, tag = "9")]
     mode: Option<ModeOverride>,
     /// override_message_timeout: only this counts in a message that has it.
@@ -711,7 +790,15 @@ impl External {
         if let Some(a) = attributes {
             m.attributes.insert(FILTER.into(), a);
         }
-        match self.exchange(m).await {
+        m.metadata = self.metadata();
+        let mut r = self.exchange(m).await;
+        if let Ok(r) = &mut r
+            && let Some(new) = r.metadata.take()
+            && !(r.immediate.is_some() && self.conf.disable_immediate_response)
+        {
+            self.receive(new);
+        }
+        match r {
             Ok(ProcessingResponse {
                 immediate: Some(_), ..
             }) if self.conf.disable_immediate_response => self
@@ -733,6 +820,60 @@ impl External {
             Err(Fault::Late) => self.fail(504, "no answer in time").map(|()| None),
             Err(Fault::Failed(e)) => self.fail(500, &e).map(|()| None),
         }
+    }
+
+    /// What the filters share, by namespace.
+    fn shared(&self) -> serde_json::Map<String, Json> {
+        self.stream
+            .properties
+            .get(DYNAMIC_METADATA)
+            .and_then(|v| serde_json::from_slice(v).ok())
+            .unwrap_or_default()
+    }
+
+    /// The part of it the service is sent.
+    fn metadata(&self) -> Option<Metadata> {
+        if self.conf.forward_metadata.is_empty() {
+            return None;
+        }
+        let mut all = self.shared();
+        let mut filters = HashMap::new();
+        for n in &self.conf.forward_metadata {
+            if let Some(Json::Object(m)) = all.remove(&**n) {
+                filters.insert(n.to_string(), m.into());
+            }
+        }
+        Some(Metadata { filters })
+    }
+
+    /// Sets the keys the service answered with, in the namespaces it may set.
+    fn receive(&mut self, new: Struct) {
+        let new: Vec<_> = new
+            .fields
+            .into_iter()
+            .filter(|(n, _)| self.conf.receive_metadata.iter().any(|r| **r == **n))
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        let mut all = self.shared();
+        for (n, v) in new {
+            let add: serde_json::Map<_, _> = v.object.unwrap_or_default().into();
+            match all.get_mut(&n) {
+                Some(Json::Object(m)) => m.extend(add),
+                _ => {
+                    all.insert(n, Json::Object(add));
+                }
+            }
+        }
+        let all = Json::Object(all).to_string().into_bytes();
+        if all.len() > MAX_DYNAMIC_METADATA {
+            eprintln!("ext_proc {}: too much metadata, ignored", self.plugin.name);
+            return;
+        }
+        self.stream
+            .properties
+            .insert(DYNAMIC_METADATA.to_vec(), all);
     }
 
     /// Gives the service up. `Err` unless the request goes on without it.
@@ -894,13 +1035,13 @@ fn values(l: &[Attribute], mut value: impl FnMut(&Attribute) -> Vec<u8>) -> Opti
             true => match v.parse() {
                 Ok(n) => Value {
                     number: Some(n),
-                    string: None,
+                    ..Default::default()
                 },
                 Err(_) => continue,
             },
             false => Value {
-                number: None,
                 string: Some(v),
+                ..Default::default()
             },
         };
         fields.insert(a.name.to_string(), v);
@@ -1159,6 +1300,13 @@ mod tests {
             };
             assert!(mutate(&mut p, &m, None, &MutationRules::default()).is_err());
         }
+    }
+
+    #[test]
+    fn metadata_keeps_its_types() {
+        let j = serde_json::json!({"a": [null, true, 1.5, "x", {"b": []}], "c": {}});
+        let v = Value::decode(&*Value::from(j.clone()).encode_to_vec()).unwrap();
+        assert_eq!(Json::from(v), j);
     }
 
     #[test]
