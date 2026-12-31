@@ -22,19 +22,31 @@ trait Probe: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send> Probe for T {}
 
 /// Probes `addr` once.
-async fn probe(addr: &TargetAddr, host: &str, h: &HealthCheck) -> Result<(), String> {
+async fn probe(
+    addr: &TargetAddr,
+    host: &str,
+    h: &HealthCheck,
+    proxy_protocol: u8,
+) -> Result<(), String> {
     let addr = match addr {
         TargetAddr::Inet(a) if h.port != 0 => SocketAddr::new(a.ip(), h.port).into(),
         a => a.clone(),
     };
     let run = async {
+        let mut own = None;
         let mut s: std::pin::Pin<Box<dyn Probe>> = match &addr {
-            TargetAddr::Inet(a) => TcpStream::connect(a).await.map(|s| Box::pin(s) as _),
+            TargetAddr::Inet(a) => TcpStream::connect(a).await.map(|s| {
+                own = s.local_addr().ok().map(|l| (l, *a));
+                Box::pin(s) as _
+            }),
             TargetAddr::Unix(p) => tokio::net::UnixStream::connect(p)
                 .await
                 .map(|s| Box::pin(s) as _),
         }
         .map_err(|e| format!("connect: {e}"))?;
+        crate::upstream::send_proxy_header(&mut s, proxy_protocol, None, own)
+            .await
+            .map_err(|e| format!("send: {e}"))?;
         if h.kind == CheckKind::Tcp {
             return Ok(());
         }
@@ -105,7 +117,7 @@ async fn check_loop(weak: Weak<Active>, u: usize, i: usize) {
             let Some(h) = &up.health_check else {
                 return;
             };
-            let r = probe(&up.targets[i].addr, &up.host, h).await;
+            let r = probe(&up.targets[i].addr, &up.host, h, up.proxy_protocol).await;
             active.upstreams[u].probed(i, r, h.fails, h.passes);
             h.interval
         };

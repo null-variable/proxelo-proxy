@@ -180,12 +180,14 @@ impl AsyncRead for Chunked<'_> {
 pub(crate) async fn sender(
     ups: &State,
     i: usize,
+    client: Option<crate::upstream::Client>,
     p: &Proxy,
     local: Option<crate::edits::Local>,
 ) -> Result<SendRequest<Bytes>, u16> {
     connection(
         ups,
         i,
+        client,
         p.connect_timeout,
         local,
         p.socket_keepalive,
@@ -194,16 +196,21 @@ pub(crate) async fn sender(
     .await
 }
 
-/// [`sender`] with the connection settings given one by one.
+/// [`sender`] with the connection settings given one by one. When connections
+/// serve one client each, every call makes its own.
 pub(crate) async fn connection(
     ups: &State,
     i: usize,
+    client: Option<crate::upstream::Client>,
     connect_timeout: std::time::Duration,
     local: Option<crate::edits::Local>,
     keepalive: bool,
     socket: proxelo_snapshot::Buffers,
 ) -> Result<SendRequest<Bytes>, u16> {
     let pool = &ups.pools()[i];
+    if ups.per_client() {
+        return handshake(ups, i, client, connect_timeout, local, keepalive, socket).await;
+    }
     let mut slot = pool.h2.lock().await;
     if let Some(s) = slot.as_ref() {
         let mut s = s.clone();
@@ -212,8 +219,31 @@ pub(crate) async fn connection(
         }
         *slot = None;
     }
+    let send = handshake(ups, i, client, connect_timeout, local, keepalive, socket).await?;
+    *slot = Some(send.clone());
+    Ok(send)
+}
+
+/// A new HTTP/2 connection to target `i`; it closes with its last handle and
+/// stream.
+async fn handshake(
+    ups: &State,
+    i: usize,
+    client: Option<crate::upstream::Client>,
+    connect_timeout: std::time::Duration,
+    local: Option<crate::edits::Local>,
+    keepalive: bool,
+    socket: proxelo_snapshot::Buffers,
+) -> Result<SendRequest<Bytes>, u16> {
     let up = match ups
-        .connect_h2(i, connect_timeout, local, keepalive, socket)
+        .connect_h2(
+            ups.slot(i),
+            client,
+            connect_timeout,
+            local,
+            keepalive,
+            socket,
+        )
         .await
     {
         Ok(s) => s,
@@ -228,7 +258,6 @@ pub(crate) async fn connection(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    *slot = Some(send.clone());
     Ok(send)
 }
 
@@ -276,9 +305,17 @@ pub(crate) async fn unary<R: prost::Message + Default>(
     req: &impl prost::Message,
     max: usize,
 ) -> Option<R> {
-    let mut send = connection(ups, i, connect_timeout, None, false, Default::default())
-        .await
-        .ok()?;
+    let mut send = connection(
+        ups,
+        i,
+        None,
+        connect_timeout,
+        None,
+        false,
+        Default::default(),
+    )
+    .await
+    .ok()?;
     let head = call_head(ups, i, path)?;
     let (resp, mut stream) = send.send_request(head, false).ok()?;
     stream.send_data(frame(req), true).ok()?;
@@ -392,7 +429,7 @@ impl Conn {
             self.x.sent.upstream_addr = Some(pool.addr.clone());
             let started = Instant::now();
             let local = crate::edits::bind(&mut self.x, route.edits.as_deref());
-            let send = match sender(&ups, i, p, local).await {
+            let send = match sender(&ups, i, ups.client(&self.x), p, local).await {
                 Ok(s) => s,
                 Err(st) => {
                     ups.errored(i);

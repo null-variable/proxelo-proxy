@@ -661,14 +661,23 @@ impl Conn {
         self.balancing_key(active, f.upstream);
         let i = ups.pick(&mut Choice::default(), &self.x.tmpl)?.index;
         let pool = &ups.pools()[i];
-        let mut up = match pool.take() {
+        let client = ups.client(&self.x);
+        let mut up = match pool.take(client) {
             Some(c) => c,
             None => match ups
-                .connect(i, f.timeout, None, false, Default::default())
+                .connect(
+                    ups.slot(i),
+                    client,
+                    f.timeout,
+                    None,
+                    false,
+                    Default::default(),
+                )
                 .await
             {
                 Ok(s) => UpConn {
                     stream: s,
+                    client,
                     used: 0,
                     opened: std::time::Instant::now(),
                 },

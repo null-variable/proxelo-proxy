@@ -25,6 +25,8 @@ use crate::worker;
 pub(crate) struct Peer {
     /// Requests in progress, for least_conn, random two and max_conns.
     active: AtomicU32,
+    /// Connections open to it.
+    connections: AtomicU32,
     /// Failures counted in the current fail_timeout window.
     fails: AtomicU32,
     /// Milliseconds since [`EPOCH`] of the last failure.
@@ -164,13 +166,16 @@ pub(crate) struct State {
     down: Box<[bool]>,
     max_conns: Box<[u32]>,
     slow_start_ms: Box<[u64]>,
+    /// With it the weights are [`WARMUP_SCALE`] times the configured ones.
+    warmup: Option<proxelo_snapshot::Warmup>,
     /// Index of each target's configured name among the distinct names;
     /// the addresses of one name share it.
     name_id: Box<[u32]>,
     /// Sticky route values.
     routes: Box<[Box<str>]>,
-    /// Targets in the zone round robin takes first; all false: none.
-    local: Box<[bool]>,
+    /// How far each target is from the proxy; round robin takes the nearest
+    /// that may. Empty: all alike.
+    distance: Box<[u8]>,
     /// Sticky cookie values: the target address's CRC-32 in hex.
     cookies: Box<[[u8; 8]]>,
     learn: Option<Learn>,
@@ -192,6 +197,8 @@ pub(crate) struct State {
     pub keepalive: bool,
     pub keepalive_requests: u32,
     pub keepalive_time: Duration,
+    tcp_keepalive: Option<proxelo_snapshot::TcpKeepalive>,
+    proxy_protocol: u8,
     pub host: Box<str>,
     queue_size: u32,
     queue_timeout: Duration,
@@ -214,8 +221,13 @@ pub(crate) struct State {
 /// State from the previous snapshot, so warm connections and health survive
 /// a swap.
 /// What a pool's connections have in common: the target address, the idle
-/// limit and timeout, and how TLS was set up (`tls_key`; `None`: plain).
-pub(crate) type PoolKey = (TargetAddr, u32, Duration, Option<[u8; 32]>);
+/// limit and timeout, how TLS was set up (`tls_key`; `None`: plain), and the
+/// version of the PROXY protocol header they started with.
+pub(crate) type PoolKey = (TargetAddr, u32, Duration, Option<[u8; 32]>, u8);
+
+/// The client's address and the one it called, which a PROXY protocol
+/// header names.
+pub(crate) type Client = (SocketAddr, SocketAddr);
 
 /// A digest of all that decides whom a TLS connection was made to and as
 /// whom. A connection checked under other settings must not carry requests
@@ -261,6 +273,11 @@ pub(crate) struct Load {
     /// latencies it learns from.
     adaptive_limit: AtomicU32,
     gradient: Mutex<Gradient>,
+    /// Connections open, and requests waiting for one under
+    /// max_connections.
+    connections: AtomicU32,
+    connection_waiters: AtomicU32,
+    connection_free: Notify,
     /// Requests refused with 503 by max_requests, for metrics.
     pub open: AtomicU64,
     /// Hedged requests sent, for metrics.
@@ -325,6 +342,13 @@ impl Drop for Admitted {
 }
 
 impl Load {
+    /// Wakes the requests waiting for a connection: one closed or is idle.
+    fn connection_freed(&self) {
+        if self.connection_waiters.load(Ordering::SeqCst) > 0 {
+            self.connection_free.notify_waiters();
+        }
+    }
+
     /// Starts learning anew when the settings are not those of before a
     /// reload: a latency or limit learned under others says nothing now.
     fn adapt(&self, a: Option<Adaptive>) {
@@ -572,6 +596,9 @@ fn ring(targets: &[Target], name_id: &[u32]) -> Box<[(u32, u32)]> {
     points.into()
 }
 
+/// Leaves room below a target's weight for its share while it warms up.
+const WARMUP_SCALE: i64 = 1000;
+
 impl State {
     /// `certs` are the snapshot's, for a client certificate. Fails when
     /// OpenSSL rejects the TLS settings.
@@ -625,6 +652,7 @@ impl State {
                     up.keepalive_idle,
                     up.keepalive_timeout,
                     secured,
+                    up.proxy_protocol,
                 );
                 reuse.pools.get(&key).cloned().unwrap_or_else(|| {
                     Arc::new(Pool::new(
@@ -632,6 +660,7 @@ impl State {
                         up.keepalive_idle,
                         up.keepalive_timeout,
                         secured,
+                        up.proxy_protocol,
                         shards,
                     ))
                 })
@@ -644,10 +673,20 @@ impl State {
                     .peers
                     .get(&(up.id.clone(), t.addr.clone()))
                     .cloned()
-                    .unwrap_or_default()
+                    .unwrap_or_else(|| {
+                        let p = Peer::default();
+                        if up.warmup.is_some() {
+                            p.up_since.store(now_ms().max(1), Ordering::Relaxed);
+                        }
+                        Arc::new(p)
+                    })
             })
             .collect();
-        let weights: Box<[i64]> = targets.iter().map(|t| i64::from(t.weight)).collect();
+        let scale = if up.warmup.is_some() { WARMUP_SCALE } else { 1 };
+        let weights: Box<[i64]> = targets
+            .iter()
+            .map(|t| i64::from(t.weight) * scale)
+            .collect();
         let current = (0..shards)
             .map(|_| Mutex::new(vec![0; weights.len()].into()))
             .collect();
@@ -698,7 +737,7 @@ impl State {
             total: targets
                 .iter()
                 .filter(|t| !t.backup)
-                .map(|t| i64::from(t.weight))
+                .map(|t| i64::from(t.weight) * scale)
                 .sum(),
             weights,
             backup: targets.iter().map(|t| t.backup).collect(),
@@ -708,11 +747,20 @@ impl State {
                 .iter()
                 .map(|t| t.slow_start.as_millis() as u64)
                 .collect(),
+            warmup: up.warmup,
             limited: targets.iter().any(|t| t.max_conns > 0),
-            local: targets
-                .iter()
-                .map(|t| !up.zone.is_empty() && t.zone == up.zone)
-                .collect(),
+            distance: if up.zone.is_empty() {
+                Box::default()
+            } else {
+                targets
+                    .iter()
+                    .map(|t| match &up.locality_failover {
+                        _ if t.zone == up.zone => 0,
+                        Some(l) => l.distance(&up.zone, &t.zone),
+                        None => 1,
+                    })
+                    .collect()
+            },
             name_id,
             routes: targets.iter().map(|t| t.route.clone()).collect(),
             cookies,
@@ -728,6 +776,8 @@ impl State {
             keepalive: up.keepalive_idle > 0,
             keepalive_requests: up.keepalive_requests,
             keepalive_time: up.keepalive_time,
+            tcp_keepalive: up.tcp_keepalive,
+            proxy_protocol: up.proxy_protocol,
             host: host.into(),
             queue_size: up.queue_size,
             queue_timeout: up.queue_timeout,
@@ -741,6 +791,17 @@ impl State {
     /// Whether connections to the targets use TLS.
     pub fn has_tls(&self) -> bool {
         self.tls.is_some()
+    }
+
+    /// Whom a connection for `x` is for: the client and where it connected to,
+    /// when the PROXY protocol header has to name them.
+    pub fn client(&self, x: &crate::exchange::Exchange) -> Option<Client> {
+        (self.proxy_protocol != 0).then(|| (x.peer, x.destination()))
+    }
+
+    /// Whether connections serve one client each.
+    pub fn per_client(&self) -> bool {
+        self.proxy_protocol != 0
     }
 
     pub fn pools(&self) -> &[Arc<Pool>] {
@@ -946,11 +1007,16 @@ impl State {
             && self.below_max_conns(i)
     }
 
-    /// The weight now: during slow start it grows linearly from 1.
+    /// The weight now: during slow start it grows linearly from 1, while
+    /// warming up as [`proxelo_snapshot::Warmup`] says.
     fn weight(&self, i: usize, now: u64) -> i64 {
         let w = self.weights[i];
         let ss = self.slow_start_ms[i];
         let since = self.peers[i].up_since.load(Ordering::Relaxed);
+        if let (Some(u), 1..) = (&self.warmup, since) {
+            let t = Duration::from_millis(now.saturating_sub(since));
+            return ((w as f64 * u.share(t)) as i64).max(1);
+        }
         if ss == 0 || since == 0 {
             return w;
         }
@@ -1270,9 +1336,12 @@ impl State {
         let ok = |i: usize| {
             self.candidate(i, tried, backup, now) && only.is_none_or(|id| self.name_id[i] == id)
         };
-        // Zone preference: the local targets while one may take this.
-        let local = self.local.contains(&true) && (0..n).any(|i| self.local[i] && ok(i));
-        let ok = |i: usize| ok(i) && (!local || self.local[i]);
+        // Zone preference: the nearest targets that may take this.
+        let near = (0..self.distance.len())
+            .filter(|&i| ok(i))
+            .map(|i| self.distance[i])
+            .min();
+        let ok = |i: usize| ok(i) && near.is_none_or(|d| self.distance[i] == d);
         if n == 1 {
             return ok(0).then_some(0);
         }
@@ -1447,6 +1516,7 @@ impl State {
 
 struct Idle {
     stream: UpStream,
+    client: Option<Client>,
     since: Instant,
     opened: Instant,
     used: u32,
@@ -1455,6 +1525,8 @@ struct Idle {
 /// An upstream connection taken from or returned to a pool.
 pub(crate) struct Conn {
     pub stream: UpStream,
+    /// Whose requests it may carry; `None`: anyone's.
+    pub client: Option<Client>,
     /// Requests it served.
     pub used: u32,
     pub opened: Instant,
@@ -1468,6 +1540,7 @@ pub(crate) struct Pool {
     max_idle: usize,
     timeout: Duration,
     tls: Option<[u8; 32]>,
+    proxy_protocol: u8,
     shards: Box<[Mutex<Vec<Idle>>]>,
 }
 
@@ -1477,6 +1550,7 @@ impl Pool {
         max_idle: u32,
         timeout: Duration,
         tls: Option<[u8; 32]>,
+        proxy_protocol: u8,
         shards: usize,
     ) -> Self {
         let max_idle = max_idle as usize;
@@ -1486,6 +1560,7 @@ impl Pool {
             max_idle,
             timeout,
             tls,
+            proxy_protocol,
             shards: (0..shards)
                 .map(|_| Mutex::new(Vec::with_capacity(max_idle)))
                 .collect(),
@@ -1498,6 +1573,7 @@ impl Pool {
             self.max_idle as u32,
             self.timeout,
             self.tls,
+            self.proxy_protocol,
         )
     }
 
@@ -1507,13 +1583,30 @@ impl Pool {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Returns the most recently used idle connection that is still open.
-    pub fn take(&self) -> Option<Conn> {
-        let mut idle = self.shard();
-        while let Some(c) = idle.pop() {
+    /// Returns the most recently used idle connection for `client` that is
+    /// still open.
+    pub fn take(&self, client: Option<Client>) -> Option<Conn> {
+        self.take_from(self.shard(), client)
+    }
+
+    /// `take` from any worker's connections.
+    fn take_any(&self, client: Option<Client>) -> Option<Conn> {
+        self.shards
+            .iter()
+            .find_map(|s| self.take_from(s.lock().unwrap_or_else(|e| e.into_inner()), client))
+    }
+
+    fn take_from(
+        &self,
+        mut idle: std::sync::MutexGuard<'_, Vec<Idle>>,
+        client: Option<Client>,
+    ) -> Option<Conn> {
+        while let Some(at) = idle.iter().rposition(|c| c.client == client) {
+            let c = idle.remove(at);
             if c.since.elapsed() < self.timeout && open(&c.stream) {
                 return Some(Conn {
                     stream: c.stream,
+                    client: c.client,
                     used: c.used,
                     opened: c.opened,
                 });
@@ -1532,29 +1625,61 @@ impl Pool {
         if idle.len() == self.max_idle {
             idle.remove(0);
         }
+        let load = Arc::clone(&c.stream.slot.load);
         idle.push(Idle {
             stream: c.stream,
+            client: c.client,
             since: Instant::now(),
             opened: c.opened,
             used: c.used,
         });
+        drop(idle);
+        load.connection_freed();
     }
 }
 
 /// An upstream connection: plain TCP, TLS (proxy_pass https://), or a
 /// Unix socket (nginx `server unix:/path`).
-pub(crate) enum UpStream {
+enum Wire {
     Tcp(TcpStream),
     Tls(Box<tokio_openssl::SslStream<TcpStream>>),
     Unix(tokio::net::UnixStream),
 }
 
+pub(crate) struct UpStream {
+    wire: Wire,
+    slot: Slot,
+}
+
+/// An open connection's place in the counts of its upstream and target.
+pub(crate) struct Slot {
+    load: Arc<Load>,
+    peer: Arc<Peer>,
+    /// The target's index.
+    target: usize,
+}
+
+/// How a request gets its connection.
+pub(crate) enum Place {
+    Ready(Conn),
+    /// By opening one in this place.
+    Open(Slot),
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.load.connections.fetch_sub(1, Ordering::SeqCst);
+        self.peer.connections.fetch_sub(1, Ordering::SeqCst);
+        self.load.connection_freed();
+    }
+}
+
 impl UpStream {
     fn try_read(&self, b: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Tcp(s) => s.try_read(b),
-            Self::Tls(s) => s.get_ref().try_read(b),
-            Self::Unix(s) => s.try_read(b),
+        match &self.wire {
+            Wire::Tcp(s) => s.try_read(b),
+            Wire::Tls(s) => s.get_ref().try_read(b),
+            Wire::Unix(s) => s.try_read(b),
         }
     }
 }
@@ -1565,10 +1690,10 @@ impl tokio::io::AsyncRead for UpStream {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
-            Self::Unix(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        match &mut self.get_mut().wire {
+            Wire::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Wire::Tls(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
+            Wire::Unix(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -1579,10 +1704,10 @@ impl tokio::io::AsyncWrite for UpStream {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Self::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
-            Self::Unix(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        match &mut self.get_mut().wire {
+            Wire::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Wire::Tls(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
+            Wire::Unix(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -1590,10 +1715,10 @@ impl tokio::io::AsyncWrite for UpStream {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
-            Self::Unix(s) => std::pin::Pin::new(s).poll_flush(cx),
+        match &mut self.get_mut().wire {
+            Wire::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Wire::Tls(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
+            Wire::Unix(s) => std::pin::Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -1601,10 +1726,10 @@ impl tokio::io::AsyncWrite for UpStream {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
-            Self::Unix(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        match &mut self.get_mut().wire {
+            Wire::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Wire::Tls(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
+            Wire::Unix(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -1616,60 +1741,180 @@ pub(crate) enum ConnectError {
 }
 
 impl State {
-    /// Opens a connection to target `i`, with TLS when the upstream has it;
-    /// `limit` bounds the TCP connect and the handshake together.
-    pub async fn connect(
+    /// A place for a connection to target `i`, whatever max_connections says.
+    pub fn slot(&self, i: usize) -> Slot {
+        self.load.connections.fetch_add(1, Ordering::SeqCst);
+        self.peers[i].connections.fetch_add(1, Ordering::SeqCst);
+        self.counted(i)
+    }
+
+    /// A place under max_connections; `None` when there is none left. It is
+    /// taken in the same step as the limit is looked at, so requests at the
+    /// same time cannot go over it together.
+    pub fn reserve(&self, i: usize) -> Option<Slot> {
+        let max = self.circuit.map_or(0, |c| c.max_connections);
+        if max == 0 {
+            return Some(self.slot(i));
+        }
+        self.load
+            .connections
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()?;
+        self.peers[i].connections.fetch_add(1, Ordering::SeqCst);
+        Some(self.counted(i))
+    }
+
+    /// The first place of target `i`, over max_connections too; `None` when
+    /// it has a connection.
+    fn reserve_first(&self, i: usize) -> Option<Slot> {
+        self.peers[i]
+            .connections
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()?;
+        self.load.connections.fetch_add(1, Ordering::SeqCst);
+        Some(self.counted(i))
+    }
+
+    /// The place of a connection to target `i` that is already counted.
+    fn counted(&self, i: usize) -> Slot {
+        Slot {
+            load: Arc::clone(&self.load),
+            peer: Arc::clone(&self.peers[i]),
+            target: i,
+        }
+    }
+
+    /// An idle connection to target `i` for `client`, or the place to open one
+    /// in. At max_connections it waits for either until `deadline`,
+    /// or else the queue timeout, and fails then. A target without a
+    /// connection may always get one, or nothing would free it one; so may a
+    /// client that needs its own.
+    pub async fn idle(
         &self,
         i: usize,
+        client: Option<Client>,
+        deadline: Option<Instant>,
+    ) -> Result<Place, ()> {
+        let pool = &self.pools[i];
+        let ready = || {
+            if let Some(c) = pool.take(client) {
+                return Some(Place::Ready(c));
+            }
+            let slot = if self.per_client() {
+                Some(self.slot(i))
+            } else {
+                // A target's first place goes first: taken after the others
+                // it could be given to two requests.
+                self.reserve_first(i).or_else(|| self.reserve(i))
+            };
+            slot.map(Place::Open)
+                .or_else(|| pool.take_any(client).map(Place::Ready))
+        };
+        if let Some(r) = ready() {
+            return Ok(r);
+        }
+        struct Waiting<'a>(&'a AtomicU32);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.load.connection_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.load.connection_waiters);
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + self.queue_timeout);
+        loop {
+            // Listens before it looks, so that no wake-up is lost.
+            let mut freed = std::pin::pin!(self.load.connection_free.notified());
+            freed.as_mut().enable();
+            if let Some(r) = ready() {
+                return Ok(r);
+            }
+            if tokio::time::timeout_at(deadline.into(), freed)
+                .await
+                .is_err()
+            {
+                return Err(());
+            }
+        }
+    }
+
+    /// Opens a connection in `slot` for `client` (see [`State::client`]),
+    /// with TLS when the upstream has it; `limit` bounds the TCP connect and
+    /// the handshake together.
+    pub async fn connect(
+        &self,
+        slot: Slot,
+        client: Option<Client>,
         limit: Duration,
         local: Option<crate::edits::Local>,
         keepalive: bool,
         buffers: proxelo_snapshot::Buffers,
     ) -> Result<UpStream, ConnectError> {
-        self.open(i, limit, local, keepalive, buffers, false).await
+        self.open(slot, client, limit, local, keepalive, buffers, false)
+            .await
     }
 
     /// `connect` for HTTP/2 (grpc_pass): a TLS handshake offers h2 by ALPN.
     pub async fn connect_h2(
         &self,
-        i: usize,
+        slot: Slot,
+        client: Option<Client>,
         limit: Duration,
         local: Option<crate::edits::Local>,
         keepalive: bool,
         buffers: proxelo_snapshot::Buffers,
     ) -> Result<UpStream, ConnectError> {
-        self.open(i, limit, local, keepalive, buffers, true).await
+        self.open(slot, client, limit, local, keepalive, buffers, true)
+            .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn open(
         &self,
-        i: usize,
+        slot: Slot,
+        client: Option<Client>,
         limit: Duration,
         local: Option<crate::edits::Local>,
         keepalive: bool,
         buffers: proxelo_snapshot::Buffers,
         h2: bool,
     ) -> Result<UpStream, ConnectError> {
+        let i = slot.target;
         let addr = match &self.pools[i].addr {
             TargetAddr::Inet(a) => *a,
             // A local socket: no bind, keepalive or TLS apply.
             TargetAddr::Unix(path) => {
-                return match tokio::time::timeout(limit, tokio::net::UnixStream::connect(path))
-                    .await
-                {
-                    Ok(Ok(s)) => Ok(UpStream::Unix(s)),
+                let run = async {
+                    let mut s = tokio::net::UnixStream::connect(path).await?;
+                    send_proxy_header(&mut s, self.proxy_protocol, client, None).await?;
+                    std::io::Result::Ok(s)
+                };
+                return match tokio::time::timeout(limit, run).await {
+                    Ok(Ok(s)) => Ok(UpStream {
+                        wire: Wire::Unix(s),
+                        slot,
+                    }),
                     Ok(Err(_)) => Err(ConnectError::Failed),
                     Err(_) => Err(ConnectError::TimedOut),
                 };
             }
         };
         let run = async {
-            let s = tcp_connect(addr, local, keepalive, buffers)
+            let mut s = tcp_connect(addr, local, keepalive, buffers)
                 .await
                 .map_err(|_| ConnectError::Failed)?;
             let _ = s.set_nodelay(true);
+            if let Some(k) = self.tcp_keepalive {
+                let _ = socket2::SockRef::from(&s).set_tcp_keepalive(&crate::probes(k));
+            }
+            let own = s.local_addr().ok().map(|l| (l, addr));
+            send_proxy_header(&mut s, self.proxy_protocol, client, own)
+                .await
+                .map_err(|_| ConnectError::Failed)?;
             let Some((connector, name, sni)) = &self.tls else {
-                return Ok(UpStream::Tcp(s));
+                return Ok(Wire::Tcp(s));
             };
             let mut cfg = connector.configure().map_err(|_| ConnectError::Failed)?;
             cfg.set_use_server_name_indication(*sni);
@@ -1706,13 +1951,35 @@ impl State {
             if self.alt_names.as_ref().is_some_and(|n| !n.hold(tls.ssl())) {
                 return Err(ConnectError::Failed);
             }
-            Ok(UpStream::Tls(Box::new(tls)))
+            Ok(Wire::Tls(Box::new(tls)))
         };
         match tokio::time::timeout(limit, run).await {
-            Ok(r) => r,
+            Ok(r) => r.map(|wire| UpStream { wire, slot }),
             Err(_) => Err(ConnectError::TimedOut),
         }
     }
+}
+
+/// Starts a connection with the PROXY protocol header of `version` (0: none)
+/// naming `client`. One of our own names itself (`own`) in v1 and is LOCAL in
+/// v2, as Envoy's health checks do.
+pub(crate) async fn send_proxy_header(
+    s: &mut (impl tokio::io::AsyncWrite + Unpin),
+    version: u8,
+    client: Option<Client>,
+    own: Option<Client>,
+) -> std::io::Result<()> {
+    let mut h = Vec::new();
+    match (version, client) {
+        (0, _) => return Ok(()),
+        (1, c) => match c.or(own) {
+            Some((src, dst)) => crate::stream::proxy_header(&mut h, src, dst),
+            None => h.extend_from_slice(b"PROXY UNKNOWN\r\n"),
+        },
+        (_, Some((src, dst))) => crate::stream::proxy_header_v2(&mut h, src, dst, None),
+        (_, None) => h.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n\x20\0\0\0"),
+    }
+    tokio::io::AsyncWriteExt::write_all(s, &h).await
 }
 
 /// The default Host of a request to `target`: its address, or localhost
@@ -1911,6 +2178,10 @@ mod tests {
             outlier: None,
             dynamic: false,
             system_resolver: false,
+            tcp_keepalive: None,
+            proxy_protocol: 0,
+            warmup: None,
+            locality_failover: None,
             resolver: None,
             zone: "".into(),
         }
@@ -2506,6 +2777,7 @@ mod tests {
         up.circuit = Some(Circuit {
             max_requests: 0,
             max_retries: 1,
+            max_connections: 0,
             retry_budget: Some((20, 3)),
             adaptive: None,
         });
@@ -2564,6 +2836,7 @@ mod tests {
         up.circuit = Some(Circuit {
             max_requests: 0,
             max_retries: 0,
+            max_connections: 0,
             retry_budget: None,
             adaptive: Some(Adaptive {
                 interval: Duration::from_millis(20),
@@ -2591,6 +2864,7 @@ mod tests {
         up.circuit = Some(Circuit {
             max_requests: 0,
             max_retries: 0,
+            max_connections: 0,
             retry_budget: None,
             adaptive: Some(Adaptive {
                 interval: Duration::from_millis(5),
@@ -2621,6 +2895,7 @@ mod tests {
             up.circuit = Some(Circuit {
                 max_requests: 0,
                 max_retries: 0,
+                max_connections: 0,
                 retry_budget: None,
                 adaptive: Some(a),
             });
@@ -2678,11 +2953,137 @@ mod tests {
     }
 
     #[test]
+    fn locality_failover_orders_the_zones() {
+        let mut up = upstream(&[1, 1, 1, 1], Balancing::RoundRobin);
+        up.zone = "a1".into();
+        for (t, z) in up.targets.iter_mut().zip(["c1", "b1", "a2", "a1"]) {
+            t.zone = z.into();
+        }
+        let map = |l: &[(&str, &str)]| {
+            l.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        up.locality_failover = Some(proxelo_snapshot::LocalityFailover {
+            regions: map(&[("a1", "a"), ("a2", "a"), ("b1", "b"), ("c1", "c")]),
+            failover: map(&[("a", "b")]),
+        });
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        // Its own zone, its region, the region it fails over to, the rest.
+        for want in [3, 2, 1, 0] {
+            for _ in 0..3 {
+                assert_eq!(pick(&s, 0), Some(want));
+            }
+            s.failed(want);
+        }
+    }
+
+    #[test]
+    fn max_connections_is_never_passed_by_requests_at_once() {
+        let mut up = upstream(&[1, 1], Balancing::RoundRobin);
+        up.circuit = Some(Circuit {
+            max_requests: 0,
+            max_retries: 0,
+            max_connections: 3,
+            retry_budget: None,
+            adaptive: None,
+        });
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        // A target's first place goes to one request only.
+        for _ in 0..200 {
+            let got: Vec<_> = std::thread::scope(|t| {
+                let all: Vec<_> = (0..8).map(|_| t.spawn(|| s.reserve_first(0))).collect();
+                all.into_iter().filter_map(|h| h.join().unwrap()).collect()
+            });
+            assert_eq!(got.len(), 1);
+        }
+        for _ in 0..200 {
+            let got: Vec<_> = std::thread::scope(|t| {
+                let all: Vec<_> = (0..8).map(|_| t.spawn(|| s.reserve(0))).collect();
+                all.into_iter().filter_map(|h| h.join().unwrap()).collect()
+            });
+            assert_eq!(got.len(), 3);
+            // One without a connection gets its first over the limit.
+            assert!(s.reserve(1).is_none());
+            assert!(s.reserve_first(1).is_some());
+        }
+        assert_eq!(s.load.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn warmup_gives_new_targets_a_growing_share() {
+        let w = |aggression_inverse| proxelo_snapshot::Warmup {
+            duration: Duration::from_secs(100),
+            exponent: aggression_inverse,
+            min: 0.1,
+        };
+        for (t, exponent, share) in [
+            (0, 1.0, 0.1),
+            (5, 1.0, 0.1),
+            (50, 1.0, 0.5),
+            (25, 0.5, 0.5),
+            (100, 1.0, 1.0),
+        ] {
+            let got = w(exponent).share(Duration::from_secs(t));
+            assert!((got - share).abs() < 1e-9, "{t}: {got}");
+        }
+        let mut up = upstream(&[1, 1], Balancing::RoundRobin);
+        up.warmup = Some(w(1.0));
+        let old = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        // The first target has been there for long, the second is new.
+        old.peers[0].up_since.store(0, Ordering::Relaxed);
+        old.peers[1]
+            .up_since
+            .store(now_ms().max(1), Ordering::Relaxed);
+        let picks = (0..110).filter(|_| pick(&old, 0) == Some(1)).count();
+        assert_eq!(picks, 10);
+        // Without warmup nothing is scaled.
+        up.warmup = None;
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        assert_eq!((s.total, &*s.weights), (2, &[1, 1][..]));
+    }
+
+    #[tokio::test]
+    async fn tcp_keepalive_sets_the_probes() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut up = upstream(&[1], Balancing::RoundRobin);
+        up.targets[0].addr = l.local_addr().unwrap().into();
+        up.tcp_keepalive = Some(proxelo_snapshot::TcpKeepalive {
+            idle: Some(Duration::from_secs(77)),
+            interval: Some(Duration::from_secs(11)),
+            count: Some(3),
+        });
+        let s = State::new(&up, 1, &Reuse::default(), &[]).unwrap();
+        let c = s
+            .connect(
+                s.slot(0),
+                None,
+                Duration::from_secs(5),
+                None,
+                false,
+                Default::default(),
+            )
+            .await;
+        let Ok(UpStream {
+            wire: Wire::Tcp(c), ..
+        }) = &c
+        else {
+            panic!("no connection");
+        };
+        let r = socket2::SockRef::from(c);
+        assert!(r.keepalive().unwrap());
+        assert_eq!(r.tcp_keepalive_time().unwrap(), Duration::from_secs(77));
+        assert_eq!(r.tcp_keepalive_interval().unwrap(), Duration::from_secs(11));
+        assert_eq!(r.tcp_keepalive_retries().unwrap(), 3);
+    }
+
+    #[test]
     fn circuit_breaker_caps_requests_and_retries() {
         let mut up = upstream(&[1, 1], Balancing::RoundRobin);
         up.circuit = Some(Circuit {
             max_requests: 2,
             max_retries: 1,
+            max_connections: 0,
             retry_budget: None,
             adaptive: None,
         });
@@ -2747,6 +3148,7 @@ mod tests {
         up.circuit = Some(Circuit {
             max_requests: 0,
             max_retries: 1,
+            max_connections: 0,
             retry_budget: None,
             adaptive: None,
         });

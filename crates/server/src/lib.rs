@@ -566,17 +566,26 @@ pub(crate) fn set_keepalive(stream: &tokio::net::TcpStream, o: &proxelo_snapshot
         let _ = s.set_keepalive(false);
         return;
     }
+    let k = proxelo_snapshot::TcpKeepalive {
+        idle: o.keep_idle,
+        interval: o.keep_interval,
+        count: o.keep_count,
+    };
+    let _ = s.set_tcp_keepalive(&probes(k));
+}
+
+pub(crate) fn probes(o: proxelo_snapshot::TcpKeepalive) -> socket2::TcpKeepalive {
     let mut k = socket2::TcpKeepalive::new();
-    if let Some(t) = o.keep_idle {
+    if let Some(t) = o.idle {
         k = k.with_time(t);
     }
-    if let Some(t) = o.keep_interval {
+    if let Some(t) = o.interval {
         k = k.with_interval(t);
     }
-    if let Some(n) = o.keep_count {
+    if let Some(n) = o.count {
         k = k.with_retries(n);
     }
-    let _ = s.set_tcp_keepalive(&k);
+    k
 }
 
 /// Sets SO_RCVBUF and SO_SNDBUF where they are not 0 on a socket. A size

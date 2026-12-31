@@ -227,7 +227,12 @@ pub(crate) fn proxy_header(out: &mut Vec<u8>, src: SocketAddr, dst: SocketAddr) 
 
 /// The PROXY protocol v2 header for a session from `src` to `dst`, as nginx
 /// writes it: the client's TLS details as TLVs, then a CRC32C over it all.
-fn proxy_header_v2(out: &mut Vec<u8>, src: SocketAddr, dst: SocketAddr, tls: Option<&V2Tls>) {
+pub(crate) fn proxy_header_v2(
+    out: &mut Vec<u8>,
+    src: SocketAddr,
+    dst: SocketAddr,
+    tls: Option<&V2Tls>,
+) {
     let start = out.len();
     out.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
     // Both sides v4 (or v4-mapped) is AF_INET, otherwise AF_INET6.
@@ -305,7 +310,7 @@ fn crc32c(data: &[u8]) -> u32 {
 
 /// What PROXY protocol v2 tells the upstream of the client's TLS session.
 #[derive(Debug, Default)]
-struct V2Tls {
+pub(crate) struct V2Tls {
     /// SNI name and selected ALPN protocol, empty without one.
     pub authority: Vec<u8>,
     pub alpn: Vec<u8>,
@@ -604,10 +609,15 @@ async fn connect<'a>(
         tries += 1;
         let i = picked.index;
         x.sent.upstream_addr = Some(ups.pools()[i].addr.clone());
+        // As Envoy's TCP proxy: over the limit there is no waiting.
+        let Some(slot) = ups.reserve(i) else {
+            return Err(503);
+        };
         let started = Instant::now();
         match ups
             .connect(
-                i,
+                slot,
+                ups.client(x),
                 s.connect_timeout,
                 local,
                 s.socket_keepalive,

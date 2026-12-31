@@ -14,7 +14,7 @@ use crate::conn::{BodyLeft, Conn, Fail, KeepAlive, upstream_fail};
 use crate::exchange::Exchange;
 use crate::io::write_timeout;
 use crate::proxy_status::Failure;
-use crate::upstream::{Choice, Conn as UpConn, ConnectError, State, UpStream, push_host};
+use crate::upstream::{Choice, Conn as UpConn, ConnectError, Place, State, UpStream, push_host};
 use crate::{Active, compress, headers, reply};
 
 /// `proxy_buffer_size`: the upstream response head must fit.
@@ -231,11 +231,18 @@ impl Conn {
             let pool = &ups.pools()[i];
             self.x.sent.upstream_addr = Some(pool.addr.clone());
             let connect = Instant::now();
-            let mut up = match pool.take() {
-                Some(c) => c,
-                None => match ups
+            let client = ups.client(&self.x);
+            let Ok(idle) = ups.idle(i, client, deadline).await else {
+                self.x.failure = Some(Failure::Overflow);
+                status = 503;
+                break;
+            };
+            let mut up = match idle {
+                Place::Ready(c) => c,
+                Place::Open(slot) => match ups
                     .connect(
-                        i,
+                        slot,
+                        client,
                         p.connect_timeout,
                         crate::edits::bind(&mut self.x, route.edits.as_deref()),
                         p.socket_keepalive,
@@ -245,6 +252,7 @@ impl Conn {
                 {
                     Ok(s) => UpConn {
                         stream: s,
+                        client,
                         used: 0,
                         opened: Instant::now(),
                     },
@@ -1276,16 +1284,26 @@ impl Conn {
         let hp = ups.pick(choice, &self.x.tmpl)?;
         let hi = hp.index;
         let pool = &ups.pools()[hi];
-        let mut hc = match pool.take() {
+        let client = ups.client(&self.x);
+        let mut hc = match pool.take(client) {
             Some(c) => c,
             None => {
+                let place = ups.reserve(hi)?;
                 let local = crate::edits::bind(&mut self.x, route.edits.as_deref());
                 match ups
-                    .connect(hi, p.connect_timeout, local, p.socket_keepalive, p.socket)
+                    .connect(
+                        place,
+                        client,
+                        p.connect_timeout,
+                        local,
+                        p.socket_keepalive,
+                        p.socket,
+                    )
                     .await
                 {
                     Ok(s) => UpConn {
                         stream: s,
+                        client,
                         used: 0,
                         opened: Instant::now(),
                     },

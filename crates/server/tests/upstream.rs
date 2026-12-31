@@ -677,6 +677,143 @@ fn circuit_breaker_answers_503_over_max_requests() {
     assert!(get(addr, "").0.starts_with("HTTP/1.1 200"));
 }
 
+/// Keeps connections alive and answers each request, after `delay`, with
+/// "<connection number> <what came before the request>".
+fn counting_backend(delay: Duration) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for (n, s) in l.incoming().enumerate() {
+            let mut s = s.unwrap();
+            thread::spawn(move || {
+                let (mut buf, mut first) = (Vec::new(), None);
+                let mut b = [0; 4096];
+                loop {
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n")
+                        || !buf.windows(4).any(|w| w == b"GET ")
+                    {
+                        match s.read(&mut b) {
+                            Ok(k) if k > 0 => buf.extend_from_slice(&b[..k]),
+                            _ => return,
+                        }
+                    }
+                    let at = buf.windows(4).position(|w| w == b"GET ").unwrap();
+                    let head = first.get_or_insert_with(|| buf[..at].to_vec());
+                    let body = format!("{n} {}", head.escape_ascii());
+                    buf.clear();
+                    thread::sleep(delay);
+                    let r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if s.write_all(r.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[test]
+fn max_connections_waits_for_a_connection() {
+    let mut up = upstream(&[counting_backend(Duration::from_millis(150))]);
+    up.keepalive_idle = 4;
+    up.queue_timeout_ms = 5000;
+    up.circuit_breaker = Some(ir::CircuitBreaker {
+        max_connections: 1,
+        ..Default::default()
+    });
+    let addr = start(&snapshot(up.clone()));
+    let reqs: Vec<_> = (0..4)
+        .map(|_| thread::spawn(move || get(addr, "")))
+        .collect();
+    for r in reqs {
+        let (head, body) = r.join().unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, "0 ", "one connection serves them all");
+    }
+    // The wait ends with the queue timeout.
+    up.targets = upstream(&[counting_backend(Duration::from_millis(600))]).targets;
+    up.queue_timeout_ms = 100;
+    let addr = start(&snapshot(up));
+    let held = thread::spawn(move || get(addr, ""));
+    thread::sleep(Duration::from_millis(150));
+    let (head, _) = get(addr, "");
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    assert!(held.join().unwrap().0.starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn proxy_protocol_names_the_client() {
+    let mut up = upstream(&[counting_backend(Duration::ZERO)]);
+    up.keepalive_idle = 4;
+    up.proxy_protocol = 1;
+    let addr = start(&snapshot(up.clone()));
+    // Two requests of one client share a connection, another gets its own.
+    let twice = |addr: SocketAddr| {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let me = s.local_addr().unwrap();
+        let bodies: Vec<String> = (0..2)
+            .map(|_| {
+                s.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                    .unwrap();
+                let (head, mut body) = read_head(&mut s);
+                let n: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                while body.len() < n {
+                    let mut b = [0; 1024];
+                    let k = s.read(&mut b).unwrap();
+                    assert!(k > 0);
+                    body.extend_from_slice(&b[..k]);
+                }
+                String::from_utf8(body).unwrap()
+            })
+            .collect();
+        (me, bodies)
+    };
+    for n in 0..2 {
+        let (me, bodies) = twice(addr);
+        let want = format!(
+            "{n} PROXY TCP4 127.0.0.1 127.0.0.1 {} {}\\r\\n",
+            me.port(),
+            addr.port()
+        );
+        assert_eq!(bodies, [want.clone(), want]);
+    }
+    up.proxy_protocol = 2;
+    let (_, bodies) = twice(start(&snapshot(up)));
+    assert!(
+        bodies[0].starts_with(r"2 \r\n\r\n\x00\r\nQUIT\n!\x11"),
+        "{}",
+        bodies[0]
+    );
+}
+
+#[test]
+fn proxy_protocol_passes_the_destination_on() {
+    let mut up = upstream(&[counting_backend(Duration::ZERO)]);
+    up.proxy_protocol = 1;
+    let mut snap = snapshot(up);
+    snap.listeners[0].proxy_protocol = true;
+    let mut s = TcpStream::connect(start(&snap)).unwrap();
+    s.write_all(
+        b"PROXY TCP4 10.1.1.1 10.2.2.2 1111 80\r\n\
+          GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    // Where the client connected to, not this listener's address.
+    assert!(out.contains(" 10.2.2.2 "), "{out}");
+    assert!(out.contains(r" 80\r\n"), "{out}");
+}
+
 #[test]
 fn retry_backoff_tries_one_target_again() {
     let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
