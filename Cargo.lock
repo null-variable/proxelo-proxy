@@ -2049,21 +2049,21 @@ dependencies = [
 
 [[package]]
 name = "proxelo-gd"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "pkg-config",
 ]
 
 [[package]]
 name = "proxelo-http1"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "memchr",
 ]
 
 [[package]]
 name = "proxelo-ossl"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "foreign-types",
  "libc",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "proxelo-proxy"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "mimalloc",
  "prost",
@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "proxelo-server"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "proxelo-snapshot"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "base64 0.23.1",
  "cel",
@@ -2152,14 +2152,14 @@ dependencies = [
 
 [[package]]
 name = "proxelo-sockopt"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "proxelo-sync"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "hyper-util",
  "openssl",
@@ -2175,7 +2175,7 @@ dependencies = [
 
 [[package]]
 name = "proxelo-xslt"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "cc",
  "pkg-config",
