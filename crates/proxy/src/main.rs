@@ -975,6 +975,13 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
+/// The path a GET request line asks for, without its query: scrapers and the
+/// Kubernetes API server's proxy add one.
+fn get_path(line: &[u8]) -> Option<&[u8]> {
+    let target = line.strip_prefix(b"GET ")?.split(|&c| c == b' ').next()?;
+    target.split(|&c| c == b'?').next()
+}
+
 /// Serves `GET /metrics` on `addr`, apart from traffic listeners
 /// (a separate port, localhost by default).
 fn start_metrics(
@@ -1005,9 +1012,10 @@ fn start_metrics(
                     }
                 }
                 let line = buf[..n].split(|&c| c == b'\r').next().unwrap_or_default();
-                let (status, body) = if line.starts_with(b"GET /metrics ") {
+                let path = get_path(line);
+                let (status, body) = if path == Some(b"/metrics") {
                     ("200 OK", proxelo_server::metrics::render(&server))
-                } else if line.starts_with(b"GET /ready ") {
+                } else if path == Some(b"/ready") {
                     // Ready once a snapshot from the control plane, or the
                     // last-known-good one, serves.
                     if server.active().rt.revision > 0 {
@@ -1029,4 +1037,18 @@ fn start_metrics(
     });
     eprintln!("metrics on http://{addr}/metrics");
     Ok(Some(task))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn metrics_path_without_query() {
+        use super::get_path;
+        assert_eq!(get_path(b"GET /metrics HTTP/1.1"), Some(&b"/metrics"[..]));
+        assert_eq!(
+            get_path(b"GET /ready?timeout=10s HTTP/1.1"),
+            Some(&b"/ready"[..])
+        );
+        assert_eq!(get_path(b"POST /metrics HTTP/1.1"), None);
+    }
 }
