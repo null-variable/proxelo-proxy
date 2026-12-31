@@ -119,6 +119,20 @@ impl Exchange {
         }
         e.unwrap_or(status)
     }
+
+    /// The status to answer in place of `status`, as Envoy does where the
+    /// site has `envoy_failure_status`.
+    pub(crate) fn failure_status(&self, status: u16) -> u16 {
+        match (self.failure, status) {
+            (Some(Failure::NoTarget | Failure::Connect | Failure::Closed), 502)
+            | (Some(Failure::ConnectTimeout), 504)
+                if self.envoy_failure_status =>
+            {
+                503
+            }
+            _ => status,
+        }
+    }
 }
 
 impl Conn {

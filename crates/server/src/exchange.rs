@@ -198,6 +198,9 @@ pub(crate) struct Exchange {
     pub path_info: Vec<u8>,
     /// The request body was read in full with this length.
     pub body_len: Option<u64>,
+    /// Bytes of the request body read from the client so far, without its
+    /// framing.
+    pub body_received: u64,
     /// Groups of fastcgi_split_path_info, kept apart from `$1`..`$9`.
     pub gw_caps: Captures,
     /// $proxy_host of the upstream being proxied to.
@@ -299,6 +302,8 @@ pub(crate) struct Exchange {
     pub local_replies: Option<std::sync::Arc<proxelo_snapshot::LocalReplies>>,
     /// The Proxy-Status header of failed requests, likewise.
     pub proxy_status: Option<std::sync::Arc<proxelo_snapshot::ProxyStatus>>,
+    /// The site's `envoy_failure_status`, likewise.
+    pub envoy_failure_status: bool,
     /// Why the request failed, for that header.
     pub failure: Option<crate::proxy_status::Failure>,
     /// The response is not one for `LocalReplies::custom`: a filter gave it
@@ -484,6 +489,7 @@ impl Exchange {
             script_name: Vec::new(),
             path_info: Vec::new(),
             body_len: None,
+            body_received: 0,
             gw_caps: Captures::default(),
             proxy_host: Vec::new(),
             target_uri: Vec::new(),
@@ -533,6 +539,7 @@ impl Exchange {
             paged: false,
             local_replies: None,
             proxy_status: None,
+            envoy_failure_status: false,
             failure: None,
             no_custom: false,
             local_from: 0,
@@ -672,6 +679,7 @@ impl Exchange {
         self.script_name.clear();
         self.path_info.clear();
         self.body_len = None;
+        self.body_received = 0;
         self.proxy_host.clear();
         self.target_uri.clear();
         self.cache_status = b"";
@@ -688,6 +696,7 @@ impl Exchange {
         self.paged = false;
         self.local_replies = None;
         self.proxy_status = None;
+        self.envoy_failure_status = false;
         self.failure = None;
         self.no_custom = false;
         self.local_from = 0;

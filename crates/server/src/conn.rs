@@ -832,6 +832,9 @@ impl Conn {
             self.x.sent.status,
             self.x.started.elapsed(),
         );
+        if let Some(m) = &s.istio_metrics {
+            crate::istio::request(&mut self.x, m);
+        }
         crate::tap::record(
             &self.x,
             &s.id,
@@ -906,6 +909,7 @@ impl Conn {
         if !self.x.is_sub() {
             self.x.local_replies = site.local_replies.clone();
             self.x.proxy_status = site.proxy_status.clone();
+            self.x.envoy_failure_status = site.envoy_failure_status;
         }
         // For answers made before a route's rules apply.
         self.x.no_server = headers::clears_server(&site.response_headers, false);
@@ -1480,6 +1484,7 @@ impl Conn {
                     (take, data, dec.is_done())
                 }
             };
+            self.x.body_received += bytes;
             if !matches!(sink, Sink::Drop) {
                 crate::limits::draw(&self.x.shared_request, bytes).await;
             }
@@ -1575,6 +1580,7 @@ impl Conn {
     }
 
     pub async fn page(&mut self, status: u16) -> KeepAlive {
+        let status = self.x.failure_status(status);
         self.x.paged = true;
         let keep =
             self.x.keeps_alive() && (keeps_alive(status) || status == 400 && self.x.keep_invalid);

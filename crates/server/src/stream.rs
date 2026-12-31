@@ -46,6 +46,8 @@ pub(crate) struct Session {
     pub received: u64,
     pub upstream_sent: u64,
     pub upstream_received: u64,
+    /// Counted as opened in Istio's metrics.
+    pub opened: bool,
     pub preread_server_name: Vec<u8>,
     /// Comma separated, as nginx.
     pub preread_alpn: Vec<u8>,
@@ -406,18 +408,40 @@ fn admit(x: &mut Exchange, active: &Active, s: &Stream, holds: &mut Vec<Hold>) -
     crate::limits::conn(x, &active.rt, &active.zones, &s.conn_limits, holds)
 }
 
+/// Counts the session as opened in Istio's metrics, once.
+fn opened(s: &Stream, x: &mut Exchange) {
+    if s.routes.iter().all(|r| r.istio_metrics.is_none()) || session(x).opened {
+        return;
+    }
+    let to = x.proxy.as_ref().map(|h| h.dst);
+    if let Ok(Some(r)) = s.route_index(server_name(x), to)
+        && let Some(m) = &s.routes[r].istio_metrics
+    {
+        session(x).opened = true;
+        crate::istio::opened(x, m);
+    }
+}
+
 fn finish(active: &Active, s: &Stream, x: &mut Exchange, status: u16) {
     x.sent.status = status;
     if let Some(i) = s.access_log {
         log::write(&active.logs, &active.rt.access_logs, i, x, "end");
     }
-    if s.routes.iter().all(|r| r.access_logs.is_empty()) {
+    if s.routes
+        .iter()
+        .all(|r| r.access_logs.is_empty() && r.istio_metrics.is_none())
+    {
         return;
     }
     let to = x.proxy.as_ref().map(|h| h.dst);
     if let Ok(Some(r)) = s.route_index(server_name(x), to) {
         for &i in &s.routes[r].access_logs {
             log::write(&active.logs, &active.rt.access_logs, i, x, "end");
+        }
+        if let Some(m) = &s.routes[r].istio_metrics {
+            opened(s, x);
+            let (received, sent) = (session(x).received, x.sent.bytes);
+            crate::istio::closed(x, m, received, sent);
         }
     }
 }
@@ -1345,6 +1369,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         Err(status) => return Ended::Status(status),
     };
     chain.connected = true;
+    opened(s, x);
     crate::limits::draw(&rates.shared_up, early.len() as u64).await;
     let tap = (!chain.is_empty()).then(|| Tap::new(chain));
     if let Some(t) = &tap

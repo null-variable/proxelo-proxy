@@ -20,7 +20,7 @@ use proxelo_api::distrib::v1::{
 };
 pub use proxelo_api::distrib::v1::{
     Challenges, DiscoveredTargets, Purge, PurgeDone, RouteStats, SiteStats, Stats, TapEvents,
-    TapFilter, TargetStats,
+    TapFilter, TargetStats, Workload, Workloads,
 };
 use proxelo_api::snapshot::v1::Snapshot;
 use tokio::net::{TcpStream, UnixStream};
@@ -54,6 +54,8 @@ pub trait Apply {
     }
     /// Replaces the discovered targets of an upstream.
     fn discovered(&mut self, _d: DiscoveredTargets) {}
+    /// Changes the workloads known by address.
+    fn workloads(&mut self, _w: Workloads) {}
     /// Stores a WebAssembly module received whole.
     fn store_wasm(&mut self, _sha256: &str, _bytes: &[u8]) -> Result<(), String> {
         Err("no wasm host".into())
@@ -343,6 +345,10 @@ impl Client {
                 }
                 Some(sync_response::Kind::Tap(f)) => {
                     target.tap(f);
+                    continue;
+                }
+                Some(sync_response::Kind::Workloads(w)) => {
+                    target.workloads(w);
                     continue;
                 }
                 Some(sync_response::Kind::Discovered(d)) => {

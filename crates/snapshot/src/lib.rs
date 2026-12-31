@@ -14,6 +14,7 @@ mod edits;
 mod filters;
 mod geoip;
 mod http;
+mod istio;
 mod json;
 mod lookup;
 mod mail;
@@ -43,6 +44,7 @@ pub use http::{
     BodyInFile, Expires, ExpiresTime, HostRules, Http, IfModifiedSince, KeepaliveDisable,
     LingeringClose, Referers, RequestHead, SecureLink, ServerTokens, Symlinks,
 };
+pub use istio::{IstioMetricOverride, IstioMetrics};
 pub use lookup::{GeoTable, Lookup, MapTable, SplitTable, Table, murmur2};
 pub use mail::{AuthMethods, Capabilities, Mail, MailProtocol, MailStartTls};
 pub use runtime::{

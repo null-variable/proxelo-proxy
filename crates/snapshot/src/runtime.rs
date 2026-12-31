@@ -881,10 +881,13 @@ pub struct Site {
     pub conn_authorizations: Box<[crate::cond::Authorization]>,
     /// Indexes into [`Runtime::access_logs`]; such a connection is a line.
     pub conn_access_logs: Box<[u32]>,
+    pub istio_metrics: Option<crate::istio::IstioMetrics>,
     /// In place of the listener's.
     pub head: Option<RequestHead>,
     pub local_replies: Option<Arc<LocalReplies>>,
     pub proxy_status: Option<Arc<ProxyStatus>>,
+    /// Failed requests get Envoy's 503 in place of 502 or 504.
+    pub envoy_failure_status: bool,
     /// The top-level routes, one level per tier, lowest tier first.
     tiers: Box<[Level]>,
     /// Every route: the tree in pre-order, then the named routes. Route
@@ -2116,6 +2119,7 @@ pub struct StreamRoute {
     pub direct_response: Option<Box<[u8]>>,
     /// Indexes into [`Runtime::access_logs`], next to the stream's.
     pub access_logs: Box<[u32]>,
+    pub istio_metrics: Option<crate::istio::IstioMetrics>,
     pub upstream: u32,
     /// proxy_pass with variables: the expanded host:port; the upstream is
     /// dynamic.
@@ -2211,6 +2215,7 @@ fn stream(
     } else {
         resolve(&s.address).map_err(|e| err(format!("{at}.address"), e))?
     };
+    let variables = names;
     let routes = s
         .routes
         .iter()
@@ -2263,6 +2268,14 @@ fn stream(
                     .collect(),
                 direct_response: route.direct_response.as_ref().map(|d| d[..].into()),
                 access_logs: route.access_logs.as_slice().into(),
+                istio_metrics: route
+                    .istio_metrics
+                    .as_ref()
+                    .map(|m| {
+                        crate::istio::build(m, variables)
+                            .map_err(|(f, e)| err(format!("{at}.routes[{r}].istio_metrics.{f}"), e))
+                    })
+                    .transpose()?,
                 wasm: route
                     .wasm
                     .iter()
@@ -2517,8 +2530,17 @@ impl Runtime {
                     .transpose()?,
                 local_replies: b.local_replies(site.local_replies.as_ref())?,
                 proxy_status: b.proxy_status(site.proxy_status.as_ref())?,
+                envoy_failure_status: site.envoy_failure_status,
                 conn_rate_limits: site.conn_rate_limits.clone().into(),
                 conn_access_logs: site.conn_access_logs.as_slice().into(),
+                istio_metrics: site
+                    .istio_metrics
+                    .as_ref()
+                    .map(|m| {
+                        crate::istio::build(m, &names)
+                            .map_err(|(f, e)| b.err(format!("istio_metrics.{f}"), e))
+                    })
+                    .transpose()?,
                 conn_authorizations: site
                     .conn_authorizations
                     .iter()

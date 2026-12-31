@@ -90,17 +90,8 @@ impl Conn {
         drop_line(&mut out, b"content-length");
         out.extend_from_slice(b"Content-Type: application/grpc\r\nContent-Length: 0\r\n");
         if head_value(head, b"grpc-status").is_none() {
-            // Envoy's httpToGrpcStatus.
-            let code: u64 = match status {
-                400 => 13,
-                401 => 16,
-                403 => 7,
-                404 => 12,
-                429 | 502..=504 => 14,
-                _ => 2,
-            };
             out.extend_from_slice(b"grpc-status: ");
-            push_u64(&mut out, code);
+            push_u64(&mut out, http_to_grpc(status).into());
             out.extend_from_slice(b"\r\n");
         }
         if !text.is_empty() {
@@ -309,6 +300,18 @@ impl Conn {
         }
         out.extend_from_slice(b"\r\n");
         out
+    }
+}
+
+/// Envoy's httpToGrpcStatus.
+pub(crate) fn http_to_grpc(status: u16) -> u32 {
+    match status {
+        400 => 13,
+        401 => 16,
+        403 => 7,
+        404 => 12,
+        429 | 502..=504 => 14,
+        _ => 2,
     }
 }
 
