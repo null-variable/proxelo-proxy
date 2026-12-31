@@ -358,8 +358,9 @@ impl Server {
         // A destination that is not HTTP: the client may wait for the server
         // to speak first, so nothing is read here.
         if let Some(to) = proxy.as_ref().map(|h: &pp::Header| h.dst)
-            && let Some(si) = index.and_then(|i| active.rt.listeners[i].destination_stream)
-            && active.rt.streams[si as usize].serves(to)
+            && let Some(l) = index.map(|i| &active.rt.listeners[i])
+            && let Some(si) = l.destination_stream
+            && l.streams(&active.rt.streams[si as usize], to)
         {
             self.passthrough(active, si as usize, stream, local, peer, proxy)
                 .await;

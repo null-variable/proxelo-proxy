@@ -14,6 +14,7 @@ use proxelo_snapshot::{Runtime, Target, Template};
 use crate::Active;
 use crate::exchange::Exchange;
 use crate::health::{Answer, ResolveName};
+use crate::proxy_status::Failure;
 use crate::upstream::{Reuse, State};
 
 /// Resolved names kept at most; past it the expired ones go, then all.
@@ -159,19 +160,20 @@ pub(crate) async fn upstream<'a>(
     let (addrs, every) = match literal {
         Ok(ip) => (vec![SocketAddr::new(ip, port)].into(), LITERAL_FOR),
         Err(_) => {
-            let Some(r) = &rt_up.resolver else {
+            if rt_up.resolver.is_none() && !rt_up.system_resolver {
                 eprintln!("no resolver defined to resolve {host}");
                 return Err(502);
-            };
+            }
             let name = ResolveName {
                 address: key.1.to_string(),
-                resolver: Some(r.clone()),
+                resolver: rt_up.resolver.clone(),
                 every: None,
             };
             match crate::health::resolve(&name).await {
                 Answer::Found(a, every) => (a, every),
                 _ => {
                     eprintln!("{host} could not be resolved");
+                    x.failure = Some(Failure::Dns);
                     return Err(502);
                 }
             }

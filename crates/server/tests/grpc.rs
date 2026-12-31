@@ -233,6 +233,53 @@ fn next_upstream_statuses() {
     });
 }
 
+/// A target chosen per request, looked up with the system resolver. One that
+/// is not found is a 502, or the 503 of Envoy where the site asks for it.
+#[test]
+fn dynamic_target() {
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt = workers.handle().clone();
+    let (up, seen) = upstream(&rt, 200);
+    let start = |target: String, envoy: bool| {
+        let addr = common::free_addr();
+        let mut snap = snapshot(addr, &[], &[], None, "");
+        snap.upstreams[0].dynamic = true;
+        snap.upstreams[0].system_resolver = true;
+        snap.sites[0].envoy_failure_status = envoy;
+        let action = snap.sites[0].routes[0].action.as_mut().unwrap();
+        let Some(action::Kind::Grpc(g)) = &mut action.kind else {
+            unreachable!()
+        };
+        g.proxy.as_mut().unwrap().target = target;
+        proxelo_snapshot::validate(&snap).unwrap();
+        let server = Server::new(Runtime::empty(), 2);
+        let mut listeners = Listeners::new(vec![rt.clone()], false);
+        listeners
+            .apply(&server, Runtime::build(&snap).unwrap())
+            .unwrap();
+        std::mem::forget(listeners);
+        addr
+    };
+    let found = start(format!("localhost:{}", up.port()), false);
+    let missing = start("missing.invalid:80".into(), false);
+    let envoy = start("missing.invalid:80".into(), true);
+    workers.block_on(async {
+        for _ in 0..2 {
+            let r = request(found, "POST").await;
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        }
+        let r = request(missing, "POST").await;
+        assert!(r.starts_with("HTTP/1.1 502"), "{r}");
+        let r = request(envoy, "POST").await;
+        assert!(r.starts_with("HTTP/1.1 503"), "{r}");
+    });
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
+}
+
 /// grpcs://: TLS with SNI and ALPN h2, as nginx's grpc module sets.
 #[test]
 fn grpcs_upstream() {

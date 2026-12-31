@@ -176,9 +176,9 @@ impl SiteCheck<'_> {
                 format!("{at}.action.{kind}.proxy.upstream"),
                 "no such upstream",
             )),
-            Some(p) if !p.target.is_empty() => Err((
+            Some(p) if !p.target.is_empty() && kind != "grpc" => Err((
                 format!("{at}.action.{kind}.proxy.target"),
-                "is only for proxy actions",
+                "is only for proxy, grpc and tunnel actions",
             )),
             Some(p) => check_target(&p.target, p.upstream, self.dynamic)
                 .map_err(|e| (format!("{at}.action.{kind}.proxy.upstream"), e)),

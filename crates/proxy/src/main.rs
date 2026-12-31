@@ -661,7 +661,7 @@ impl Node {
         let answers = if names.is_empty() {
             Vec::new()
         } else {
-            block_in_place(proxelo_server::resolve_all(&names))
+            block_in_place(proxelo_server::resolve_all(&names))?
         };
         let mut resolved = proxelo_server::resolved_map(&names, &answers);
         // Discovered targets outlive snapshots: they come apart from them.
@@ -689,22 +689,24 @@ impl Node {
 }
 
 /// Runs `f` to completion from synchronous code that may itself run inside
-/// the single-threaded main runtime.
-fn block_in_place<F: std::future::Future + Send>(f: F) -> F::Output
+/// the single-threaded main runtime. Fails when the process has no file
+/// descriptors or threads left, which must not end it.
+fn block_in_place<F: std::future::Future + Send>(f: F) -> Result<F::Output, String>
 where
     F::Output: Send,
 {
     std::thread::scope(|s| {
-        s.spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("runtime")
-                .block_on(f)
-        })
-        .join()
-        .expect("resolver thread")
+        std::thread::Builder::new()
+            .spawn_scoped(s, || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                Ok(rt.block_on(f))
+            })?
+            .join()
+            .expect("resolver thread")
     })
+    .map_err(|e: std::io::Error| format!("resolver: {e}"))
 }
 
 impl Apply for Node {
