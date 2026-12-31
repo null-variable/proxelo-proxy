@@ -2340,7 +2340,19 @@ impl Conn {
             };
             match r {
                 Ok(None) => {}
-                Ok(Some(local)) => {
+                Ok(Some(mut local)) => {
+                    if local.status >= 400
+                        && let Some(d) = &p.filter.denial
+                    {
+                        local = Local {
+                            status: d.status.unwrap_or(local.status),
+                            headers: vec![(
+                                b"content-type".to_vec(),
+                                d.content_type.as_bytes().to_vec(),
+                            )],
+                            body: d.body.to_vec(),
+                        };
+                    }
                     let status = local.status;
                     self.wasm_local = Some(local);
                     return Err(status);

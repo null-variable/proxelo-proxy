@@ -992,11 +992,30 @@ fn wasm_empty_answer() {
             }],
             ..Default::default()
         };
-        let addr = start_modules(vec![answer("ok", access)], vec![ir::WasmModule { sha256 }]);
+        let module = ir::WasmModule { sha256 };
+        let addr = start_modules(vec![answer("ok", access.clone())], vec![module.clone()]);
         let (head, body) = get(addr, "/", "");
         assert_eq!(head[9..12], status.to_string(), "{head}");
         assert_eq!(header(&head, "content-length"), ["0"], "{head}");
         assert_eq!(body, "");
+        // A denial takes the place of a refusal, and of nothing else.
+        for (denied, want) in [(406, 406), (0, 403)] {
+            let mut access = access.clone();
+            access.wasm[0].denial = Some(ir::WasmDenial {
+                status: denied,
+                content_type: "text/html".into(),
+                body: b"<p>no".to_vec(),
+            });
+            let addr = start_modules(vec![answer("ok", access)], vec![module.clone()]);
+            let (head, body) = get(addr, "/", "");
+            if status < 400 {
+                assert_eq!((&head[9..12], body.as_str()), ("200", ""), "{head}");
+                continue;
+            }
+            assert_eq!(head[9..12], want.to_string(), "{head}");
+            assert_eq!(header(&head, "content-type"), ["text/html"], "{head}");
+            assert_eq!(body, "<p>no");
+        }
     }
 }
 
