@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.1.21](https://github.com/null-variable/proxelo-proxy/compare/v0.1.20...v0.1.21) (2026-12-31)
+
+
+### Features
+
+* a response in place of a plugin's refusal ([1d2ef31](https://github.com/null-variable/proxelo-proxy/commit/1d2ef315566d6b2f708a65384a94152f60466636))
+* connection, warmup and locality settings of upstreams ([c1a5238](https://github.com/null-variable/proxelo-proxy/commit/c1a5238348c68b6d8eee33ad29337c3ec1e08e3b))
+* extend external processors, limit decoding and customize own replies ([7691927](https://github.com/null-variable/proxelo-proxy/commit/769192714f011ee2ea62d39f98a9a9d935d05ed5))
+* let external processors have bodies in pieces ([4083635](https://github.com/null-variable/proxelo-proxy/commit/4083635ec83b8313399819389a0520b1f76e428b))
+* log the connections of sites and stream routes ([5d3b3aa](https://github.com/null-variable/proxelo-proxy/commit/5d3b3aaf4cb452badd7053b72a21bd9ad057c27c))
+* serve Istio ServiceEntries on mesh waypoints ([8f56fa5](https://github.com/null-variable/proxelo-proxy/commit/8f56fa50c2f679eadefff09f65ee91f1a36fcd61))
+* serve pods behind a mesh waypoint ([57b5ae2](https://github.com/null-variable/proxelo-proxy/commit/57b5ae2cede5d7f99c0d0f15db7955b09c768857))
+* share metadata with external processors ([5c55746](https://github.com/null-variable/proxelo-proxy/commit/5c557463d77d70c0f5fbdf316f8fdac4759d90b7))
+* write Istio's standard metrics on mesh waypoints ([3329de9](https://github.com/null-variable/proxelo-proxy/commit/3329de9f866a5090f15bc747fa6189ae40346603))
+
+
+### Bug Fixes
+
+* let a failed forward auth check have its own status ([0a4e3bc](https://github.com/null-variable/proxelo-proxy/commit/0a4e3bc79749f6fe234e6464f33a8a7e10234a29))
+* metrics and readiness with a query in the path ([fcda9bb](https://github.com/null-variable/proxelo-proxy/commit/fcda9bb6564f8fcfd2a21c6066aeb9a82c39cae4))
+* tell ext_authz and Wasm plugins the proxied destination ([025c70a](https://github.com/null-variable/proxelo-proxy/commit/025c70afdf83b9307691f62b19888a1d2e316261))
+
 ## [0.1.20](https://github.com/null-variable/proxelo-proxy/compare/v0.1.19...v0.1.20) (2026-12-30)
 
 

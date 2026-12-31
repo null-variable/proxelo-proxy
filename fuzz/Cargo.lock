@@ -160,14 +160,14 @@ dependencies = [
 
 [[package]]
 name = "proxelo-http1"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "memchr",
 ]
 
 [[package]]
 name = "proxelo-ossl"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "foreign-types",
  "libc",
