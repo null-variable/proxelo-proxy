@@ -350,17 +350,19 @@ impl Conn {
         }
         // nginx grpc_pass passes the upstream's trailers (grpc-status).
         self.x.pass_trailers = true;
-        let ups = &active.upstreams[p.upstream as usize];
+        let (upstream, ups) =
+            crate::dynamic::upstream(active, &mut self.x, p.upstream, p.target.as_deref(), true)
+                .await?;
         self.x.failure = None;
         let _admitted = ups.admit().map_err(|(status, why)| {
             self.x.failure = why;
             status
         })?;
         let mut choice = Choice {
-            prefer: self.sticky(active, p.upstream),
+            prefer: self.sticky(active, upstream),
             ..Default::default()
         };
-        self.balancing_key(active, p.upstream);
+        self.balancing_key(active, upstream);
         let mut tries = 0u32;
         let mut status = 502;
         let first = Instant::now();
@@ -371,7 +373,7 @@ impl Conn {
                 return Err(status);
             }
             if tries > 0 {
-                crate::upstream::retry(p, ups, &mut choice, tries, self.x.started)
+                crate::upstream::retry(p, &ups, &mut choice, tries, self.x.started)
                     .await
                     .map_err(|e| self.x.no_retry(e, status))?;
             }
@@ -390,11 +392,11 @@ impl Conn {
             self.x.sent.upstream_addr = Some(pool.addr.clone());
             let started = Instant::now();
             let local = crate::edits::bind(&mut self.x, route.edits.as_deref());
-            let send = match sender(ups, i, p, local).await {
+            let send = match sender(&ups, i, p, local).await {
                 Ok(s) => s,
                 Err(st) => {
                     ups.errored(i);
-                    active.metrics.upstream_failure(p.upstream, i);
+                    active.metrics.upstream_failure(upstream, i);
                     self.x.failure = Some(Failure::connecting(st));
                     status = st;
                     let allowed = if st == 504 {
@@ -410,7 +412,7 @@ impl Conn {
             };
             self.x.sent.upstream_connect = Some(started.elapsed().as_secs_f64());
             let req = self
-                .grpc_request(ups, pool, route, web.is_some(), rule, bridge)
+                .grpc_request(&ups, pool, route, web.is_some(), rule, bridge)
                 .map_err(|()| 500u16)?;
             // The body was read in full, so the request can go again; once it
             // went out only when the method allows (grpc_next_upstream
@@ -431,7 +433,7 @@ impl Conn {
                 Ok(r) => r,
                 Err(st) => {
                     ups.errored(i);
-                    active.metrics.upstream_failure(p.upstream, i);
+                    active.metrics.upstream_failure(upstream, i);
                     self.x.failure = Some(Failure::exchanging(st));
                     status = st;
                     let allowed = if st == 504 {
@@ -455,7 +457,7 @@ impl Conn {
                 if !last {
                     active
                         .metrics
-                        .upstream_response(p.upstream, i, st, started.elapsed());
+                        .upstream_response(upstream, i, st, started.elapsed());
                     self.x.sent.upstream_status = st;
                     status = 502;
                     continue;
@@ -467,7 +469,7 @@ impl Conn {
             let (parts, mut body) = resp.into_parts();
             self.x.sent.upstream_status = st;
             self.x.sent.upstream_header = Some(started.elapsed().as_secs_f64());
-            self.sticky_cookie(active, p.upstream, i);
+            self.sticky_cookie(active, upstream, i);
             // The response as an HTTP/1.1 head in `ubuf`.
             let end = body.is_end_stream();
             // Only a gRPC answer is translated: another one, such as a load
@@ -503,7 +505,7 @@ impl Conn {
                         json = Some(answer);
                     }
                     Err(e) => {
-                        active.metrics.upstream_failure(p.upstream, i);
+                        active.metrics.upstream_failure(upstream, i);
                         self.x.failure = Some(Failure::exchanging(e));
                         return Err(e);
                     }
@@ -519,7 +521,7 @@ impl Conn {
                 {
                     Ok(answer) => json = Some(answer),
                     Err(e) => {
-                        active.metrics.upstream_failure(p.upstream, i);
+                        active.metrics.upstream_failure(upstream, i);
                         self.x.failure = Some(Failure::exchanging(e));
                         return Err(e);
                     }
@@ -582,12 +584,12 @@ impl Conn {
                 return Err(502);
             }
             self.keep_up_head();
-            self.sticky_learn(active, p.upstream, i, true);
+            self.sticky_learn(active, upstream, i, true);
             if self.intercepts(p, route, answer) {
-                self.sticky_learn(active, p.upstream, i, false);
+                self.sticky_learn(active, upstream, i, false);
                 active
                     .metrics
-                    .upstream_response(p.upstream, i, st, started.elapsed());
+                    .upstream_response(upstream, i, st, started.elapsed());
                 return Err(answer);
             }
             let mut rd = Chunked {
@@ -620,8 +622,8 @@ impl Conn {
             self.x.sent.upstream_response = Some(started.elapsed().as_secs_f64());
             active
                 .metrics
-                .upstream_response(p.upstream, i, st, started.elapsed());
-            self.sticky_learn(active, p.upstream, i, false);
+                .upstream_response(upstream, i, st, started.elapsed());
+            self.sticky_learn(active, upstream, i, false);
             return Ok(keep);
         }
     }

@@ -1910,6 +1910,7 @@ mod tests {
             circuit: None,
             outlier: None,
             dynamic: false,
+            system_resolver: false,
             resolver: None,
             zone: "".into(),
         }

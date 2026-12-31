@@ -3622,6 +3622,115 @@ fn connection_rates_and_authorizations_by_destination() {
     assert!(proxelo_snapshot::validate(&snap).is_err());
 }
 
+/// The narrowest address block of a destination decides between the streams
+/// and the sites. Only destinations whose routes have names wait for a
+/// ClientHello, and a dynamic target is looked up with the system resolver.
+#[test]
+fn destination_blocks() {
+    use path_match::Kind::Prefix;
+    let speaks = |text: &'static [u8]| {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        thread::spawn(move || {
+            for s in l.incoming() {
+                let _ = s.unwrap().write_all(text);
+            }
+        });
+        addr
+    };
+    let (first, tls) = (speaks(b"first"), speaks(b"named"));
+    let mut dynamic = upstream(&[], 0);
+    dynamic.dynamic = true;
+    dynamic.system_resolver = true;
+    let mut snap = snapshot(
+        vec![route(
+            Prefix,
+            "/",
+            action::Kind::Return(ir::ReturnAction {
+                status: 200,
+                text: "site".into(),
+            }),
+        )],
+        vec![upstream(&[first], 0), dynamic],
+    );
+    snap.listeners[0].proxy_protocol = true;
+    snap.listeners[0].destination_stream = Some(0);
+    snap.sites[0].destinations = vec!["10.96.0.0/16:80".into()];
+    snap.streams = vec![ir::Stream {
+        routes: vec![
+            ir::StreamRoute {
+                upstream: 0,
+                destinations: vec!["10.0.0.0/8:80".into(), "10.96.7.0/24:80".into()],
+                ..Default::default()
+            },
+            ir::StreamRoute {
+                upstream: 1,
+                target: format!("localhost:{}", tls.port()),
+                destinations: vec!["10.0.0.0/8:443".into()],
+                server_names: vec![HostMatch {
+                    kind: host_match::Kind::Wildcard as i32,
+                    value: "*.wild.test".into(),
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }];
+    let (_s, addr) = start(&snap);
+    let open = |dst| {
+        let mut s = client(addr);
+        s.write_all(&mesh_header(dst, "")).unwrap();
+        s
+    };
+    let read = |mut s: TcpStream| {
+        let mut b = Vec::new();
+        let _ = s.read_to_end(&mut b);
+        String::from_utf8_lossy(&b).into_owned()
+    };
+    // The client sends nothing: the server speaks first.
+    assert_eq!(read(open(([10, 1, 0, 1], 80))), "first");
+    assert_eq!(read(open(([10, 96, 7, 1], 80))), "first");
+    let mut s = open(([10, 96, 1, 1], 80));
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    assert!(read(s).ends_with("site"));
+
+    let hello = |name: &str| {
+        let ctx = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls()).unwrap();
+        let mut c = ctx.build().configure().unwrap();
+        c.set_verify(openssl::ssl::SslVerifyMode::NONE);
+        c.set_verify_hostname(false);
+        let mut hello = Vec::new();
+        let _ = c.connect(name, Capture(&mut hello));
+        let mut s = open(([10, 2, 0, 1], 443));
+        s.write_all(&hello).unwrap();
+        read(s)
+    };
+    assert_eq!(hello("a.wild.test"), "named");
+    assert_eq!(hello("other.test"), "");
+}
+
+/// Keeps what a TLS client writes first, its ClientHello.
+#[derive(Debug)]
+struct Capture<'a>(&'a mut Vec<u8>);
+
+impl Read for Capture<'_> {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::UnexpectedEof.into())
+    }
+}
+
+impl Write for Capture<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Requests and connections of a waypoint in Istio's standard metrics, with
 /// the workloads of both ends and a Telemetry's overrides.
 #[test]

@@ -551,6 +551,8 @@ pub struct Listener {
     pub destination_stream: Option<u32>,
     /// Sites by the PROXY protocol destination they serve.
     destinations: HashMap<SocketAddr, Destination>,
+    /// Those of address blocks, the narrowest first.
+    blocks: Vec<(Block, Destination)>,
     hosts: Hosts,
     /// The site answering requests whose host matches no site. nginx uses the
     /// first server of a listen socket when none is marked default.
@@ -667,6 +669,48 @@ impl Buffers {
 
     pub fn is_empty(&self) -> bool {
         *self == Buffers::default()
+    }
+}
+
+/// The addresses and the port of a PROXY protocol destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Block {
+    net: crate::access::Cidr,
+    port: u16,
+}
+
+impl Block {
+    /// `ip:port` or `ip/bits:port`, IPv6 addresses in brackets.
+    fn parse(s: &str) -> Result<Self, String> {
+        if let Ok(a) = s.parse::<SocketAddr>() {
+            let net = crate::access::Cidr::parse(&a.ip().to_string())?;
+            return Ok(Self {
+                net,
+                port: a.port(),
+            });
+        }
+        let bad = || format!("{s:?} is not ip:port or ip/bits:port");
+        let (net, port) = s.rsplit_once(':').ok_or_else(bad)?;
+        let (ip, bits) = net.split_once('/').ok_or_else(bad)?;
+        let v6 = ip.strip_prefix('[').and_then(|i| i.strip_suffix(']'));
+        if v6.is_none() && ip.contains(':') {
+            return Err(bad());
+        }
+        Ok(Self {
+            net: crate::access::Cidr::parse(&format!("{}/{bits}", v6.unwrap_or(ip)))?,
+            port: port.parse().map_err(|_| bad())?,
+        })
+    }
+
+    fn contains(&self, to: SocketAddr) -> bool {
+        self.port == to.port() && self.net.contains(to.ip())
+    }
+
+    /// The one address it is, if it is one.
+    fn single(&self) -> Option<SocketAddr> {
+        let ip = self.net.addr();
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        (self.net.bits() == max).then(|| SocketAddr::new(ip, self.port))
     }
 }
 
@@ -1413,6 +1457,8 @@ pub struct Upstream {
     /// `resolver` (nginx proxy_pass with variables).
     pub dynamic: bool,
     pub resolver: Option<proxelo_api::snapshot::v1::Resolver>,
+    /// Without `resolver` the system's looks up the names of a dynamic one.
+    pub system_resolver: bool,
     /// Round robin and the least methods take targets in this zone first,
     /// the proxy's own when the upstream prefers it; empty: none. Set by
     /// [`Runtime::for_zone`].
@@ -2105,7 +2151,7 @@ pub struct StreamRoute {
     /// No names: matches every session.
     any: bool,
     /// PROXY protocol destinations it is for; empty: any.
-    destinations: Box<[SocketAddr]>,
+    destinations: Box<[Block]>,
     /// Every one must let the session pass.
     pub authorizations: Box<[crate::cond::Authorization]>,
     /// Plugins run on the session's bytes, in order.
@@ -2138,9 +2184,21 @@ impl Stream {
         Ok(self.route_index(name, to)?.map(|i| &self.routes[i]))
     }
 
-    /// Whether a route is for the PROXY protocol destination `to` by name.
-    pub fn serves(&self, to: SocketAddr) -> bool {
-        self.routes.iter().any(|r| r.destinations.contains(&to))
+    /// Whether the ClientHello of a session to `to` is read before its route
+    /// is chosen: always with `ssl_preread`, else when a route for that
+    /// destination has names. The server may speak first on the others.
+    pub fn prereads(&self, to: Option<SocketAddr>) -> bool {
+        self.ssl_preread
+            || to.is_some_and(|t| {
+                let best = self.serves(t);
+                best.is_some() && self.routes.iter().any(|r| !r.any && r.narrowest(t) == best)
+            })
+    }
+
+    /// The prefix length of the narrowest destination of a route that has
+    /// `to`; `None` when no route names it.
+    pub fn serves(&self, to: SocketAddr) -> Option<u8> {
+        self.routes.iter().filter_map(|r| r.narrowest(to)).max()
     }
 
     /// The index in `routes` of [`Self::route`].
@@ -2149,8 +2207,11 @@ impl Stream {
         name: Option<&[u8]>,
         to: Option<SocketAddr>,
     ) -> Result<Option<usize>, MatchError> {
+        let best = to.and_then(|t| self.serves(t));
         for (i, r) in self.routes.iter().enumerate() {
-            if !r.destinations.is_empty() && !to.is_some_and(|t| r.destinations.contains(&t)) {
+            if !r.destinations.is_empty()
+                && (best.is_none() || to.and_then(|t| r.narrowest(t)) != best)
+            {
                 continue;
             }
             if r.any {
@@ -2163,6 +2224,17 @@ impl Stream {
             }
         }
         Ok(None)
+    }
+}
+
+impl StreamRoute {
+    /// The prefix length of the narrowest of its destinations that has `to`.
+    fn narrowest(&self, to: SocketAddr) -> Option<u8> {
+        self.destinations
+            .iter()
+            .filter(|d| d.contains(to))
+            .map(|d| d.net.bits())
+            .max()
     }
 }
 
@@ -2239,9 +2311,8 @@ fn stream(
                     .iter()
                     .enumerate()
                     .map(|(i, d)| {
-                        d.parse::<SocketAddr>().map_err(|e| {
-                            err(format!("{at}.routes[{r}].destinations[{i}]"), e.to_string())
-                        })
+                        Block::parse(d)
+                            .map_err(|e| err(format!("{at}.routes[{r}].destinations[{i}]"), e))
                     })
                     .collect::<Result<_, _>>()?,
                 authorizations: route
@@ -2418,6 +2489,7 @@ impl Runtime {
                 passthrough: l.passthrough,
                 destination_stream: l.destination_stream,
                 destinations: HashMap::new(),
+                blocks: Vec::new(),
                 hosts: Hosts::default(),
                 default_site: l.default_site,
             });
@@ -2443,17 +2515,29 @@ impl Runtime {
                 .iter()
                 .enumerate()
                 .map(|(i, d)| {
-                    d.parse::<SocketAddr>().map_err(|e| BuildError::Site {
+                    Block::parse(d).map_err(|error| BuildError::Site {
                         site: s,
                         field: format!("destinations[{i}]"),
-                        error: e.to_string(),
+                        error,
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             for &li in &site.listeners {
                 let l = &mut listeners[li as usize];
                 for to in &destinations {
-                    let d = l.destinations.entry(*to).or_default();
+                    let d = match to.single() {
+                        Some(a) => l.destinations.entry(a).or_default(),
+                        None => {
+                            let i = l.blocks.iter().position(|(b, _)| b == to);
+                            let i = i.unwrap_or_else(|| {
+                                let bits = to.net.bits();
+                                let i = l.blocks.partition_point(|(b, _)| b.net.bits() >= bits);
+                                l.blocks.insert(i, (*to, Destination::default()));
+                                i
+                            });
+                            &mut l.blocks[i].1
+                        }
+                    };
                     if site.source_namespace.is_empty() {
                         d.any.get_or_insert(s as u32);
                     } else {
@@ -2712,6 +2796,7 @@ impl Runtime {
                 tls,
                 dynamic: up.dynamic,
                 resolver: up.resolver.clone(),
+                system_resolver: up.system_resolver,
                 zone: "".into(),
                 max_fails: up.max_fails,
                 fail_timeout: ms(up.fail_timeout_ms, Duration::from_secs(10)),
@@ -3871,10 +3956,28 @@ impl Listener {
         Ok(found.or(self.default_site))
     }
 
+    /// The sites of the narrowest destination that has `to`, and its prefix
+    /// length.
+    fn narrowest(&self, to: SocketAddr) -> Option<(u8, &Destination)> {
+        if let Some(d) = self.destinations.get(&to) {
+            return Some((if to.is_ipv4() { 32 } else { 128 }, d));
+        }
+        let (b, d) = self.blocks.iter().find(|(b, _)| b.contains(to))?;
+        Some((b.net.bits(), d))
+    }
+
+    /// Whether `stream`, the listener's `destination_stream`, takes the
+    /// connections to `to`: a site with a narrower destination goes first.
+    pub fn streams(&self, stream: &Stream, to: SocketAddr) -> bool {
+        stream
+            .serves(to)
+            .is_some_and(|s| self.narrowest(to).is_none_or(|(bits, _)| s >= bits))
+    }
+
     /// The site for connections to `to`, the destination of their PROXY
     /// protocol header, from a client of `namespace`.
     pub fn destination_site(&self, to: SocketAddr, namespace: Option<&str>) -> Option<u32> {
-        let d = self.destinations.get(&to)?;
+        let (_, d) = self.narrowest(to)?;
         namespace
             .and_then(|n| d.namespaces.get(n))
             .copied()
@@ -4116,6 +4219,35 @@ mod tests {
         assert_eq!(l.destination_site(port, None), None);
         // Another destination's traffic does not end at one of them.
         assert_eq!(l.request_site(Some(b"other")), Ok(None));
+
+        // The narrowest block, whatever the order.
+        let snap = snapshot(
+            vec![
+                to("10.0.0.0/8:80", ""),
+                to("10.96.0.0/16:80", ""),
+                to("10.96.0.9:80", ""),
+                to("[fd00::]/8:80", ""),
+            ],
+            None,
+        );
+        let rt = Runtime::build(&snap).unwrap();
+        for (addr, want) in [
+            ("10.1.0.1:80", Some(0)),
+            ("10.96.0.1:80", Some(1)),
+            ("10.96.0.9:80", Some(2)),
+            ("[fd12::1]:80", Some(3)),
+            ("10.96.0.1:81", None),
+            ("11.0.0.1:80", None),
+        ] {
+            let to = addr.parse().unwrap();
+            assert_eq!(rt.listeners[0].destination_site(to, None), want, "{addr}");
+        }
+        for bad in ["10.96.0.0/33:80", "10.96.0.0/16", "fd00::/8:80", "a/8:80"] {
+            assert!(
+                Runtime::build(&snapshot(vec![to(bad, "")], None)).is_err(),
+                "{bad}"
+            );
+        }
 
         let snap = snapshot(vec![to("10.96.0.9", "")], None);
         let error = Runtime::build(&snap).unwrap_err().to_string();

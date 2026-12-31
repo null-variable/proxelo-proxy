@@ -1312,7 +1312,7 @@ async fn tcp_session(active: &Active, si: usize, stream: TcpStream, x: &mut Exch
         Client::tls(tls)
     } else {
         let mut stream = stream;
-        if s.ssl_preread {
+        if s.prereads(x.proxy.as_ref().map(|h| h.dst)) {
             match preread(&mut stream, &mut early).await {
                 Ok(Hello::Done {
                     name,

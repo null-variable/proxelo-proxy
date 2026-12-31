@@ -335,18 +335,25 @@ fn targets_need_a_dynamic_upstream() {
     both.targets = fixed.targets.clone();
     assert!(err(&site(listen, "$host", vec![both])).contains("conflicts with targets"));
     proxelo_snapshot::validate(&site(listen, "$host", vec![dynamic(None)])).unwrap();
-    // Not for grpc, gateway or memcached.
+    // For grpc too, not for gateway or memcached.
     let mut grpc = site(listen, "$host", vec![dynamic(None)]);
     let Some(action::Kind::Proxy(p)) = grpc.sites[0].routes[0].action.take().unwrap().kind else {
         unreachable!()
     };
     grpc.sites[0].routes[0].action = Some(Action {
         kind: Some(action::Kind::Grpc(ir::GrpcAction {
-            proxy: Some(p),
+            proxy: Some(p.clone()),
             web: false,
             transcoder: None,
             http1_bridge: None,
         })),
     });
-    assert!(err(&grpc).contains("is only for proxy actions"));
+    proxelo_snapshot::validate(&grpc).unwrap();
+    grpc.sites[0].routes[0].action = Some(Action {
+        kind: Some(action::Kind::Memcached(ir::MemcachedAction {
+            proxy: Some(p),
+            ..Default::default()
+        })),
+    });
+    assert!(err(&grpc).contains("is only for proxy, grpc and tunnel actions"));
 }

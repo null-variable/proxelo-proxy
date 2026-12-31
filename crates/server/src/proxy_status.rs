@@ -13,6 +13,8 @@ pub enum Failure {
     NoRoute,
     /// No target could take the request.
     NoTarget,
+    /// The name of a target chosen per request was not found.
+    Dns,
     Connect,
     ConnectTimeout,
     /// The connection ended before the response did start.
@@ -61,6 +63,7 @@ impl Failure {
                 "UH",
                 Some(503),
             ),
+            Failure::Dns => ("dns_error", "dns_resolution_failure", "DF", Some(502)),
             Failure::Connect => (
                 "connection_refused",
                 "upstream_reset_before_response_started{remote_connection_failure}",
@@ -124,7 +127,7 @@ impl Exchange {
     /// site has `envoy_failure_status`.
     pub(crate) fn failure_status(&self, status: u16) -> u16 {
         match (self.failure, status) {
-            (Some(Failure::NoTarget | Failure::Connect | Failure::Closed), 502)
+            (Some(Failure::NoTarget | Failure::Dns | Failure::Connect | Failure::Closed), 502)
             | (Some(Failure::ConnectTimeout), 504)
                 if self.envoy_failure_status =>
             {
