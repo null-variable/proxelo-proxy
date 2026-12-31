@@ -1466,6 +1466,16 @@ pub struct Upstream {
     pub resolver: Option<proxelo_api::snapshot::v1::Resolver>,
     /// Without `resolver` the system's looks up the names of a dynamic one.
     pub system_resolver: bool,
+    /// Keepalive probes on connections to targets, whatever the action's
+    /// `socket_keepalive` says.
+    pub tcp_keepalive: Option<TcpKeepalive>,
+    /// Version of the PROXY protocol header sent first on a connection to a
+    /// target; 0: none.
+    pub proxy_protocol: u8,
+    /// How targets that are new or back get their share, in place of their
+    /// own `slow_start`.
+    pub warmup: Option<Warmup>,
+    pub locality_failover: Option<LocalityFailover>,
     /// Round robin and the least methods take targets in this zone first,
     /// the proxy's own when the upstream prefers it; empty: none. Set by
     /// [`Runtime::for_zone`].
@@ -1478,6 +1488,7 @@ pub struct Upstream {
 pub struct Circuit {
     pub max_requests: u32,
     pub max_retries: u32,
+    pub max_connections: u32,
     /// Retries in progress at most as a percent of the requests in
     /// progress, and the floor (Envoy retry budget); replaces max_retries.
     pub retry_budget: Option<(u32, u32)>,
@@ -1609,6 +1620,82 @@ fn outlier(o: Option<&ir::OutlierDetection>, at: &str) -> Result<Option<Outlier>
         failure_percentage,
         interval: ms(o.interval_ms, Duration::from_secs(10)),
     }))
+}
+
+/// SO_KEEPALIVE with TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT; `None`
+/// keeps the system's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcpKeepalive {
+    pub idle: Option<Duration>,
+    pub interval: Option<Duration>,
+    pub count: Option<u32>,
+}
+
+/// The region of each zone, and where each region fails over to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalityFailover {
+    pub regions: HashMap<String, String>,
+    pub failover: HashMap<String, String>,
+}
+
+impl LocalityFailover {
+    /// How far `zone` is from `own`: 1 the same region, 2 the one it fails
+    /// over to, 3 any other.
+    pub fn distance(&self, own: &str, zone: &str) -> u8 {
+        let (Some(own), Some(r)) = (self.regions.get(own), self.regions.get(zone)) else {
+            return 3;
+        };
+        if own == r {
+            1
+        } else if self.failover.get(own) == Some(r) {
+            2
+        } else {
+            3
+        }
+    }
+}
+
+/// Envoy's slow start: a target's share of its weight `t` after it came is
+/// (t / duration)^exponent, at least `min`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Warmup {
+    pub duration: Duration,
+    pub exponent: f64,
+    pub min: f64,
+}
+
+impl Warmup {
+    fn build(w: &ir::Warmup) -> Self {
+        Warmup {
+            duration: Duration::from_millis(w.duration_ms.into()),
+            exponent: if w.aggression > 0.0 {
+                1.0 / w.aggression
+            } else {
+                1.0
+            },
+            min: w.min_percent.unwrap_or(10.0).clamp(0.0, 100.0) / 100.0,
+        }
+    }
+
+    pub fn share(&self, t: Duration) -> f64 {
+        if t >= self.duration {
+            return 1.0;
+        }
+        (t.as_secs_f64() / self.duration.as_secs_f64())
+            .powf(self.exponent)
+            .max(self.min)
+    }
+}
+
+impl TcpKeepalive {
+    fn build(k: &ir::UpstreamKeepalive) -> Self {
+        let secs = |s: u32| (s != 0).then(|| Duration::from_secs(u64::from(s)));
+        TcpKeepalive {
+            idle: secs(k.time_s),
+            interval: secs(k.interval_s),
+            count: (k.probes != 0).then_some(k.probes),
+        }
+    }
 }
 
 /// Fault injection of a route; shares in basis points.
@@ -2807,6 +2894,13 @@ impl Runtime {
                 dynamic: up.dynamic,
                 resolver: up.resolver.clone(),
                 system_resolver: up.system_resolver,
+                tcp_keepalive: up.tcp_keepalive.as_ref().map(TcpKeepalive::build),
+                proxy_protocol: up.proxy_protocol as u8,
+                warmup: up.warmup.as_ref().map(Warmup::build),
+                locality_failover: up.locality_failover.as_ref().map(|l| LocalityFailover {
+                    regions: l.regions.clone().into_iter().collect(),
+                    failover: l.failover.clone().into_iter().collect(),
+                }),
                 zone: "".into(),
                 max_fails: up.max_fails,
                 fail_timeout: ms(up.fail_timeout_ms, Duration::from_secs(10)),
@@ -2815,6 +2909,7 @@ impl Runtime {
                     .filter(|c| {
                         c.max_requests != 0
                             || c.max_retries != 0
+                            || c.max_connections != 0
                             || c.retry_budget_percent != 0
                             || c.adaptive.is_some()
                     })
@@ -2822,6 +2917,7 @@ impl Runtime {
                         Ok(Circuit {
                             max_requests: c.max_requests,
                             max_retries: c.max_retries,
+                            max_connections: c.max_connections,
                             retry_budget: (c.retry_budget_percent != 0)
                                 .then(|| (c.retry_budget_percent, or(c.min_retry_concurrency, 3))),
                             adaptive: c.adaptive.as_ref().map(|a| adaptive(a, &at)).transpose()?,

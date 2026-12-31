@@ -941,7 +941,7 @@ impl External {
         let t = Duration::from_millis(self.plugin.filter.timeout_ms.into());
         let opened = async {
             let mut send =
-                crate::grpc::connection(&self.ups, i, t, None, false, Default::default())
+                crate::grpc::connection(&self.ups, i, None, t, None, false, Default::default())
                     .await
                     .ok()?;
             let head = crate::grpc::call_head(&self.ups, i, PATH)?;

@@ -320,13 +320,21 @@ async fn http_call(ups: Arc<State>, c: HttpCall) -> (u32, Option<Answer>) {
 
 async fn call_target(ups: &State, i: usize, c: &HttpCall) -> Option<Answer> {
     let pool = &ups.pools()[i];
-    let mut up = match pool.take() {
+    let mut up = match pool.take(None) {
         Some(up) => up,
         None => UpConn {
             stream: ups
-                .connect(i, c.timeout, None, false, Default::default())
+                .connect(
+                    ups.slot(i),
+                    None,
+                    c.timeout,
+                    None,
+                    false,
+                    Default::default(),
+                )
                 .await
                 .ok()?,
+            client: None,
             used: 0,
             opened: std::time::Instant::now(),
         },

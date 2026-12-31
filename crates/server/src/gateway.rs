@@ -398,11 +398,22 @@ impl Conn {
             *tries += 1;
             let i = picked.index;
             self.x.sent.upstream_addr = Some(ups.pools()[i].addr.clone());
+            let Some(slot) = ups.reserve(i) else {
+                self.x.failure = Some(Failure::Overflow);
+                return Err(503);
+            };
             let started = Instant::now();
             let local = crate::edits::bind(&mut self.x, edits);
             // TLS when the upstream has it (nginx uwsgis://, grpcs://).
             match ups
-                .connect(i, p.connect_timeout, local, p.socket_keepalive, p.socket)
+                .connect(
+                    slot,
+                    ups.client(&self.x),
+                    p.connect_timeout,
+                    local,
+                    p.socket_keepalive,
+                    p.socket,
+                )
                 .await
             {
                 Ok(s) => {
