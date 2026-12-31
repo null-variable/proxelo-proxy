@@ -244,6 +244,7 @@ impl Conn {
         spool: &mut Spool,
     ) -> Result<(), Fail> {
         let (data, done) = self.take_body(&mut d.trailer)?;
+        self.x.body_received += data.len() as u64;
         crate::limits::draw(&self.x.shared_request, data.len() as u64).await;
         let max = match sink {
             Sink::Collect(_, max) => (*max).min(self.x.http.max_body),

@@ -35,6 +35,7 @@ mod headers;
 mod health;
 mod image;
 mod io;
+mod istio;
 mod jwt;
 mod limits;
 mod listeners;
@@ -89,6 +90,7 @@ pub use handoff::{
     take_over,
 };
 pub use health::{Answer, ResolveName, resolve, resolve_all, resolve_names, resolved_map};
+pub use istio::{Workload, set_workloads};
 pub use listeners::{BindError, Listeners};
 pub use log::{flush as flush_logs, reopen as reopen_logs};
 pub use sim::simulate;

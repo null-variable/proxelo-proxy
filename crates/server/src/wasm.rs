@@ -2634,6 +2634,7 @@ impl Conn {
         spool: &mut crate::conn::Spool,
     ) -> Result<(), Fail> {
         let (data, done) = self.take_body(&mut st.trailer)?;
+        self.x.body_received += data.len() as u64;
         crate::limits::draw(&self.x.shared_request, data.len() as u64).await;
         st.total += data.len() as u64;
         let max = match sink {

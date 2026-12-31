@@ -737,6 +737,27 @@ impl Apply for Node {
         proxelo_server::take_tap_events()
     }
 
+    fn workloads(&mut self, w: proxelo_sync::Workloads) {
+        let ips = |list: &[String]| -> Vec<std::net::IpAddr> {
+            list.iter().filter_map(|a| a.parse().ok()).collect()
+        };
+        let removed = ips(&w.removed);
+        let added = w.workloads.into_iter().map(|w| {
+            let known = proxelo_server::Workload {
+                name: w.name,
+                namespace: w.namespace,
+                app: w.app,
+                version: w.version,
+                canonical_name: w.canonical_name,
+                canonical_revision: w.canonical_revision,
+                principal: w.principal,
+                cluster: w.cluster,
+            };
+            (ips(&w.addresses), known)
+        });
+        proxelo_server::set_workloads(w.replace, added, removed);
+    }
+
     /// Discovered targets apply at once: the snapshot is rebuilt with them,
     /// as for re-resolved names.
     fn discovered(&mut self, d: proxelo_sync::DiscoveredTargets) {

@@ -603,6 +603,7 @@ pub fn render(server: &Server) -> String {
                 .write(&mut out, "proxelo_upstream_response_seconds", &labels);
         }
     }
+    crate::istio::render(&mut out);
     let _ = writeln!(out, "# TYPE proxelo_global_rate_limit_total counter");
     for (n, name) in crate::ratelimit::RESULTS
         .iter()

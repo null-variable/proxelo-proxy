@@ -3622,6 +3622,153 @@ fn connection_rates_and_authorizations_by_destination() {
     assert!(proxelo_snapshot::validate(&snap).is_err());
 }
 
+/// Requests and connections of a waypoint in Istio's standard metrics, with
+/// the workloads of both ends and a Telemetry's overrides.
+#[test]
+fn istio_metrics() {
+    use path_match::Kind::Prefix;
+    let up = canned(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    let mut snap = snapshot(vec![route(Prefix, "/", proxy(0))], vec![upstream(&[up], 0)]);
+    let metrics = |name: &str| ir::IstioMetrics {
+        service: format!("{name}.metrics-test.svc.cluster.local"),
+        service_name: name.into(),
+        service_namespace: "metrics-test".into(),
+        overrides: Vec::new(),
+    };
+    snap.listeners[0].proxy_protocol = true;
+    snap.listeners[0].destination_stream = Some(0);
+    snap.sites[0].destinations = vec!["10.96.0.9:80".into()];
+    let mut web = metrics("web");
+    web.overrides = vec![
+        ir::IstioMetricOverride {
+            metric: "requests_total".into(),
+            labels: vec![ir::IstioMetricLabel {
+                name: "custom_dimension".into(),
+                value: "$request_method".into(),
+            }],
+            removed_labels: vec!["source_principal".into()],
+            ..Default::default()
+        },
+        ir::IstioMetricOverride {
+            metric: "response_bytes".into(),
+            drop: true,
+            ..Default::default()
+        },
+    ];
+    snap.sites[0].istio_metrics = Some(web);
+    snap.streams = vec![ir::Stream {
+        routes: vec![ir::StreamRoute {
+            upstream: 0,
+            destinations: vec!["10.96.0.9:3306".into()],
+            istio_metrics: Some(metrics("db")),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    let (server, addr) = start(&snap);
+    let pod = |name: &str| proxelo_server::Workload {
+        name: name.into(),
+        app: name.into(),
+        ..Default::default()
+    };
+    proxelo_server::set_workloads(
+        false,
+        [
+            (vec![[10, 0, 0, 1].into()], pod("caller")),
+            (vec![up.ip()], pod("server")),
+        ],
+        [],
+    );
+    let id = "spiffe://cluster.local/ns/a/sa/b";
+    let mut s = client(addr);
+    s.write_all(&mesh_header(([10, 96, 0, 9], 80), id)).unwrap();
+    s.write_all(
+        b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+    )
+    .unwrap();
+    assert!(read_response(&mut s).0.starts_with("HTTP/1.1 200"));
+    drop(s);
+    // A gRPC request whose response has no grpc-status.
+    let mut s = client(addr);
+    s.write_all(&mesh_header(([10, 96, 0, 9], 80), id)).unwrap();
+    s.write_all(
+        b"PUT / HTTP/1.1\r\nHost: x\r\nContent-Type: application/grpc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
+    assert!(read_response(&mut s).0.starts_with("HTTP/1.1 200"));
+    drop(s);
+    let mut s = client(addr);
+    s.write_all(&mesh_header(([10, 96, 0, 9], 3306), ""))
+        .unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut b = [0; 15];
+    s.read_exact(&mut b).unwrap();
+    drop(s);
+
+    let mut text = String::new();
+    for _ in 0..150 {
+        text = proxelo_server::metrics::render(&server);
+        if text.contains("istio_tcp_connections_closed_total{") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let line = |metric: &str, service: &str| -> Vec<&str> {
+        text.lines()
+            .filter(|l| {
+                l.starts_with(&format!("istio_{metric}{{"))
+                    && l.contains(&format!("destination_service_name=\"{service}\""))
+            })
+            .collect()
+    };
+    let one = |metric: &str, service: &str| -> &str {
+        let l = line(metric, service);
+        assert_eq!(l.len(), 1, "{metric}: {text}");
+        l[0]
+    };
+    let http = |metric: &str| -> &str {
+        let l = line(metric, "web");
+        l.into_iter()
+            .find(|l| l.contains(r#"request_protocol="http""#))
+            .unwrap()
+    };
+    // One of each protocol.
+    let all = line("requests_total", "web");
+    assert_eq!(all.len(), 2, "{text}");
+    let grpc = r#"request_protocol="grpc",response_code="200",grpc_response_status="2""#;
+    assert!(all.iter().any(|l| l.contains(grpc)), "{all:?}");
+    let l = all.iter().find(|l| !l.contains(grpc)).unwrap();
+    for want in [
+        r#"source_workload="caller""#,
+        r#"destination_workload="server""#,
+        r#"request_protocol="http",response_code="200""#,
+        r#"custom_dimension="POST""#,
+        "} 1",
+    ] {
+        assert!(l.contains(want), "{want}: {l}");
+    }
+    assert!(!l.contains("source_principal"), "{l}");
+    // The overrides are of one metric each.
+    let l = http("request_duration_milliseconds_count");
+    assert!(l.contains(&format!("source_principal=\"{id}\"")), "{l}");
+    assert!(line("response_bytes_count", "web").is_empty());
+    // The head of 63 bytes and the body of 5.
+    let head = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".len();
+    let l = http("request_bytes_sum");
+    assert!(l.ends_with(&format!("}} {}", head + 5)), "{l}");
+
+    for m in [
+        "tcp_connections_opened_total",
+        "tcp_connections_closed_total",
+    ] {
+        let l = one(m, "db");
+        assert!(l.ends_with("} 1"), "{l}");
+        assert!(l.contains(r#"destination_workload="server""#), "{l}");
+        assert!(l.contains(r#"connection_security_policy="none""#), "{l}");
+    }
+    assert!(!one("tcp_received_bytes_total", "db").ends_with("} 0"));
+}
+
 /// A line for each connection to a destination, HTTP or not, once it ends,
 /// also for one that was refused.
 #[test]
@@ -6735,6 +6882,55 @@ fn headers_by_presence() {
         "{body}"
     );
     assert!(!head.contains("x-old"), "{head}");
+}
+
+/// A waypoint answers failed requests with Envoy's 503; an upstream's own 502
+/// stays.
+#[test]
+fn envoy_failure_status() {
+    use path_match::Kind::Prefix;
+    let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = closing.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for c in closing.incoming() {
+            let _ = std::io::Read::read(&mut c.unwrap(), &mut [0; 4096]);
+        }
+    });
+    let own = canned(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+    let mut snap = snapshot(
+        vec![
+            route(Prefix, "/dead", proxy(0)),
+            route(Prefix, "/closed", proxy(1)),
+            route(Prefix, "/none", proxy(2)),
+            route(Prefix, "/own", proxy(3)),
+        ],
+        vec![
+            upstream(&[common::free_addr()], 0),
+            upstream(&[closed], 0),
+            ir::Upstream {
+                discovered: true,
+                ..upstream(&[], 0)
+            },
+            upstream(&[own], 0),
+        ],
+    );
+    for (on, want) in [(false, 502), (true, 503)] {
+        snap.listeners[0].address = common::free_addr().to_string();
+        snap.sites[0].envoy_failure_status = on;
+        let (_s, addr) = start(&snap);
+        for (path, want) in [
+            ("/dead", want),
+            ("/closed", want),
+            ("/none", want),
+            ("/own", 502),
+        ] {
+            let (head, _) = get(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+            );
+            assert_eq!(status(&head), want, "{path} {on}");
+        }
+    }
 }
 
 /// Envoy local_reply_config: the first mapper that matches changes a
