@@ -1442,6 +1442,53 @@ pub(crate) async fn peek_server_name(stream: &TcpStream, limit: Duration) -> Opt
     timeout(limit, check).await.ok().flatten()
 }
 
+/// Whether `stream` starts as HTTP, peeked so the bytes stay for whoever
+/// serves it. None: closed, or not enough within `limit` to tell. That is no
+/// answer to act on: what follows could be a request, and its rules would not
+/// be asked.
+pub(crate) async fn peek_http(stream: &TcpStream, limit: Duration) -> Option<bool> {
+    let check = async {
+        let mut buf = vec![0u8; PREREAD_MAX];
+        let (mut seen, mut pause) = (0, 1);
+        loop {
+            let n = stream.peek(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            if let Some(http) = starts_http(&buf[..n]) {
+                return Some(http);
+            }
+            if n == PREREAD_MAX {
+                // A request line this long is the HTTP side's to refuse.
+                return Some(true);
+            }
+            // peek leaves the socket readable: wait a moment for more.
+            pause = if n > seen { 1 } else { (pause * 2).min(64) };
+            seen = n;
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+        }
+    };
+    timeout(limit, check).await.ok().flatten()
+}
+
+/// Whether `b` starts with a request line, of any HTTP version: a method, a
+/// blank and, before the line ends, ` HTTP/`. None: too short to tell. Empty
+/// lines before it are skipped, as servers do.
+fn starts_http(b: &[u8]) -> Option<bool> {
+    let b = &b[b.iter().position(|c| !matches!(c, b'\r' | b'\n'))?..];
+    let token = |c: &u8| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(c);
+    let method = b.iter().position(|c| !token(c))?;
+    if method == 0 || !matches!(b[method], b' ' | b'\t') {
+        return Some(false);
+    }
+    let end = b.iter().position(|&c| c == b'\n')?;
+    Some(
+        b[method..end]
+            .windows(6)
+            .any(|w| matches!(w[0], b' ' | b'\t') && &w[1..] == b"HTTP/"),
+    )
+}
+
 /// A pass address: an IP address and port, IPv6 in brackets.
 fn pass_addr(v: &[u8]) -> Option<SocketAddr> {
     std::str::from_utf8(v).ok()?.parse().ok()
@@ -1601,6 +1648,29 @@ async fn udp_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_is_told_by_its_request_line() {
+        let is = super::starts_http;
+        for b in [
+            "GET / HTTP/1.1\r\n",
+            "\r\nM-SEARCH * HTTP/1.0\n",
+            "PRI * HTTP/2.0\r\n",
+        ] {
+            assert_eq!(is(b.as_bytes()), Some(true), "{b:?}");
+        }
+        for b in [
+            "\x16\x03\x01",
+            "HELLO there\r\n",
+            "GET /\r\n",
+            " / HTTP/1.1\r\n",
+        ] {
+            assert_eq!(is(b.as_bytes()), Some(false), "{b:?}");
+        }
+        for b in ["", "\r\n", "GE", "GET / HTTP/1.1"] {
+            assert_eq!(is(b.as_bytes()), None, "{b:?}");
+        }
+    }
 
     /// nginx's pacing: a second's worth ahead of the rate, then waits
     /// until the bytes read are back within it.

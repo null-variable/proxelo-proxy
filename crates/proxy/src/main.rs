@@ -754,6 +754,7 @@ impl Apply for Node {
                 canonical_revision: w.canonical_revision,
                 principal: w.principal,
                 cluster: w.cluster,
+                waypoint: w.waypoint,
             };
             (ips(&w.addresses), known)
         });

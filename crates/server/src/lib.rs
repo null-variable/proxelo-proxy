@@ -335,11 +335,8 @@ impl Server {
             return;
         };
         let active = self.active();
-        let index = active
-            .rt
-            .listeners
-            .iter()
-            .position(|l| l.addrs.contains(&addr));
+        let find = |a: &Active| a.rt.listeners.iter().position(|l| l.addrs.contains(&addr));
+        let mut index = find(&active);
         let mut proxy = None;
         let mut active = active;
         if let Some(l) = index.map(|i| &active.rt.listeners[i]) {
@@ -353,6 +350,7 @@ impl Server {
                     Err(()) => return,
                 }
                 active = self.active();
+                index = find(&active);
             }
         }
         // A destination that is not HTTP: the client may wait for the server
@@ -366,6 +364,31 @@ impl Server {
                 .await;
             return;
         }
+        // The address of a workload instead of a Service's: its protocol is
+        // not known, so the first bytes tell.
+        if let Some(h) = &mut proxy
+            && let Some(l) = index.map(|i| &active.rt.listeners[i])
+            && l.takes_workload(h.dst)
+            && istio::bound(h.dst.ip(), &l.waypoint)
+        {
+            let limit = l.head.timeout;
+            drop(active);
+            let http = stream::peek_http(&stream, limit).await;
+            active = self.active();
+            index = find(&active);
+            match http {
+                Some(true) => h.workload = true,
+                Some(false) => {
+                    let l = index.map(|i| &active.rt.listeners[i]);
+                    if let Some(si) = l.and_then(|l| l.workload_stream) {
+                        self.passthrough(active, si as usize, stream, local, peer, proxy)
+                            .await;
+                    }
+                    return;
+                }
+                None => return,
+            }
+        }
         // TLS passthrough: a ClientHello whose SNI name a route of the
         // listener's passthrough stream matches is that stream's to serve.
         if let Some(si) = index.and_then(|i| active.rt.listeners[i].passthrough) {
@@ -373,6 +396,7 @@ impl Server {
             drop(active);
             let name = stream::peek_server_name(&stream, HANDSHAKE_TIMEOUT).await;
             active = self.active();
+            index = find(&active);
             let still = active.rt.listener(addr).and_then(|l| l.passthrough);
             if let Some(name) = name
                 && still == Some(si as u32)
@@ -388,14 +412,13 @@ impl Server {
         }
         let _log = proxy.as_ref().and_then(|h| {
             let l = &active.rt.listeners[index?];
-            let site = l.destination_site(h.dst, h.source_namespace())?;
+            let site = h.site(l)?;
             stream::ConnLog::new(&active, site as usize, local, h)
         });
         // Held until the connection ends.
         let mut holds = Vec::new();
         if let Some(h) = &proxy
-            && let Some(site) = index
-                .and_then(|i| active.rt.listeners[i].destination_site(h.dst, h.source_namespace()))
+            && let Some(site) = index.and_then(|i| h.site(&active.rt.listeners[i]))
             && let site = &active.rt.sites[site as usize]
             && let (rates, limits, auths) = (
                 &site.conn_rate_limits,
@@ -426,8 +449,9 @@ impl Server {
         let early_data = listener_tls.is_some_and(|t| t.early_data);
         let Some(acceptor) = acceptor else {
             let head = index.map(|i| {
-                let to = proxy.as_ref().map(|h| (h.dst, h.source_namespace()));
-                active.rt.head(&active.rt.listeners[i], to).clone()
+                let l = &active.rt.listeners[i];
+                let site = proxy.as_ref().and_then(|h| h.site(l));
+                active.rt.head(l, site).clone()
             });
             drop(active);
             // A client that opens with the HTTP/2 preface speaks HTTP/2

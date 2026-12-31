@@ -22,9 +22,20 @@ pub struct Header {
     pub dst: SocketAddr,
     /// The client's identity, a SPIFFE ID, when Istio's ztunnel sent one.
     pub identity: Option<Arc<str>>,
+    /// `dst` is the address of a workload of the waypoint that read this, and
+    /// the connection is HTTP.
+    pub workload: bool,
 }
 
 impl Header {
+    /// The site of `l` the destination has.
+    pub(crate) fn site(&self, l: &proxelo_snapshot::Listener) -> Option<u32> {
+        if self.workload {
+            return l.workload_site;
+        }
+        l.destination_site(self.dst, self.source_namespace())
+    }
+
     /// The Kubernetes namespace of the client's identity,
     /// `spiffe://<trust domain>/ns/<namespace>/sa/<account>`.
     pub fn source_namespace(&self) -> Option<&str> {
@@ -122,6 +133,7 @@ fn v1(buf: &[u8]) -> Parsed {
                 src: SocketAddr::new(s, sp),
                 dst: SocketAddr::new(d, dp),
                 identity: None,
+                workload: false,
             }),
         ),
         _ => Parsed::Bad,
@@ -164,6 +176,7 @@ fn v2(buf: &[u8]) -> Parsed {
                 src: SocketAddr::new(ip(0), port(8)),
                 dst: SocketAddr::new(ip(4), port(10)),
                 identity: identity(&body[12..]),
+                workload: false,
             }
         }
         2 if body.len() >= 36 => {
@@ -177,6 +190,7 @@ fn v2(buf: &[u8]) -> Parsed {
                 src: SocketAddr::new(ip(0), port(32)),
                 dst: SocketAddr::new(ip(16), port(34)),
                 identity: identity(&body[36..]),
+                workload: false,
             }
         }
         1 | 2 => return Parsed::Bad,
@@ -219,6 +233,7 @@ mod tests {
             src: src.parse().unwrap(),
             dst: dst.parse().unwrap(),
             identity: None,
+            workload: false,
         })
     }
 

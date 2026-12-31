@@ -3710,6 +3710,79 @@ fn destination_blocks() {
     assert_eq!(hello("other.test"), "");
 }
 
+/// Connections to the addresses of a waypoint's workloads: HTTP goes to the
+/// workload site on any port, the rest to the workload stream, and addresses
+/// of other workloads to neither.
+#[test]
+fn waypoint_workload_addresses() {
+    use path_match::Kind::Prefix;
+    let text = |t: &str| {
+        action::Kind::Return(ir::ReturnAction {
+            status: 200,
+            text: t.into(),
+        })
+    };
+    let mut snap = snapshot(vec![route(Prefix, "/", text("service"))], vec![]);
+    let mut pods = snap.sites[0].clone();
+    pods.id = "pods".into();
+    pods.hostnames.clear();
+    pods.listeners.clear();
+    pods.routes = vec![route(Prefix, "/", text("workload"))];
+    snap.sites.push(pods);
+    snap.sites[0].destinations = vec!["10.96.0.0/16:80".into()];
+    snap.listeners[0].proxy_protocol = true;
+    snap.listeners[0].waypoint = "shop/wp".into();
+    snap.listeners[0].workload_site = Some(1);
+    snap.listeners[0].workload_stream = Some(0);
+    snap.streams = vec![ir::Stream {
+        return_text: Some("stream".into()),
+        ..Default::default()
+    }];
+    let (_s, addr) = start(&snap);
+    let pod = |waypoint: &str| proxelo_server::Workload {
+        waypoint: waypoint.into(),
+        ..Default::default()
+    };
+    proxelo_server::set_workloads(
+        false,
+        [
+            (vec![[10, 77, 0, 1].into()], pod("shop/wp")),
+            (vec![[10, 77, 0, 2].into()], pod("shop/other")),
+            (vec![[10, 96, 0, 7].into()], pod("shop/wp")),
+        ],
+        [],
+    );
+    let ask = |dst, parts: &[&[u8]]| {
+        let mut s = client(addr);
+        s.write_all(&mesh_header(dst, "")).unwrap();
+        for p in parts {
+            let _ = s.write_all(p);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut b = Vec::new();
+        let _ = s.read_to_end(&mut b);
+        String::from_utf8_lossy(&b).into_owned()
+    };
+    let get: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    for port in [80, 8080] {
+        assert!(ask(([10, 77, 0, 1], port), &[get]).ends_with("workload"));
+    }
+    // A request that comes in pieces is HTTP all the same.
+    let split = ask(([10, 77, 0, 1], 80), &[&get[..2], &get[2..9], &get[9..]]);
+    assert!(split.ends_with("workload"), "{split}");
+    assert_eq!(ask(([10, 77, 0, 1], 80), &[b"\x00\x01binary"]), "stream");
+    // The destination of a site stays that site's.
+    assert!(ask(([10, 96, 0, 7], 80), &[get]).ends_with("service"));
+    for other in [[10, 77, 0, 2], [10, 77, 0, 3]] {
+        let got = ask((other, 80), &[get]);
+        assert!(
+            !got.contains("workload") && !got.contains("stream"),
+            "{got}"
+        );
+        assert_ne!(ask((other, 80), &[b"\x00\x01binary\r\n\r\n"]), "stream");
+    }
+}
+
 /// Keeps what a TLS client writes first, its ClientHello.
 #[derive(Debug)]
 struct Capture<'a>(&'a mut Vec<u8>);

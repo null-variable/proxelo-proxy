@@ -90,9 +90,8 @@ pub(crate) async fn serve<T: Transport>(
         let http = l
             .and_then(|l| l.site(name).ok().flatten())
             .map(|s| Arc::clone(&rt.sites[s as usize].http));
-        let to = proxy.as_ref().map(|h| (h.dst, h.source_namespace()));
         // Each stream's own limits apply once its head is written out.
-        let own = l.map(|l| rt.head(l, to));
+        let own = l.map(|l| rt.head(l, proxy.as_ref().and_then(|h| h.site(l))));
         let head = own.map_or(0, |h| h.max_size).max(32 * 1024);
         let set = own.map(|h| h.http2).unwrap_or_default();
         let streams = set.max_streams.or(l.map(|l| l.h2_streams));
