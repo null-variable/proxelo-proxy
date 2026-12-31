@@ -1,9 +1,7 @@
 * @th-release
 
-# CI, releases, and repository governance
+# CI and repository governance
 /.github/                      @pmh-only
-/release-please-config.json    @pmh-only
-/.release-please-manifest.json @pmh-only
 /.all-contributorsrc           @pmh-only
 /CONTRIBUTING.md               @pmh-only
 /CODE_OF_CONDUCT.md            @pmh-only
