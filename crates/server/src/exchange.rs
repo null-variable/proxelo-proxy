@@ -925,7 +925,7 @@ impl Exchange {
     /// protocol header, or else by its host.
     pub fn site(&self, listener: &Listener) -> Result<Option<u32>, MatchError> {
         if let Some(h) = &self.proxy
-            && let Some(site) = listener.destination_site(h.dst, h.source_namespace())
+            && let Some(site) = h.site(listener)
         {
             return Ok(Some(site));
         }

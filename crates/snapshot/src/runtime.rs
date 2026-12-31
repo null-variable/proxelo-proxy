@@ -549,6 +549,13 @@ pub struct Listener {
     /// Index into `streams` of the one that serves connections by their
     /// PROXY protocol destination.
     pub destination_stream: Option<u32>,
+    /// "namespace/name" of the waypoint this is; empty for none.
+    pub waypoint: String,
+    /// Index into `sites` of the one for HTTP to the addresses of the
+    /// waypoint's workloads.
+    pub workload_site: Option<u32>,
+    /// Index into `streams` of the one for everything else to them.
+    pub workload_stream: Option<u32>,
     /// Sites by the PROXY protocol destination they serve.
     destinations: HashMap<SocketAddr, Destination>,
     /// Those of address blocks, the narrowest first.
@@ -2488,6 +2495,9 @@ impl Runtime {
                 })?,
                 passthrough: l.passthrough,
                 destination_stream: l.destination_stream,
+                waypoint: l.waypoint.clone(),
+                workload_site: l.workload_site,
+                workload_stream: l.workload_stream,
                 destinations: HashMap::new(),
                 blocks: Vec::new(),
                 hosts: Hosts::default(),
@@ -3860,15 +3870,10 @@ impl Runtime {
         }
     }
 
-    /// How request heads on `l` are read: as the site of the connection's
-    /// destination says, given with the client's namespace, or else `l`.
-    pub fn head<'a>(
-        &'a self,
-        l: &'a Listener,
-        to: Option<(SocketAddr, Option<&str>)>,
-    ) -> &'a RequestHead {
-        to.and_then(|(to, namespace)| l.destination_site(to, namespace))
-            .and_then(|s| self.sites[s as usize].head.as_ref())
+    /// How request heads on `l` are read: as `site`, the one of the
+    /// connection's destination, says, or else `l`.
+    pub fn head<'a>(&'a self, l: &'a Listener, site: Option<u32>) -> &'a RequestHead {
+        site.and_then(|s| self.sites[s as usize].head.as_ref())
             .unwrap_or(&l.head)
     }
 
@@ -3972,6 +3977,12 @@ impl Listener {
         stream
             .serves(to)
             .is_some_and(|s| self.narrowest(to).is_none_or(|(bits, _)| s >= bits))
+    }
+
+    /// Whether connections to `to` are for a workload, if it is one of this
+    /// waypoint: no site has the destination.
+    pub fn takes_workload(&self, to: SocketAddr) -> bool {
+        !self.waypoint.is_empty() && self.narrowest(to).is_none()
     }
 
     /// The site for connections to `to`, the destination of their PROXY

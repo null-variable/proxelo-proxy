@@ -568,6 +568,7 @@ mod tests {
             src: "203.0.113.7:4000".parse().unwrap(),
             dst: "10.0.0.9:443".parse().unwrap(),
             identity: None,
+            workload: false,
         };
         let mut x = exchange("10.0.0.1:5000", &[("X-Real-IP", "1.1.1.1")]);
         x.proxy = Some(header.clone());

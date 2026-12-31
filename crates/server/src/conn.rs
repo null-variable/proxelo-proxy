@@ -438,9 +438,8 @@ impl Conn {
             // head about to be read.
             let now = active();
             if let Some(l) = now.rt.listener(self.x.listener) {
-                let to = self.x.proxy.as_ref();
-                self.head
-                    .clone_from(now.rt.head(l, to.map(|h| (h.dst, h.source_namespace()))));
+                let site = self.x.proxy.as_ref().and_then(|h| h.site(l));
+                self.head.clone_from(now.rt.head(l, site));
                 self.x.keep_slashes = self.head.keep_slashes;
                 self.x.generate_request_id = self.head.generate_request_id;
                 self.x.drop_forwarded_client_cert = self.head.drop_forwarded_client_cert;

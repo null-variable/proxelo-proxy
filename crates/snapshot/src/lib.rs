@@ -536,6 +536,25 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
                 Some(_) => {}
             }
         }
+        if !l.waypoint.is_empty() && !l.proxy_protocol {
+            return field(
+                format!("listeners[{i}].waypoint"),
+                "requires proxy_protocol",
+            );
+        }
+        if l.workload_site
+            .is_some_and(|s| s as usize >= snap.sites.len())
+        {
+            return field(format!("listeners[{i}].workload_site"), "no such site");
+        }
+        if let Some(s) = l.workload_stream {
+            let at = format!("listeners[{i}].workload_stream");
+            match snap.streams.get(s as usize) {
+                None => return field(at, "no such stream"),
+                Some(st) if st.udp => return field(at, "needs a TCP stream"),
+                Some(_) => {}
+            }
+        }
         if let Some(p) = l.passthrough {
             let at = format!("listeners[{i}].passthrough");
             if l.tls.is_none() {
@@ -800,7 +819,12 @@ pub fn validate(snap: &Snapshot) -> Result<(), LoadError> {
     }
 
     for (s, site) in snap.sites.iter().enumerate() {
+        let workloads = snap
+            .listeners
+            .iter()
+            .any(|l| l.workload_site == Some(s as u32));
         if site.destinations.is_empty()
+            && !workloads
             && !(site.conn_limits.is_empty()
                 && site.conn_rate_limits.is_empty()
                 && site.conn_authorizations.is_empty()

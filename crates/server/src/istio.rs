@@ -50,6 +50,8 @@ pub struct Workload {
     pub canonical_revision: String,
     pub principal: String,
     pub cluster: String,
+    /// "namespace/name" of the waypoint its own addresses are behind.
+    pub waypoint: String,
 }
 
 static WORKLOADS: RwLock<Option<HashMap<IpAddr, Arc<Workload>>>> = RwLock::new(None);
@@ -80,6 +82,11 @@ pub fn set_workloads(
 fn workload(ip: IpAddr) -> Option<Arc<Workload>> {
     let guard = WORKLOADS.read().unwrap_or_else(|e| e.into_inner());
     guard.as_ref()?.get(&ip.to_canonical()).cloned()
+}
+
+/// Whether `ip` is a workload's whose waypoint is `waypoint`.
+pub(crate) fn bound(ip: IpAddr, waypoint: &str) -> bool {
+    workload(ip).is_some_and(|w| w.waypoint == waypoint)
 }
 
 #[derive(Default)]
@@ -461,6 +468,7 @@ mod tests {
             canonical_revision: version.into(),
             principal: "spiffe://cluster.local/ns/istiocmp/sa/default".into(),
             cluster: "Kubernetes".into(),
+            waypoint: String::new(),
         };
         let (client, who) = (pod("client", "v1"), pod("who", ""));
         let mut f = Facts {
