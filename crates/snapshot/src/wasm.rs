@@ -33,9 +33,19 @@ pub fn hex(b: &[u8]) -> String {
 
 pub use ir::wasm_filter::Phase as WasmPhase;
 
+/// The response to a request a filter refuses, in place of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmDenial {
+    /// `None`: the filter's.
+    pub status: Option<u16>,
+    pub content_type: Box<str>,
+    pub body: Box<[u8]>,
+}
+
 /// A proxy-wasm plugin on a route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmFilter {
+    pub denial: Option<Arc<WasmDenial>>,
     /// Index into `Runtime::wasm_modules`.
     pub module: u32,
     pub name: Box<str>,
@@ -341,7 +351,26 @@ pub(crate) fn filter(
     } else {
         f.max_body
     };
+    let denial = match &f.denial {
+        None => None,
+        Some(d) => {
+            let status = match d.status {
+                0 => None,
+                400..=599 => Some(d.status as u16),
+                _ => return Err(("denial.status".into(), "must be 400 to 599".into())),
+            };
+            if d.content_type.bytes().any(|c| c < b' ' || c == 0x7f) {
+                return Err(("denial.content_type".into(), "must be one line".into()));
+            }
+            Some(Arc::new(WasmDenial {
+                status,
+                content_type: d.content_type.as_str().into(),
+                body: d.body.as_slice().into(),
+            }))
+        }
+    };
     Ok(WasmFilter {
+        denial,
         module: f.module,
         name: f.name.as_str().into(),
         configuration: f.configuration.as_slice().into(),
